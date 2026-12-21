@@ -63,7 +63,7 @@ func runOneShot(root string, sb *Sandbox, prompt string) int {
 	st.Append(messages)
 	sb.Summary()
 	if st.file != nil {
-		core.EmitStatus("session saved: " + st.Path())
+		core.EmitStatus("session saved: " + st.Path() + " — resume with: -resume latest")
 	}
 	return 0
 }
