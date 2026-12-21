@@ -94,7 +94,7 @@ func TestHooksPostEditAndPreCommand(t *testing.T) {
 	curRoot = dir
 	marker := filepath.Join(dir, "hook-ran")
 	hooks = map[string]string{
-		"post_edit":   "touch " + marker + " && test -f {file}",
+		"post_edit":   "touch " + marker + ` && test -f "$COMPUTAH_HOOK_FILE"`,
 		"pre_command": "false", // block everything
 	}
 	defer func() { hooks, curRoot = oldHooks, oldRoot }()
@@ -130,6 +130,29 @@ func TestHookFailureWarnsInResult(t *testing.T) {
 	}
 }
 
+func TestHookEnvValuesAreNotShellSubstituted(t *testing.T) {
+	dir := t.TempDir()
+	hostileFile := filepath.Join(dir, "a file; touch injected; $(echo nope)")
+	out, ok := runHookWithEnv(`printf '%s' "$COMPUTAH_HOOK_FILE"`, map[string]string{"file": hostileFile})
+	if !ok {
+		t.Fatalf("hook failed: %s", out)
+	}
+	if out != hostileFile {
+		t.Fatalf("hook file env = %q, want literal %q", out, hostileFile)
+	}
+
+	hostileCmd := `echo INJECTED; touch ` + filepath.Join(dir, "injected")
+	marker := filepath.Join(dir, "injected")
+	_ = os.Remove(marker)
+	defer os.Remove(marker)
+	out, ok = runHookWithEnv(`printf '%s' "$COMPUTAH_HOOK_CMD"`, map[string]string{"cmd": hostileCmd})
+	if !ok || out != hostileCmd {
+		t.Fatalf("hook cmd env = %q, %v; want literal %q", out, ok, hostileCmd)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("command value must not execute as shell syntax")
+	}
+}
 func TestPlanModeBlocksMutations(t *testing.T) {
 	dir := t.TempDir()
 	planMode = true

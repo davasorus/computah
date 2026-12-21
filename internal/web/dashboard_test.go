@@ -125,14 +125,22 @@ func TestServeAddrResolution(t *testing.T) {
 	// The -serve normalization logic (mirrors main.go).
 	norm := func(s string) string {
 		addr := s
-		if addr == "on" || addr == "true" {
-			addr = ":7777"
-		} else if addr[0] != ':' {
+		if addr == "" || addr == "on" || addr == "true" {
+			addr = "127.0.0.1:7777"
+		} else if !strings.Contains(addr, ":") {
 			addr = ":" + addr
 		}
 		return addr
 	}
-	cases := map[string]string{"on": ":7777", "true": ":7777", "7777": ":7777", ":9090": ":9090", "8080": ":8080"}
+	cases := map[string]string{
+		"":             "127.0.0.1:7777",
+		"on":           "127.0.0.1:7777",
+		"true":         "127.0.0.1:7777",
+		"7777":         ":7777",
+		":9090":        ":9090",
+		"8080":         ":8080",
+		"0.0.0.0:7777": "0.0.0.0:7777",
+	}
 	for in, want := range cases {
 		if got := norm(in); got != want {
 			t.Fatalf("norm(%q)=%q want %q", in, got, want)

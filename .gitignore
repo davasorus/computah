@@ -11,7 +11,9 @@
 /.vscode/
 .DS_Store
 
-# harness-generated backups
+# git worktrees (local checkouts)
+/.worktrees/
+
 /*.bak
 
 

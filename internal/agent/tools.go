@@ -440,10 +440,13 @@ func builtinAutoApproved(cmd string) bool {
 // a lint gate before every command, a status refresh after every turn.
 //
 //	"hooks": {
-//	  "post_edit":   "gofmt -w {file}",   // after write_file/edit_file; {file} = absolute path
-//	  "pre_command": "true",              // before run_command; nonzero exit BLOCKS the command ({cmd} available)
-//	  "post_turn":   "git status -sb"     // after every completed turn
+//	  "post_edit":   "gofmt -w \"$COMPUTAH_HOOK_FILE\"", // after write_file/edit_file
+//	  "pre_command": "true",                              // before run_command; nonzero exit BLOCKS the command
+//	  "post_turn":   "git status -sb"                     // after every completed turn
 //	}
+//
+// Hook values are passed through environment variables. Hook commands must
+// reference "$COMPUTAH_HOOK_FILE" and "$COMPUTAH_HOOK_CMD" with shell quotes.
 var hooks map[string]string
 
 // curRoot is the working directory (set in main); hooks resolve against it.
@@ -475,20 +478,41 @@ func isProtected(rel string) bool {
 }
 
 // runHook executes a configured hook. Returns the output and whether it
-// succeeded; (_, true) when no such hook is configured.
-func runHook(name string, repl map[string]string) (string, bool) {
+// succeeded; (_, true) when no such hook is configured. Values are delivered
+// through environment variables so shell metacharacters in file paths or
+// commands remain data when the hook references the variable with quotes.
+func runHook(name string, values map[string]string) (string, bool) {
 	cmdStr, ok := hooks[name]
 	if !ok || strings.TrimSpace(cmdStr) == "" {
 		return "", true
 	}
-	for k, v := range repl {
-		cmdStr = strings.ReplaceAll(cmdStr, "{"+k+"}", v)
+	return runHookWithEnv(cmdStr, values)
+}
+
+func runHookWithEnv(cmdStr string, values map[string]string) (string, bool) {
+	env := append([]string{}, os.Environ()...)
+	for key, value := range values {
+		envName := "COMPUTAH_HOOK_" + strings.ToUpper(key)
+		env = append(env, envName+"="+value)
 	}
-	out, code, err := execShell(cmdStr, curRoot, false)
-	if err != nil || code != 0 {
-		return out, false
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+	if err := core.VetCommand(cmdStr); err != nil {
+		return err.Error(), false
 	}
-	return out, true
+	cmd := exec.CommandContext(ctx, "bash", "-lc", cmdStr)
+	cmd.Dir = curRoot
+	cmd.Env = env
+	setProcessGroup(cmd)
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return string(out) + "\nhook timed out", false
+	}
+	if err != nil {
+		return string(out), false
+	}
+	return string(out), true
 }
 
 // ---------- Visible todo tracking ----------

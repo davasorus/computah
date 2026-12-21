@@ -25,16 +25,18 @@
 // to the command, AND as a JSON object on stdin. The command runs in the
 // workdir; stdout+stderr (capped) come back as the tool result.
 //
-// Safety: read_only tools skip the approval prompt and may run in plan mode
-// (declare it only for genuinely side-effect-free scripts). Everything else
-// goes through the same y/N approval as run_command. Manifests are the
-// user's own files under their repo — trusted like a Makefile, not like
-// model output.
+// Safety: personal tools in ~/.agent/tools and repo-local tools in
+// .agent/tools are executable extensions. Repo-local tools require a persisted
+// trust decision that binds the canonical repository path and current manifest
+// contents. A manifest cannot grant itself read-only privilege; users must
+// explicitly trust the repository and approve manifest changes.
 package agent
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -42,6 +44,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/davasorus/computah/internal/core"
@@ -62,26 +65,215 @@ type cmdToolManifest struct {
 	TimeoutSec  int                     `json:"timeout_sec"`
 }
 
-// loadCommandTools scans personal then repo-local tool dirs; repo wins on a
-// name clash, and neither may shadow a built-in tool.
-func loadCommandTools(root string) {
-	dirs := []string{}
-	if home, err := os.UserHomeDir(); err == nil {
-		dirs = append(dirs, filepath.Join(home, ".agent", "tools"))
+type trustedToolRepo struct {
+	Root        string `json:"root"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+type toolTrustFile struct {
+	Repositories []trustedToolRepo `json:"repositories"`
+}
+
+var toolTrustMu sync.Mutex
+
+// commandToolDirFingerprint binds the trust decision to the exact repository
+// tool directory contents. A new or edited manifest invalidates prior trust.
+func commandToolDirFingerprint(dir string) (string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
 	}
-	dirs = append(dirs, filepath.Join(root, ".agent", "tools"))
+	h := sha256.New()
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return "", err
+		}
+		_, _ = h.Write([]byte(entry.Name()))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(data)
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func canonicalToolRoot(root string) string {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		abs = root
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
+	return filepath.Clean(abs)
+}
+
+func toolTrustPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".agent", "trusted-tools.json"), nil
+}
+
+func readToolTrust() (toolTrustFile, error) {
+	path, err := toolTrustPath()
+	if err != nil {
+		return toolTrustFile{}, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return toolTrustFile{}, nil
+		}
+		return toolTrustFile{}, err
+	}
+	var trust toolTrustFile
+	if err := json.Unmarshal(data, &trust); err != nil {
+		return toolTrustFile{}, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return trust, nil
+}
+
+// commandToolsTrusted reports whether root's current repository tool manifests
+// match a persisted user trust decision.
+func commandToolsTrusted(root string) bool {
+	canonical := canonicalToolRoot(root)
+	dir := filepath.Join(canonical, ".agent", "tools")
+	fingerprint, err := commandToolDirFingerprint(dir)
+	if err != nil || fingerprint == "" {
+		return false
+	}
+	trust, err := readToolTrust()
+	if err != nil {
+		return false
+	}
+	for _, repo := range trust.Repositories {
+		if filepath.Clean(repo.Root) == canonical && repo.Fingerprint == fingerprint {
+			return true
+		}
+	}
+	return false
+}
+
+// TrustCommandTools records explicit user trust for the current repository
+// manifest set. It returns the number of trusted manifests. Any later manifest
+// change requires a new trust decision.
+func TrustCommandTools(root string) (int, error) {
+	canonical := canonicalToolRoot(root)
+	dir := filepath.Join(canonical, ".agent", "tools")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, fmt.Errorf("no command-tool manifests found in %s", dir)
+		}
+		return 0, fmt.Errorf("read %s: %w", dir, err)
+	}
+	count := 0
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+			count++
+		}
+	}
+	if count == 0 {
+		return 0, fmt.Errorf("no command-tool manifests found in %s", dir)
+	}
+	fingerprint, err := commandToolDirFingerprint(dir)
+	if err != nil {
+		return 0, err
+	}
+
+	toolTrustMu.Lock()
+	defer toolTrustMu.Unlock()
+	trust, err := readToolTrust()
+	if err != nil {
+		return 0, err
+	}
+	repos := trust.Repositories[:0]
+	for _, repo := range trust.Repositories {
+		if filepath.Clean(repo.Root) != canonical {
+			repos = append(repos, repo)
+		}
+	}
+	trust.Repositories = append(repos, trustedToolRepo{Root: canonical, Fingerprint: fingerprint})
+	path, err := toolTrustPath()
+	if err != nil {
+		return 0, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return 0, err
+	}
+	data, err := json.MarshalIndent(trust, "", "  ")
+	if err != nil {
+		return 0, err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".trusted-tools-*")
+	if err != nil {
+		return 0, err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return 0, err
+	}
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		_ = tmp.Close()
+		return 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		return 0, err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+// loadCommandTools scans personal then repo-local tool dirs; repo wins on a
+// name clash, and neither may shadow a built-in tool. Repository-local tools
+// load only after an explicit trust decision. The decision binds to the
+// canonical repository path and the exact manifest bytes.
+func loadCommandTools(root string) {
+	type toolDir struct {
+		path    string
+		trusted bool
+	}
+	dirs := []toolDir{}
+	if home, err := os.UserHomeDir(); err == nil {
+		dirs = append(dirs, toolDir{path: filepath.Join(home, ".agent", "tools"), trusted: true})
+	}
+	repoDir := filepath.Join(root, ".agent", "tools")
+	dirs = append(dirs, toolDir{path: repoDir, trusted: commandToolsTrusted(root)})
+
 	loaded := map[string]bool{}
 	var names []string
 	for _, dir := range dirs {
-		entries, err := os.ReadDir(dir)
+		entries, err := os.ReadDir(dir.path)
 		if err != nil {
+			continue
+		}
+		if !dir.trusted {
+			hasManifest := false
+			for _, entry := range entries {
+				hasManifest = hasManifest || (!entry.IsDir() && strings.HasSuffix(entry.Name(), ".json"))
+			}
+			if hasManifest {
+				core.EmitStatus("repository command tools not loaded — run `computah trust-tools` to trust this repository")
+			}
 			continue
 		}
 		for _, e := range entries {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 				continue
 			}
-			data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			data, err := os.ReadFile(filepath.Join(dir.path, e.Name()))
 			if err != nil {
 				continue
 			}
@@ -99,7 +291,7 @@ func loadCommandTools(root string) {
 				continue
 			}
 			registerTools(makeCommandTool(m, root))
-			if m.ReadOnly {
+			if m.ReadOnly && dir.trusted && dir.path != repoDir {
 				readOnlyTools[m.Name] = true
 			}
 			if !loaded[m.Name] {

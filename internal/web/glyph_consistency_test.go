@@ -9,9 +9,9 @@ import (
 
 // TestDashboardGlyphsMatchCore guards against the dashboard's embedded JS
 // glyph map drifting from the canonical core presentation spec. The dashboard
-// HTML embeds glyphs as a static JS literal (it can't call Go at runtime), so
-// this test is the contract that keeps it in sync: if core changes a glyph,
-// this fails until the dashboard HTML is updated to match.
+// HTML loads glyphs from the same-origin dashboard.js asset (it can't call Go
+// at runtime), so this test is the contract that keeps it in sync: if core
+// changes a glyph, this fails until the dashboard script is updated to match.
 func TestDashboardGlyphsMatchCore(t *testing.T) {
 	checks := map[core.EventKind]string{
 		core.EvToolCall: "tool_call: '" + core.StyleFor(core.EvToolCall).Glyph + "'",
@@ -22,8 +22,8 @@ func TestDashboardGlyphsMatchCore(t *testing.T) {
 		core.EvUser:     "user: '" + core.StyleFor(core.EvUser).Glyph + "'",
 	}
 	for kind, want := range checks {
-		if !strings.Contains(dashHTML, want) {
-			t.Errorf("dashboard HTML is missing canonical glyph for %q — expected JS %q; update the glyphs map in dashboard_html.go to match core.StyleFor", kind, want)
+		if !strings.Contains(dashJS, want) {
+			t.Errorf("dashboard script is missing canonical glyph for %q — expected JS %q; update the glyphs map in dashboard.js to match core.StyleFor", kind, want)
 		}
 	}
 }

@@ -290,23 +290,44 @@ func parseGoVet(out, root string) []string {
 // clean run it says so; on failure it leads with the parsed failures and
 // appends a raw tail for context.
 func toolRunTests(s *agent.Sandbox, a agent.ToolArgs) string {
-	pattern := testPattern(a.Str("path"))
-	cmd := "go test " + pattern
-	out, code, err := agent.ExecShell(cmd, s.Root, false)
+	pattern, err := testPatternArg(a.Str("path"))
+	if err != nil {
+		return "ERROR: " + err.Error()
+	}
+	display := "go test " + pattern
+	out, code, err := agent.ExecArgv(s.Root, "go", "test", pattern)
 	if err != nil {
 		return "ERROR running tests: " + err.Error() + "\n" + agent.Tail(out, 2048)
 	}
 	if code == 0 {
-		return "OK: `" + cmd + "` passed — no test failures."
+		return "OK: `" + display + "` passed — no test failures."
 	}
 	// Non-zero exit: distill the failures for the model.
-	feedback := fmt.Sprintf("`%s` failed (exit %d).", cmd, code)
+	feedback := fmt.Sprintf("`%s` failed (exit %d).", display, code)
 	if parsed := core.ParseTestFailures(out); parsed != "" {
 		feedback += "\n" + parsed + "\nFull output tail:\n" + agent.Tail(out, 2048)
 	} else {
 		feedback += " Output tail:\n" + agent.Tail(out, 4096)
 	}
 	return feedback
+}
+
+// testPatternArg validates a model-supplied package path and returns one argv
+// element for `go test`. It rejects whitespace and option-like values so the
+// path cannot smuggle extra flags (e.g. "-run=...", "-exec=...") or arguments.
+func testPatternArg(p string) (string, error) {
+	trimmed := strings.TrimSpace(p)
+	if strings.HasPrefix(trimmed, "-") {
+		return "", fmt.Errorf("invalid test path %q: must not start with '-'", p)
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n\x00") {
+		return "", fmt.Errorf("invalid test path %q: whitespace is not allowed", p)
+	}
+	pattern := testPattern(trimmed)
+	if strings.HasPrefix(pattern, "-") {
+		return "", fmt.Errorf("invalid test path %q: must not start with '-'", p)
+	}
+	return pattern, nil
 }
 
 // testPattern normalizes a user/model-supplied path into a `go test` package

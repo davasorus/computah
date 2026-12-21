@@ -20,7 +20,9 @@ var dashboardCmd = &cobra.Command{
 dashboard can submit prompts back to the agent (two-way). With --headless there
 is no terminal UI at all — the dashboard is the only interface.
 
---addr controls the listen address (default :7777); accepts ':PORT' or 'PORT'.`,
+--addr controls the listen address (default 127.0.0.1:7777); accepts ':PORT' or 'PORT'.
+
+Non-loopback listeners (':PORT' or '0.0.0.0:PORT') require --dash-token.`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		opts := baseOptions()
@@ -43,7 +45,7 @@ is no terminal UI at all — the dashboard is the only interface.
 
 func init() {
 	dashboardCmd.Flags().StringVar(&dashAddr, "addr", "",
-		"listen address for the dashboard (default :7777)")
+		"listen address for the dashboard (default 127.0.0.1:7777; use :PORT for LAN access with --dash-token)")
 	dashboardCmd.Flags().BoolVar(&dashWrite, "write", false,
 		"allow the dashboard to submit prompts (two-way)")
 	dashboardCmd.Flags().BoolVar(&dashHeadless, "headless", false,

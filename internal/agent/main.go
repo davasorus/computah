@@ -252,7 +252,7 @@ type Config struct {
 	PlanEffort        string                     `json:"plan_reasoning_effort,omitempty"` // thinking budget for /plan turns (deep thinking earns its time there)
 	NotifySec         *int                       `json:"notify_sec,omitempty"`            // toast+bell for turns longer than this (default 10; 0 = off)
 	NoCheckpoints     bool                       `json:"no_checkpoints,omitempty"`        // disable per-turn git snapshots
-	Hooks             map[string]string          `json:"hooks,omitempty"`                 // post_edit ({file}), pre_command ({cmd}), post_turn
+	Hooks             map[string]string          `json:"hooks,omitempty"`                 // post_edit ($COMPUTAH_HOOK_FILE), pre_command ($COMPUTAH_HOOK_CMD), post_turn
 	MCPServers        map[string]MCPServerConfig `json:"mcp_servers,omitempty"`
 	MaxFixAttempts    int                        `json:"max_fix_attempts,omitempty"`    // verify-loop fix retries (default 2)
 	ChatRetryAttempts int                        `json:"chat_retry_attempts,omitempty"` // streamChat retry attempts on transient failure (default 2)
@@ -473,8 +473,10 @@ func Run(opts Options) int {
 		// would be surprising). Headless sets web mode in runHeadless.
 		addr := *serveFlag
 		if addr == "" || addr == "on" || addr == "true" {
-			addr = ":7777"
-		} else if addr[0] != ':' {
+			// Default to loopback. A dashboard reachable from the LAN must be
+			// an explicit choice ("-serve :7777" or "-serve 0.0.0.0:7777").
+			addr = "127.0.0.1:7777"
+		} else if !strings.Contains(addr, ":") {
 			addr = ":" + addr // allow "-serve 7777"
 		}
 		if opts.StartDashboard != nil {
