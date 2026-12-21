@@ -44,7 +44,7 @@ func RunHeadless(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStor
 		<-sig
 		core.EmitStatus("headless: shutting down — flushing session…")
 		st.Append(messages)
-		core.EmitStatus("session saved: " + st.Path())
+		core.EmitStatus("session saved: " + st.Path() + " — resume with: -resume latest")
 		close(core.BrowserSubmissions)
 		os.Exit(0)
 	}()

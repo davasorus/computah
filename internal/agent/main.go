@@ -150,17 +150,12 @@ func buildSystemPrompt(root string) string {
 			"Use imperative mood, keep the subject under 72 characters, add a body for non-trivial changes, "+
 			"and mark breaking changes with ! after the type/scope (e.g. feat(api)!: ...).", root)
 	s += preferSteering()
-	s += "\n\nHarness facts (your runtime, not the project): every file you write or edit is backed up once per session " +
-		"(<file>.bak) and the user can /undo or /diff against it; a git checkpoint is taken before each of your turns and the user can /rewind; " +
-		"a verify command may run automatically after turns that modify files, feeding failures back to you; edit results include a diff — read it. " +
-		"Slash commands (/plan, /commit, /rewind, …) are USER commands: you cannot invoke them; never claim to have run one. " +
-		"Repeating an identical read-only call is refused — reuse earlier results instead."
-	s += preferSteering()
-	s += "\n\nHarness facts (your runtime, not the project): every file you write or edit is backed up once per session " +
-		"(<file>.bak) and the user can /undo or /diff against it; a git checkpoint is taken before each of your turns and the user can /rewind; " +
-		"a verify command may run automatically after turns that modify files, feeding failures back to you; edit results include a diff — read it. " +
-		"Slash commands (/plan, /commit, /rewind, …) are USER commands: you cannot invoke them; never claim to have run one. " +
-		"Repeating an identical read-only call is refused — reuse earlier results instead."
+	s += "\n\nHarness facts (your runtime, not the project): every file you write or edit is often backed up once per session " +
+		"in an adjacent .bak file; a git checkpoint is often taken before each of your turns; " +
+		"a verify command may run automatically after turns that modify files, feeding failures back to you; " +
+		"edit results may include a diff that you should read. " +
+		"Your harness may expose user commands such as /plan, /commit, or /rewind. " +
+		"You cannot invoke a command unless this session supplies a tool for it; never claim to have run one."
 	if verifyCommand != "" {
 		s += fmt.Sprintf(
 			"\n\nAfter any turn in which you modify files, the harness automatically runs `%s` "+

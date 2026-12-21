@@ -588,9 +588,23 @@ func TestSessionFork(t *testing.T) {
 
 func TestSelfKnowledgeInPrompt(t *testing.T) {
 	p := buildSystemPrompt(t.TempDir())
-	for _, want := range []string{".bak", "checkpoint", "USER commands", "diff"} {
+	for _, want := range []string{".bak", "checkpoint", "diff"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("system prompt missing harness fact %q", want)
 		}
+	}
+	if got := strings.Count(p, "Harness facts (your runtime"); got != 1 {
+		t.Fatalf("system prompt contains %d harness-fact blocks, want 1", got)
+	}
+}
+
+func TestPreferredMCPSteeringAppearsOnce(t *testing.T) {
+	oldServers, oldHints := preferredMCP, preferHints
+	preferredMCP, preferHints = []string{"notes"}, nil
+	t.Cleanup(func() { preferredMCP, preferHints = oldServers, oldHints })
+
+	p := buildSystemPrompt(t.TempDir())
+	if got := strings.Count(p, `A knowledge/notes server is connected as "notes"`); got != 1 {
+		t.Fatalf("system prompt contains %d preferred-server hints, want 1", got)
 	}
 }
