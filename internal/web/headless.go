@@ -63,7 +63,9 @@ func RunHeadless(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStor
 	ctrl := agent.NewSessionController(baseURL, model, sb, st, messages)
 	defer func() {
 		ctrl.Shutdown()
-		core.EmitStatus("session saved: " + st.Path() + " — resume with: -resume latest")
+		if st.HasTranscript() {
+			core.EmitStatus("session saved: " + st.Path() + " — resume with: -resume latest")
+		}
 	}()
 
 	for {

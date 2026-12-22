@@ -26,7 +26,9 @@ func TestDashSessionsHandler_NoStore(t *testing.T) {
 func TestDashSessionsHandler_WithStore(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
 	st := agent.NewSessionStore("/wd")
+	t.Cleanup(st.Close)
 	st.Append([]agent.Message{{Role: "user", Content: "hello there"}})
 	st.Rotate()
 	agent.SetActiveSessionStore(st)

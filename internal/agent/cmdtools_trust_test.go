@@ -4,12 +4,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestRepoCommandToolsRequireTrust(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setTestHome(t, t.TempDir())
 	isolateToolRegistry(t)
 	root := t.TempDir()
 	writeManifest(t, filepath.Join(root, ".agent", "tools"), "status.json", cmdToolManifest{
@@ -29,7 +30,7 @@ func TestRepoCommandToolsRequireTrust(t *testing.T) {
 
 func TestRepoCommandToolsTrustBindsManifestContents(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	isolateToolRegistry(t)
 	root := t.TempDir()
 	dir := filepath.Join(root, ".agent", "tools")
@@ -65,7 +66,7 @@ func TestRepoCommandToolsTrustBindsManifestContents(t *testing.T) {
 
 func TestTrustCommandToolsPersistsPrivateFile(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	root := t.TempDir()
 	writeManifest(t, filepath.Join(root, ".agent", "tools"), "status.json", cmdToolManifest{
 		Name:    "status",
@@ -83,8 +84,10 @@ func TestTrustCommandToolsPersistsPrivateFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("trust file: %v", err)
 	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("trust file mode = %o, want 600", info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("trust file mode = %o, want 600", info.Mode().Perm())
+		}
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -100,7 +103,7 @@ func TestTrustCommandToolsPersistsPrivateFile(t *testing.T) {
 }
 
 func TestTrustCommandToolsCanonicalizesSymlinkRoot(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setTestHome(t, t.TempDir())
 	base := t.TempDir()
 	realRoot := filepath.Join(base, "real")
 	if err := os.MkdirAll(filepath.Join(realRoot, ".agent", "tools"), 0o755); err != nil {
@@ -124,7 +127,7 @@ func TestTrustCommandToolsCanonicalizesSymlinkRoot(t *testing.T) {
 
 func TestPersonalCommandToolsRemainTrusted(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	isolateToolRegistry(t)
 	writeManifest(t, filepath.Join(home, ".agent", "tools"), "personal.json", cmdToolManifest{
 		Name:     "personal_tool",
@@ -138,7 +141,7 @@ func TestPersonalCommandToolsRemainTrusted(t *testing.T) {
 }
 
 func TestTrustCommandToolsRejectsNoManifests(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setTestHome(t, t.TempDir())
 	_, err := TrustCommandTools(t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "no command-tool manifests") {
 		t.Fatalf("expected no-manifests error, got %v", err)

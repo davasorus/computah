@@ -58,7 +58,7 @@ func runOneShot(root string, sb *Sandbox, prompt string) int {
 	result := ctrl.RunPrompt(prompt)
 	ctrl.Shutdown()
 	sb.Summary()
-	if st.file != nil {
+	if st.HasTranscript() {
 		core.EmitStatus("session saved: " + st.Path() + " — resume with: -resume latest")
 	}
 	if result.Err != nil && !errors.Is(result.Err, context.Canceled) {

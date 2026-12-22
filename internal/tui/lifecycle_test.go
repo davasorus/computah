@@ -63,7 +63,9 @@ func TestTUIApprovalCancelDeniesAndStops(t *testing.T) {
 
 func TestTUIOperationsAreSerializedAndPersisted(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
 	st := agent.NewSessionStore(t.TempDir())
+	t.Cleanup(st.Close)
 	root := t.TempDir()
 	owner := newTUIOwner("", "", &agent.Sandbox{Root: root}, st, nil)
 
@@ -162,7 +164,9 @@ func TestTUIShutdownIsIdempotentAndSerialized(t *testing.T) {
 	agent.StartRuntime()
 	defer agent.CancelRuntime()
 	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
 	st := agent.NewSessionStore(t.TempDir())
+	t.Cleanup(st.Close)
 	owner := newTUIOwner("", "", &agent.Sandbox{Root: t.TempDir()}, st, nil)
 	owner.append(core.Message{Role: "user", Content: "persist once"})
 

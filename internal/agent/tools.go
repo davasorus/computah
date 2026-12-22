@@ -539,7 +539,8 @@ func runHookWithEnv(cmdStr string, values map[string]string) (string, bool) {
 	if err := core.VetCommand(cmdStr); err != nil {
 		return err.Error(), false
 	}
-	cmd := exec.CommandContext(ctx, "bash", "-lc", cmdStr)
+	shell, shellArgs := shellCommand(cmdStr)
+	cmd := exec.CommandContext(ctx, shell, shellArgs...)
 	cmd.Dir = curRoot
 	cmd.Env = env
 	setProcessGroup(cmd)
@@ -1247,14 +1248,16 @@ func ExecShell(cmdStr, dir string, live bool) (string, int, error) {
 		return "", -1, err
 	}
 	// Running a model-proposed shell command is the core, intended function of
-	// this agent. It deliberately uses `bash -lc` so real dev workflows (pipes,
-	// redirects, env) work. The security controls are (1) the approval gate in
-	// toolRunCommand — mutating commands are declined by default and require
-	// explicit y/always plus an optional pre_command hook — and (2) VetCommand
-	// above. Static analysers flag this exec as command-injection because a
-	// dynamic string reaches the shell; that is inherent to a command-running
-	// agent and is accepted per SECURITY.md.
-	cmd := exec.CommandContext(ctx, "bash", "-lc", cmdStr)
+	// this agent. It deliberately uses the platform shell (Git Bash on Windows,
+	// bash -lc elsewhere) so real dev workflows (pipes, redirects, env) work.
+	// The security controls are (1) the approval gate in toolRunCommand —
+	// mutating commands are declined by default and require explicit y/always
+	// plus an optional pre_command hook — and (2) VetCommand above. Static
+	// analysers flag this exec as command-injection because a dynamic string
+	// reaches the shell; that is inherent to a command-running agent and is
+	// accepted per SECURITY.md.
+	shell, shellArgs := shellCommand(cmdStr)
+	cmd := exec.CommandContext(ctx, shell, shellArgs...)
 	cmd.Dir = dir
 	setProcessGroup(cmd)            // platform-specific: kill the whole process tree on cancel
 	cmd.WaitDelay = 5 * time.Second // don't block forever on inherited pipes

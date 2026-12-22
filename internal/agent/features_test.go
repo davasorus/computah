@@ -16,6 +16,7 @@ func initGitRepo(t *testing.T) string {
 		{"init", "-q"},
 		{"config", "user.email", "t@t"},
 		{"config", "user.name", "t"},
+		{"config", "core.autocrlf", "false"},
 	} {
 		if out, err := gitRun(dir, args...); err != nil {
 			t.Fatalf("git %v: %v %s", args, err, out)
@@ -94,7 +95,7 @@ func TestHooksPostEditAndPreCommand(t *testing.T) {
 	curRoot = dir
 	marker := filepath.Join(dir, "hook-ran")
 	hooks = map[string]string{
-		"post_edit":   "touch " + marker + ` && test -f "$COMPUTAH_HOOK_FILE"`,
+		"post_edit":   `touch hook-ran && test -f "$COMPUTAH_HOOK_FILE"`,
 		"pre_command": "false", // block everything
 	}
 	defer func() { hooks, curRoot = oldHooks, oldRoot }()
@@ -210,7 +211,7 @@ func TestStatsRecord(t *testing.T) {
 func TestCustomCommands(t *testing.T) {
 	root := t.TempDir()
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	os.MkdirAll(filepath.Join(home, ".agent", "commands"), 0o755)
 	os.MkdirAll(filepath.Join(root, ".agent", "commands"), 0o755)
 	os.WriteFile(filepath.Join(home, ".agent", "commands", "migrate.md"),
@@ -287,7 +288,7 @@ func TestAgentRoleParsing(t *testing.T) {
 
 func TestAgentRolesLoadAndShadow(t *testing.T) {
 	root, home := t.TempDir(), t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	os.MkdirAll(filepath.Join(home, ".agent", "agents"), 0o755)
 	os.MkdirAll(filepath.Join(root, ".agent", "agents"), 0o755)
 	os.WriteFile(filepath.Join(home, ".agent", "agents", "reviewer.md"), []byte("personal reviewer"), 0o644)
@@ -355,8 +356,8 @@ func TestAuxModelFallback(t *testing.T) {
 
 func TestNamedSessionStore(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	st := newSessionStore(t.TempDir())
+	setTestHome(t, home)
+	st := newTestSessionStore(t, t.TempDir())
 	st.name = "eval-printf-run1-120000"
 	st.Append([]Message{{Role: "user", Content: "x"}})
 	if st.file == nil || !strings.HasSuffix(st.Path(), "eval-printf-run1-120000.jsonl") {
@@ -444,8 +445,8 @@ data: [DONE]
 
 func TestEvalTranscriptsExcludedFromResume(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	st := newSessionStore(t.TempDir())
+	setTestHome(t, home)
+	st := newTestSessionStore(t, t.TempDir())
 	// A real conversation and an eval transcript side by side in the root
 	// (the pre-subdirectory layout that caused the ghost-hunt sessions).
 	os.WriteFile(filepath.Join(st.dir, "20260814-120000.jsonl"), []byte("{}\n"), 0o644)
@@ -466,7 +467,7 @@ func TestIsIdempotentCall(t *testing.T) {
 	// makes "go run . migrate" auto-APPROVED, but it must never be
 	// auto-IDEMPOTENT.
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	os.MkdirAll(filepath.Join(home, ".agent"), 0o755)
 	os.WriteFile(filepath.Join(home, ".agent", "allow.txt"), []byte("go \n"), 0o644)
 	if !autoApproved("go run . migrate") {
@@ -581,8 +582,8 @@ func TestEvalPreflightBrokenBaseline(t *testing.T) {
 
 func TestSessionFork(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	st := newSessionStore(t.TempDir())
+	setTestHome(t, home)
+	st := newTestSessionStore(t, t.TempDir())
 	msgs := []Message{{Role: "system", Content: "s"}, {Role: "user", Content: "original work"}}
 	st.Append(msgs)
 	origPath := st.Path()

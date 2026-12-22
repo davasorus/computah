@@ -784,7 +784,7 @@ func Run(opts Options) int {
 	ctrl.Shutdown()
 	sb.Summary()
 	messages = ctrl.Snapshot()
-	if st.file != nil {
+	if st.HasTranscript() {
 		st.generateTitle(messages) // one-line title for /resume pick (best-effort)
 		core.EmitStatus("session saved: " + st.Path() + " — resume with: -resume latest")
 		if t := sessionTitle(st.Path()); t != "" {

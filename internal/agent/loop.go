@@ -478,15 +478,10 @@ func currentTools() []map[string]any {
 	return ro
 }
 
-// runPlanTurn explores read-only, produces a plan, and on approval executes
-// it as a normal turn (verify loop applies via the caller's flow). The
-// approval question goes through the active frontend; it must never read
+// runPlanTurnResult explores read-only, produces a plan, and on approval
+// executes it as a normal turn (verify loop applies via the caller's flow).
+// The approval question goes through the active frontend; it must never read
 // terminal input directly while the TUI or web frontend owns the session.
-func runPlanTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, task string) []Message {
-	out, _ := runPlanTurnResult(baseURL, model, sb, st, messages, task)
-	return out
-}
-
 func runPlanTurnResult(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, task string) ([]Message, error) {
 	planMode = true
 	messages = append(messages, userMessage(promptPlanModeTask(task)))

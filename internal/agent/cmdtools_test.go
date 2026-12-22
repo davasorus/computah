@@ -19,46 +19,15 @@ func writeManifest(t *testing.T, dir, name string, m cmdToolManifest) {
 	}
 }
 
-// isolateToolRegistry snapshots the global registry so command-tool tests do
-// not leak registrations into each other. loadCommandTools mutates the global
-// registry and readOnlyTools.
-func isolateToolRegistry(t *testing.T) {
-	t.Helper()
-	oldRegistry := append([]Tool(nil), registry...)
-	oldByName := make(map[string]Tool, len(toolByName))
-	for k, v := range toolByName {
-		oldByName[k] = v
-	}
-	oldTools := append([]map[string]any(nil), tools...)
-	oldReadOnly := make(map[string]bool, len(readOnlyTools))
-	for k, v := range readOnlyTools {
-		oldReadOnly[k] = v
-	}
-	t.Cleanup(func() {
-		registry = oldRegistry
-		toolByName = oldByName
-		tools = oldTools
-		readOnlyTools = oldReadOnly
-	})
-}
-
-func trustRepoTools(t *testing.T, root string) {
-	t.Helper()
-	t.Setenv("HOME", t.TempDir())
-	if _, err := TrustCommandTools(root); err != nil {
-		t.Fatalf("trust repo tools: %v", err)
-	}
-}
-
 func TestCommandToolReadOnlyRuns(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, t.TempDir())
+	setHelperProcessEnv(t)
 	isolateToolRegistry(t)
 	root := t.TempDir()
 	writeManifest(t, filepath.Join(root, ".agent", "tools"), "status.json", cmdToolManifest{
 		Name:        "svc_status",
 		Description: "check a service",
-		Command:     []string{"sh", "-c", `echo "status for $2" -- "$@"`, "sh"},
+		Command:     helperProcessArgs("echo", "status for"),
 		Parameters:  map[string]cmdToolParam{"service": {Type: "string", Required: true}},
 		ReadOnly:    true,
 	})
@@ -86,15 +55,13 @@ func TestCommandToolReadOnlyRuns(t *testing.T) {
 }
 
 func TestCommandToolStdinJSON(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, t.TempDir())
+	setHelperProcessEnv(t)
 	isolateToolRegistry(t)
 	root := t.TempDir()
-	// A script that ignores its flags and echoes stdin — proves the JSON
-	// args reach the process even when it doesn't consume the --flags.
 	writeManifest(t, filepath.Join(root, ".agent", "tools"), "echo.json", cmdToolManifest{
 		Name:       "echo_json",
-		Command:    []string{"sh", "-c", "cat", "sh"},
+		Command:    helperProcessArgs("cat"),
 		Parameters: map[string]cmdToolParam{"x": {Type: "string"}},
 		ReadOnly:   true,
 	})
@@ -107,9 +74,40 @@ func TestCommandToolStdinJSON(t *testing.T) {
 	}
 }
 
+// isolateToolRegistry snapshots the global registry so command-tool tests do
+// not leak registrations into each other. loadCommandTools mutates the global
+// registry and readOnlyTools.
+func isolateToolRegistry(t *testing.T) {
+	t.Helper()
+	oldRegistry := append([]Tool(nil), registry...)
+	oldByName := make(map[string]Tool, len(toolByName))
+	for k, v := range toolByName {
+		oldByName[k] = v
+	}
+	oldTools := append([]map[string]any(nil), tools...)
+	oldReadOnly := make(map[string]bool, len(readOnlyTools))
+	for k, v := range readOnlyTools {
+		oldReadOnly[k] = v
+	}
+	t.Cleanup(func() {
+		registry = oldRegistry
+		toolByName = oldByName
+		tools = oldTools
+		readOnlyTools = oldReadOnly
+	})
+}
+
+func trustRepoTools(t *testing.T, root string) {
+	t.Helper()
+	setTestHome(t, t.TempDir())
+	if _, err := TrustCommandTools(root); err != nil {
+		t.Fatalf("trust repo tools: %v", err)
+	}
+}
+
 func TestCommandToolCannotShadowBuiltin(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	isolateToolRegistry(t)
 	root := t.TempDir()
 	before := toolByName["read_file"]
@@ -131,7 +129,7 @@ func TestCommandToolCannotShadowBuiltin(t *testing.T) {
 
 func TestCommandToolBadManifestSkipped(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	isolateToolRegistry(t)
 	root := t.TempDir()
 	dir := filepath.Join(root, ".agent", "tools")

@@ -294,30 +294,10 @@ func (c *SessionController) turnModel(input string) string {
 	return modelForTurnWith(c.Model(), input)
 }
 
-func (c *SessionController) runTurn(model string, messages []Message) []Message {
-	out, _ := c.runTurnResult(model, messages, c.st)
-	return out
-}
-
+// runTurnResult is the isolation seam for distilled context. The wire
+// transcript must never be appended to the canonical session store.
 func (c *SessionController) runTurnResult(model string, messages []Message, st *SessionStore) ([]Message, error) {
 	return runTurnResult(c.baseURL, model, c.sb, st, messages)
-}
-
-// runTurnWithStore is the isolation seam for distilled context. The wire
-// transcript must never be appended to the canonical session store.
-func (c *SessionController) runTurnWithStore(model string, messages []Message, st *SessionStore) []Message {
-	out, _ := c.runTurnResult(model, messages, st)
-	return out
-}
-
-func (c *SessionController) runVerify(model string, messages []Message, modifiedBefore int) []Message {
-	out, _ := c.runVerifyResult(model, messages, c.st, modifiedBefore)
-	return out
-}
-
-func (c *SessionController) runVerifyWithStore(model string, messages []Message, st *SessionStore, modifiedBefore int) []Message {
-	out, _ := c.runVerifyResult(model, messages, st, modifiedBefore)
-	return out
 }
 
 func (c *SessionController) runVerifyResult(model string, messages []Message, st *SessionStore, modifiedBefore int) ([]Message, error) {
@@ -561,4 +541,7 @@ func (c *SessionController) Shutdown() {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	c.Persist()
+	if c.st != nil {
+		c.st.Close()
+	}
 }

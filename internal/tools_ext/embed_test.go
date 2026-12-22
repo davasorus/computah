@@ -72,6 +72,7 @@ func TestChunkCodeLineNumbers(t *testing.T) {
 func TestCodeSearchEndToEnd(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	root := t.TempDir()
 	os.MkdirAll(filepath.Join(root, "node_modules"), 0o755)
 	os.WriteFile(filepath.Join(root, "db.go"), []byte("package db\n\n// connect retries with cluster failover and subnet checks\nfunc connect() {}\n"), 0o644)

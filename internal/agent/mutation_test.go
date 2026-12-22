@@ -85,6 +85,9 @@ func TestApplyMutationsRejectsSymlinkTarget(t *testing.T) {
 }
 
 func TestBackupPreservesMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not preserved on Windows")
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tool.sh")
 	if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o750); err != nil {
@@ -181,12 +184,14 @@ diff --git a/b.go b/b.go
 	if got := sb.ModifiedCount(); got != 2 {
 		t.Fatalf("modified count = %d, want 2", got)
 	}
-	info, err := os.Stat(a)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := info.Mode().Perm(); got != 0o640 {
-		t.Fatalf("mode = %o, want 640", got)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o640 {
+			t.Fatalf("mode = %o, want 640", got)
+		}
 	}
 }
 

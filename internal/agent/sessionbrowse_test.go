@@ -10,9 +10,10 @@ import (
 func TestSessionSummariesAndTranscript(t *testing.T) {
 	// Point HOME at a temp dir so NewSessionStore writes there.
 	tmp := t.TempDir()
-	t.Setenv("HOME", tmp)
+	setTestHome(t, tmp)
 
 	st := NewSessionStore("/some/workdir")
+	t.Cleanup(st.Close)
 	if st.dir == "" {
 		t.Fatal("expected a working session store")
 	}

@@ -86,7 +86,9 @@ func TestHeadlessReturnsOnRuntimeShutdown(t *testing.T) {
 	defer core.ResetBrowserIntakeForTest()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	st := agent.NewSessionStore(t.TempDir())
+	t.Cleanup(st.Close)
 
 	requestStarted := make(chan struct{})
 	block := make(chan struct{})
@@ -140,7 +142,9 @@ func TestHeadlessPersistsCanceledTurn(t *testing.T) {
 	core.ResetBrowserIntakeForTest()
 	defer core.ResetBrowserIntakeForTest()
 	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
 	st := agent.NewSessionStore(t.TempDir())
+	t.Cleanup(st.Close)
 	requestStarted := make(chan struct{})
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

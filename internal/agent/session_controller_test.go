@@ -46,9 +46,43 @@ func scriptedModelServer(t *testing.T, replies []string) *httptest.Server {
 
 func newTestController(t *testing.T, baseURL, root string, initial []Message) (*SessionController, *SessionStore) {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
+	setTestHome(t, t.TempDir())
 	st := NewSessionStore(root)
+	t.Cleanup(st.Close)
 	return NewSessionController(baseURL, "test-model", &Sandbox{Root: root}, st, initial), st
+}
+
+func TestSessionStoreCloseRetainsPathAndReopens(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	st := NewSessionStore(t.TempDir())
+	t.Cleanup(st.Close)
+	first := []Message{{Role: "user", Content: "first"}}
+	st.Append(first)
+	path := st.Path()
+	if path == "" || path == st.dir {
+		t.Fatalf("append did not open a transcript: %q", path)
+	}
+	st.Close()
+	if !st.Closed() {
+		t.Fatal("close did not release the transcript")
+	}
+	if got := st.Path(); got != path {
+		t.Fatalf("path changed after close: got %q, want %q", got, path)
+	}
+	// Appending after shutdown cleanup must reopen the same file without
+	// duplicating messages that are already on disk.
+	st.Append(append(first, Message{Role: "assistant", Content: "second"}))
+	if got := st.Path(); got != path {
+		t.Fatalf("append after close changed transcript: got %q, want %q", got, path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("transcript has %d lines, want 2:\n%s", len(lines), data)
+	}
 }
 
 func TestSessionControllerPromptLifecyclePersists(t *testing.T) {
@@ -239,7 +273,7 @@ func TestSessionControllerPostTurnHookRuns(t *testing.T) {
 	oldHooks, oldRoot := hooks, curRoot
 	t.Cleanup(func() { hooks, curRoot = oldHooks, oldRoot })
 	root := t.TempDir()
-	hooks = map[string]string{"post_turn": "printf hook-ran >> " + filepath.Join(root, "hook.out")}
+	hooks = map[string]string{"post_turn": "printf hook-ran >> hook.out"}
 	curRoot = root
 	srv := scriptedModelServer(t, []string{"done"})
 	ctrl, _ := newTestController(t, srv.URL, root, []Message{{Role: "system", Content: "test"}})
@@ -263,7 +297,7 @@ func TestSessionControllerPlanRunsThroughFrontendApproval(t *testing.T) {
 	t.Cleanup(CancelRuntime)
 	oldPlanMode := planMode
 	t.Cleanup(func() { planMode = oldPlanMode })
-	t.Setenv("HOME", t.TempDir())
+	setTestHome(t, t.TempDir())
 	approvals.mu.Lock()
 	oldMode, oldHandler := approvals.mode, approvals.tuiHandler
 	approvals.mu.Unlock()
