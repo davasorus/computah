@@ -39,9 +39,9 @@
   "// code search": "embedding model id enables the code_search tool (semantic search over this workdir's source)",
   "embed_model": "",
 
-  "// hooks": "shell commands run at lifecycle points; {file} and {cmd} are substituted. A nonzero pre_command exit BLOCKS the command.",
+  "// hooks": "shell commands run at lifecycle points; use $COMPUTAH_HOOK_FILE and $COMPUTAH_HOOK_CMD with shell quotes. A nonzero pre_command exit BLOCKS the command.",
   "hooks": {
-    "post_edit": "gofmt -w {file}",
+    "post_edit": "gofmt -w \"$COMPUTAH_HOOK_FILE\"",
     "pre_command": "true",
     "post_turn": "git status -sb"
   },

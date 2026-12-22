@@ -23,10 +23,14 @@ package web
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -96,77 +100,172 @@ func (d *dashboard) removeClient(c *dashClient) {
 	close(c.ch)
 }
 
-// isLoopback reports whether addr refers to a loopback address.
+// isLoopback reports whether addr refers to a loopback address. Unspecified
+// addresses (0.0.0.0 / ::) bind every interface, so they are NOT loopback:
+// they are reachable from the LAN and must require a token.
 func isLoopback(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = addr
 	}
 	ip := net.ParseIP(host)
-	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
+	return ip != nil && ip.IsLoopback()
 }
 
-// checkToken verifies the ?token= query parameter against dashToken.
-// Loopback clients are exempt. Returns an error string if auth fails.
-func checkToken(r *http.Request) string {
+// checkToken verifies the dashboard token. A configured token is required for
+// every non-loopback client. Comparison is constant-time to avoid leaking the
+// token through timing. Returns an error string if auth fails.
+func checkToken(r *http.Request, required bool) string {
+	// Loopback clients may read without a token. Mutations always require one,
+	// including loopback requests: a malicious browser page can target localhost.
+	if !required && isLoopback(r.RemoteAddr) {
+		return ""
+	}
 	if dashToken == "" {
-		return "" // no token configured — skip auth
+		return "unauthorized"
 	}
-	if isLoopback(r.RemoteAddr) {
-		return "" // loopback is always allowed
+	token := r.URL.Query().Get("token")
+	if token == "" {
+		token = r.Header.Get("X-Dash-Token")
 	}
-	// Check query parameter first (for initial page load).
-	if token := r.URL.Query().Get("token"); token == dashToken {
-		return "" // valid
+	if subtle.ConstantTimeCompare([]byte(token), []byte(dashToken)) != 1 {
+		return "unauthorized"
 	}
-	return "unauthorized"
+	return ""
 }
 
-// checkCSRF verifies the CSRF token in the request body or header.
-// Returns an error string if CSRF check fails, or "" if valid.
+// validMutationOrigin rejects cross-site browser requests. Non-browser clients
+// (no Origin header) are allowed; browsers must send an origin whose host
+// matches the request Host.
+func validMutationOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || !strings.EqualFold(u.Host, r.Host) {
+		return false
+	}
+	return true
+}
+
+// checkCSRF verifies the CSRF token in the request header. Returns an error
+// string if the check fails, or "" if valid.
 func checkCSRF(r *http.Request) string {
-	if dashToken == "" {
-		return "" // no token configured — skip CSRF
-	}
-	// Check for CSRF token in form value or header.
-	csrf := r.FormValue("csrf_token")
-	if csrf == "" {
-		csrf = r.Header.Get("X-CSRF-Token")
-	}
+	// Mutations use JSON and send the token in a header. Do not call FormValue:
+	// it parses the body and conflicts with the JSON decoder in the handler.
+	csrf := r.Header.Get("X-CSRF-Token")
 	if csrf == "" {
 		return "missing csrf token"
 	}
-	// Verify against the expected token derived from the request.
-	expected := generateCSRF(r)
-	if csrf != expected {
+	expected := generateCSRF()
+	if subtle.ConstantTimeCompare([]byte(csrf), []byte(expected)) != 1 {
 		return "invalid csrf token"
 	}
 	return ""
 }
 
-// generateCSRF returns a deterministic CSRF token for this request.
-// The server embeds this in the page; the browser must echo it on POST.
-func generateCSRF(r *http.Request) string {
-	// Return the per-process CSRF key as a hex token.
-	// The server embeds this in the page; the browser must echo it on POST.
+// generateCSRF returns the per-process CSRF token embedded in the page.
+func generateCSRF() string {
 	return fmt.Sprintf("%x", dashCSRFKey[:16]) // 16-byte hex token
+}
+
+// dashboardHandler wraps mux with security headers and the dashboard auth
+// policy. It is separate from StartDashboard so tests can exercise the policy
+// without binding a socket.
+func dashboardHandler(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+
+		mutationPath := r.URL.Path == "/api/submit" || r.URL.Path == "/api/approve"
+		if mutationPath && r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSONError(w, http.StatusMethodNotAllowed, "POST only")
+			return
+		}
+		mutation := mutationPath && r.Method == http.MethodPost
+
+		// Mutation endpoints always require the token, even on loopback.
+		if mutation {
+			if checkToken(r, true) != "" {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(strings.ToLower(ct), "application/json") {
+				writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+				return
+			}
+		}
+
+		// Read endpoints require the token only for non-loopback clients.
+		if checkToken(r, false) != "" {
+			if r.URL.Path == "/" {
+				// For the page itself, show a token prompt.
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = fmt.Fprint(w, `<html><body><h3>Dashboard requires authentication</h3>
+					<p>Pass the token via the <code>?token=</code> query parameter.</p>
+					<form method="get"><input name="token" placeholder="token"><button>Submit</button></form>
+					</body></html>`)
+				return
+			}
+			if isSSE(r) {
+				w.Header().Set("Content-Type", "text/event-stream")
+			} else {
+				w.Header().Set("Content-Type", "application/json")
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
+
+		if mutation {
+			if !validMutationOrigin(r) {
+				writeJSONError(w, http.StatusForbidden, "cross-origin request rejected")
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, maxMutationBody)
+			if csrfErr := checkCSRF(r); csrfErr != "" {
+				writeJSONError(w, http.StatusForbidden, csrfErr)
+				return
+			}
+		}
+
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // startDashboard subscribes to the core.Bus and serves the dashboard on addr.
 // Runs in a goroutine; returns immediately. Best-effort — a bind failure
 // warns and the agent continues (the dashboard is optional).
 func StartDashboard(addr string) {
-	initDashCSRFKey()
+	if err := initDashCSRFKey(); err != nil {
+		core.EmitError("dashboard: cannot initialize CSRF key: " + err.Error() + " (continuing without dashboard)")
+		return
+	}
 
-	// Warn if binding non-loopback without a token.
+	// Fail closed: a non-loopback listener requires an explicitly configured
+	// token. For loopback, generate a per-process token so mutations are still
+	// authenticated; the served page receives it automatically.
 	if !isLoopback(addr) && dashToken == "" {
-		core.EmitError("dashboard: WARNING — binding non-loopback (" + addr + ") without a token. Use -dash-token to set one.")
+		core.EmitError("dashboard: refusing to bind non-loopback (" + addr + ") without -dash-token")
+		return
+	}
+	if !ensureDashToken() {
+		core.EmitError("dashboard: cannot generate a session token (continuing without dashboard)")
+		return
 	}
 
 	core.Bus.Subscribe(dash)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", dashIndexHandler)
+	mux.HandleFunc("/dashboard.js", dashJSHandler)
 	mux.HandleFunc("/events", dashEventsHandler)
 	mux.HandleFunc("/api/state", dashStateHandler)
 	mux.HandleFunc("/api/sessions", dashSessionsHandler)
@@ -175,72 +274,23 @@ func StartDashboard(addr string) {
 	mux.HandleFunc("/api/approve", dashApproveHandler)
 
 	// Wrap the mux with auth and security headers.
-	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Add security headers to every response.
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; script-src 'unsafe-inline'; base-uri 'none'; form-action 'self'")
+	//
+	// Policy:
+	//   - Read endpoints require the token only for non-loopback clients.
+	//   - Mutation endpoints (POST) require the token for EVERY client,
+	//     including loopback: a malicious page in the user's browser can issue
+	//     loopback requests. Loopback gets a per-process token from the served
+	//     page, so the browser can still submit while cross-site pages cannot.
+	//   - Every mutation also requires a valid CSRF token and a same-origin
+	//     Origin header, plus a bounded request body.
+	wrapped := dashboardHandler(mux)
 
-		// Check token for non-loopback clients on authenticated endpoints.
-		if dashToken != "" && !isLoopback(r.RemoteAddr) {
-			if err := checkToken(r); err != "" {
-				if r.URL.Path == "/" {
-					// For the page itself, show a token prompt.
-					w.Header().Set("Content-Type", "text/html; charset=utf-8")
-					_, _ = fmt.Fprint(w, `<html><body><h3>Dashboard requires authentication</h3>
-						<p>Pass the token via the <code>?token=</code> query parameter.</p>
-						<form method="get"><input name="token" placeholder="token"><button>Submit</button></form>
-						</body></html>`)
-					return
-				}
-				if isSSE(r) {
-					w.Header().Set("Content-Type", "text/event-stream")
-				} else {
-					w.Header().Set("Content-Type", "application/json")
-				}
-				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
-				return
-			}
-		}
-
-		// Check CSRF for POST endpoints (write operations).
-		if r.Method == http.MethodPost {
-			// Parse form body to extract CSRF token.
-			if r.Header.Get("Content-Type") == "application/json" {
-				// For JSON requests, check X-CSRF-Token header.
-				if dashToken != "" && !isLoopback(r.RemoteAddr) {
-					csrfErr := checkCSRF(r)
-					if csrfErr != "" {
-						w.Header().Set("Content-Type", "application/json")
-						w.WriteHeader(http.StatusForbidden)
-						_, _ = w.Write([]byte(`{"error":"` + csrfErr + `"}`))
-						return
-					}
-				}
-			} else {
-				if err := r.ParseForm(); err != nil {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusBadRequest)
-					_, _ = w.Write([]byte(`{"error":"invalid form"}`))
-					return
-				}
-				if dashToken != "" && !isLoopback(r.RemoteAddr) {
-					csrfErr := checkCSRF(r)
-					if csrfErr != "" {
-						w.Header().Set("Content-Type", "application/json")
-						w.WriteHeader(http.StatusForbidden)
-						_, _ = w.Write([]byte(`{"error":"` + csrfErr + `"}`))
-						return
-					}
-				}
-			}
-		}
-
-		mux.ServeHTTP(w, r)
-	})
-
-	srv := &http.Server{Addr: addr, Handler: wrapped}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           wrapped,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	go func() {
 		mode := "read-only"
 		if dashAllowWrite {
@@ -256,6 +306,16 @@ func StartDashboard(addr string) {
 // isSSE checks if the request expects an SSE response.
 func isSSE(r *http.Request) bool {
 	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+}
+
+// maxMutationBody bounds POST bodies so a client cannot exhaust memory.
+const maxMutationBody = 64 << 10 // 64 KiB
+
+// writeJSONError writes a JSON error response with the given status.
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
 // dashEventsHandler is the SSE stream: pushes every core.Bus event to the browser.
@@ -401,27 +461,38 @@ var dashAllowWrite bool
 func SetDashWrite(allow bool) { dashAllowWrite = allow }
 
 // dashToken is the shared-secret token for dashboard authentication.
-// When set, non-loopback clients must present it via the ?token= query
-// parameter. Loopback (127.0.0.1/::1) clients connect without a token.
+// SetDashToken installs the user-provided token; StartDashboard generates a
+// per-process token when none is configured so mutation endpoints are never
+// unauthenticated, even on loopback.
 var dashToken string
 
 // SetDashToken sets the shared-secret token for the dashboard.
-// When empty, no authentication is required (loopback clients still
-// get security headers; non-loopback clients get a warning).
+// When empty, StartDashboard generates a random per-process token.
 func SetDashToken(t string) { dashToken = t }
 
 // dashCSRFKey is the per-process secret used to generate CSRF tokens.
 var dashCSRFKey [32]byte
 
 // initDashCSRFKey initializes the CSRF key from crypto/rand at startup.
-func initDashCSRFKey() {
-	if _, err := rand.Read(dashCSRFKey[:]); err != nil {
-		// Extremely unlikely; fall back to a zero key (CSRF still works,
-		// but the key is predictable — only acceptable for testing).
-		for i := range dashCSRFKey {
-			dashCSRFKey[i] = byte(i)
-		}
+// It returns an error rather than falling back to a predictable key: a
+// predictable key makes CSRF protection meaningless, so startup fails closed.
+func initDashCSRFKey() error {
+	_, err := rand.Read(dashCSRFKey[:])
+	return err
+}
+
+// ensureDashToken generates a random dashboard token when the user did not
+// configure one. It returns false if secure random generation fails.
+func ensureDashToken() bool {
+	if dashToken != "" {
+		return true
 	}
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return false
+	}
+	dashToken = hex.EncodeToString(b[:])
+	return true
 }
 
 // dashApproveHandler receives an approval decision from the browser
@@ -457,14 +528,28 @@ func dashApproveHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// dashIndexHandler serves the dashboard page. The script and style are static
+// assets; per-process secrets are exposed only through meta tags on this
+// authenticated document, never interpolated into JavaScript.
 func dashIndexHandler(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	// Embed the per-process CSRF key into the page so the browser can
-	// echo it on POST. The key is fixed for the server lifetime.
-	html := fmt.Sprintf(dashHTML, fmt.Sprintf("%x", dashCSRFKey[:16]))
+	w.Header().Set("Cache-Control", "no-store")
+	html := strings.NewReplacer(
+		"%CSRF_TOKEN%", html.EscapeString(generateCSRF()),
+		"%DASH_TOKEN%", html.EscapeString(dashToken),
+		"%DASH_TOKEN_URL%", url.QueryEscape(dashToken),
+	).Replace(dashHTML)
 	_, _ = fmt.Fprint(w, html)
+}
+
+// dashJSHandler serves the dashboard script as a same-origin static asset.
+// Keeping script out of the HTML lets the CSP forbid inline script entirely.
+func dashJSHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = fmt.Fprint(w, dashJS)
 }

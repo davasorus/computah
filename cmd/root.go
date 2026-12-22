@@ -77,7 +77,7 @@ func init() {
 	_ = viper.BindPFlag("model", rootCmd.PersistentFlags().Lookup("model"))
 	_ = viper.BindPFlag("dash-token", rootCmd.PersistentFlags().Lookup("dash-token"))
 
-	rootCmd.AddCommand(runCmd, execCmd, evalCmd, dashboardCmd, versionCmd, configCmd)
+	rootCmd.AddCommand(runCmd, execCmd, evalCmd, dashboardCmd, versionCmd, configCmd, trustToolsCmd)
 }
 
 // initConfig wires Viper: it reads an optional config file and COMPUTAH_* env
@@ -115,6 +115,11 @@ func baseOptions() agent.Options {
 		RunHeadless:    web.RunHeadless,
 		SetDashWrite:   web.SetDashWrite,
 		SetDashToken:   web.SetDashToken,
+		DashToken:      resolvedDashToken(),
 		RunTUI:         tui.RunTUI,
 	}
 }
+
+// resolvedDashToken lets --dash-token, COMPUTAH_DASH_TOKEN, or the config file
+// supply the dashboard token. Empty means no token is configured.
+func resolvedDashToken() string { return viper.GetString("dash-token") }

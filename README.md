@@ -116,18 +116,36 @@ drops anything. `set` rejects unknown keys, so a typo can't corrupt the file.
 | `hooks` | — | shell commands at lifecycle points (see below) |
 | `mcp_servers` | — | external tool servers (see below) |
 
+### Repository command tools
+
+Computah does not load `.agent/tools/*.json` from a repository by default. These
+manifests can run executable code. Review the manifests before you trust them.
+
+```bash
+computah trust-tools [workdir]
+```
+
+Trust binds to the canonical repository path and the exact manifest contents.
+Run the command again after a manifest change. Personal tools in
+`~/.agent/tools` remain trusted.
+
 ### Hooks
 
-`hooks` maps a lifecycle point to a shell command. `{file}` and `{cmd}` are
-substituted; a **nonzero `pre_command` exit blocks the command**.
+`hooks` maps a lifecycle point to a shell command. Hook values use environment
+variables. `post_edit` uses `COMPUTAH_HOOK_FILE`. `pre_command` uses
+`COMPUTAH_HOOK_CMD`. Quote each variable in the hook command. A **nonzero
+`pre_command` exit blocks the command**.
 
 ```json
 "hooks": {
-  "post_edit":   "gofmt -w {file}",
+  "post_edit":   "gofmt -w \"$COMPUTAH_HOOK_FILE\"",
   "pre_command": "true",
   "post_turn":   "git status -sb"
 }
 ```
+
+The environment passes file paths and commands as data. Do not use the old
+`{file}` or `{cmd}` placeholders.
 
 ### MCP servers
 

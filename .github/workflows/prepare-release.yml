@@ -63,9 +63,8 @@ jobs:
 
       - name: install svu
         if: ${{ inputs.version == '' }}
-        # Pin svu to a version compatible with the repo Go toolchain.
-        # svu v3.4.2+ requires Go 1.27.3, but this repo uses Go 1.26.0.
-        run: go install github.com/caarlos0/svu/v3@v3.4.1
+        # go.mod requires Go 1.27.5, which supports current svu releases.
+        run: go install github.com/caarlos0/svu/v3@latest
 
       - name: compute next version
         id: next

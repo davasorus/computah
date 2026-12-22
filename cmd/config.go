@@ -280,9 +280,10 @@ var configRemoveMCPCmd = &cobra.Command{
 var configSetHookCmd = &cobra.Command{
 	Use:   "set-hook <post_edit|pre_command|post_turn> <command>",
 	Short: "Set a lifecycle hook",
-	Long: "Set a shell hook. {file} (post_edit) and {cmd} (pre_command) are\n" +
-		"substituted; a nonzero pre_command exit BLOCKS the command.\n\n" +
-		"  computah config set-hook post_edit \"gofmt -w {file}\"",
+	Long: "Set a shell hook. post_edit receives COMPUTAH_HOOK_FILE.\n" +
+		"pre_command receives COMPUTAH_HOOK_CMD. Quote the variables.\n" +
+		"A nonzero pre_command exit BLOCKS the command.\n\n" +
+		"  computah config set-hook post_edit 'gofmt -w \"$COMPUTAH_HOOK_FILE\"'",
 	Args: cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name, command := args[0], args[1]
