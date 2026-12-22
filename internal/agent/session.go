@@ -175,7 +175,8 @@ type SessionStore struct {
 	dir       string
 	name      string // optional fixed filename (evals); default = timestamp
 	file      *os.File
-	persisted int // messages already written to the current file
+	closed    bool // Close ran; a later Append reopens the same transcript
+	persisted int  // messages already written to the current file
 
 	summaryMu        sync.Mutex
 	summaryCache     map[string]sessionSummaryCache
@@ -269,18 +270,15 @@ func (st *SessionStore) Append(messages []Message) {
 		return
 	}
 	if st.file == nil {
-		base := st.name
-		if base == "" {
-			base = time.Now().Format("20060102-150405")
-		}
-		name := filepath.Join(st.dir, base+".jsonl")
-		f, err := os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		f, base, err := openSessionFile(st.dir, st.name)
 		if err != nil {
 			st.dir = "" // disable quietly rather than nag every turn
 			return
 		}
 		_ = f.Chmod(0o600)
 		st.file = f
+		st.name = base
+		st.closed = false
 	}
 	enc := json.NewEncoder(st.file)
 	for ; st.persisted < len(messages); st.persisted++ {
@@ -295,19 +293,64 @@ func (st *SessionStore) Append(messages []Message) {
 func (st *SessionStore) Rotate() {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.file != nil {
-		_ = st.file.Close()
-		st.file = nil
-	}
+	_ = st.closeFileLocked()
+	st.closed = false
 	st.persisted = 0
 }
 
+// Close releases the current transcript but keeps its filename for status,
+// titles, and resume messages after shutdown. A later Append reopens the same
+// file and writes only messages that are not already on disk.
+func (st *SessionStore) Close() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	_ = st.closeFileLocked()
+	st.closed = true
+}
+
+func (st *SessionStore) closeFileLocked() error {
+	if st.file == nil {
+		return nil
+	}
+	err := st.file.Close()
+	st.file = nil
+	return err
+}
+
+// Closed reports whether Close has run and no transcript is open.
+func (st *SessionStore) Closed() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.closed && st.file == nil
+}
+
+// HasTranscript reports whether this store has opened a transcript file.
+// It remains true after Close so shutdown paths can report saved work.
+func (st *SessionStore) HasTranscript() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.dir != "" && (st.file != nil || st.name != "")
+}
+
+// Path returns the current transcript path, or the session directory before
+// the first append. It remains valid after Close.
 func (st *SessionStore) Path() string {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.file != nil {
 		return st.file.Name()
 	}
+	if st.closed && st.dir != "" && st.name != "" {
+		return filepath.Join(st.dir, st.name+".jsonl")
+	}
+	return st.dir
+}
+
+// Dir returns the session directory. It is empty when persistence is
+// disabled. Path returns this directory before the first append.
+func (st *SessionStore) Dir() string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	return st.dir
 }
 
@@ -399,6 +442,50 @@ func loadSession(path string, tail int) ([]Message, error) {
 // stored as a sidecar <session>.title file (the .jsonl transcript format
 // stays untouched and forward-compatible).
 
+// openSessionFile reserves a collision-free transcript with O_EXCL. A
+// timestamp-only name collides when two sessions start in one second; the
+// suffix loop keeps concurrent sessions from appending to each other's file.
+// Fixed names (evals) keep the historical append semantics.
+func openSessionFile(dir, base string) (*os.File, string, error) {
+	if base != "" {
+		name := filepath.Join(dir, base+".jsonl")
+		f, err := os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		return f, base, err
+	}
+	base = time.Now().Format("20060102-150405")
+	for i := 0; ; i++ {
+		candidate := base
+		if i > 0 {
+			candidate = fmt.Sprintf("%s-%d", base, i+1)
+		}
+		name := filepath.Join(dir, candidate+".jsonl")
+		f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			return f, candidate, nil
+		}
+		if !os.IsExist(err) {
+			return nil, "", err
+		}
+	}
+}
+
+// uniqueSessionBase returns a session filename stem that does not collide
+// with an existing transcript. It is used by fork paths; Append uses
+// openSessionFile so the name reservation is atomic.
+func uniqueSessionBase(dir, stamp, suffix string) string {
+	base := stamp + suffix
+	if dir == "" {
+		return base
+	}
+	candidate := base
+	for i := 2; ; i++ {
+		if _, err := os.Stat(filepath.Join(dir, candidate+".jsonl")); os.IsNotExist(err) {
+			return candidate
+		}
+		candidate = fmt.Sprintf("%s-%d", base, i)
+	}
+}
+
 // titlePath returns the sidecar title file for a session jsonl path.
 func titlePath(sessionPath string) string {
 	return strings.TrimSuffix(sessionPath, ".jsonl") + ".title"
@@ -413,9 +500,10 @@ func sessionTitle(sessionPath string) string {
 }
 
 // generateTitle asks the model for a one-line session title and writes the
-// sidecar. Best-effort and quiet: run at exit, never worth an error.
+// sidecar. Best-effort and quiet: run at exit, never worth an error. The
+// transcript may already be closed, but its path remains available.
 func (st *SessionStore) generateTitle(messages []Message) {
-	if st.file == nil || sessionTitle(st.Path()) != "" {
+	if !st.HasTranscript() || sessionTitle(st.Path()) != "" {
 		return
 	}
 	// Only sessions with real content deserve a title (and a model call).
@@ -468,7 +556,7 @@ func (st *SessionStore) Fork(messages []Message) (string, error) {
 		_ = st.file.Close()
 	}
 	parent := filepath.Base(st.Path())
-	st.name = time.Now().Format("20060102-150405") + "-fork"
+	st.name = uniqueSessionBase(st.dir, time.Now().Format("20060102-150405"), "-fork")
 	st.file = nil
 	st.persisted = 0
 	st.Append(messages) // opens the new file and writes the full history
@@ -643,10 +731,7 @@ func Compact(baseURL, model string, messages []Message, st *SessionStore) []Mess
 		emitLine("(nothing to compact yet)")
 		return messages
 	}
-	messages = append(messages, Message{
-		Role:    "user",
-		Content: promptCompactRequest(),
-	})
+	messages = append(messages, harnessUserMessage(promptCompactRequest()))
 	reply, intr, err := streamChat(baseURL, model, messages)
 	if intr {
 		emitLine("\n(compact interrupted — session unchanged)")
@@ -658,7 +743,7 @@ func Compact(baseURL, model string, messages []Message, st *SessionStore) []Mess
 	}
 	fresh := []Message{
 		messages[0], // the system prompt
-		{Role: "user", Content: promptCompactCarryOver(reply.Content)},
+		{Role: "user", Content: promptCompactCarryOver(reply.Content), Origin: OriginHarness},
 		{Role: "assistant", Content: "Understood — continuing from that context."},
 	}
 	st.Rotate()

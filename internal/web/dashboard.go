@@ -34,6 +34,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/davasorus/computah/internal/agent"
 	"github.com/davasorus/computah/internal/core"
@@ -53,14 +54,38 @@ type dashboard struct {
 	mu      sync.Mutex
 	clients map[*dashClient]bool
 	ring    []core.Event // recent events, replayed to new connections so a fresh browser isn't blank
+	dropped uint64       // events dropped because a browser could not keep up
 }
 
 const dashRingSize = 500
+
+// maxEventText bounds a single event's text payload. Large outputs (tool
+// results, diffs) must not sit in browser memory or consume the ring.
+const maxEventText = 32 << 10
+
+// boundedEvent truncates oversized event text while preserving valid UTF-8.
+func boundedEvent(e core.Event) core.Event {
+	if len(e.Text) > maxEventText {
+		n := maxEventText
+		for n > 0 && !utf8.ValidString(e.Text[:n]) {
+			n--
+		}
+		e.Text = e.Text[:n] + "…[truncated]"
+		meta := make(map[string]string, len(e.Meta)+1)
+		for k, v := range e.Meta {
+			meta[k] = v
+		}
+		meta["truncated"] = "1"
+		e.Meta = meta
+	}
+	return e
+}
 
 var dash = &dashboard{clients: map[*dashClient]bool{}}
 
 // OnEvent is the core.Subscriber implementation — fan out to browsers + keep a ring.
 func (d *dashboard) OnEvent(e core.Event) {
+	e = boundedEvent(e)
 	d.mu.Lock()
 	d.ring = append(d.ring, e)
 	if len(d.ring) > dashRingSize {
@@ -81,8 +106,18 @@ func (d *dashboard) OnEvent(e core.Event) {
 		case c.ch <- e:
 		case <-c.done:
 		default: // slow client — drop rather than block the emit path
+			d.mu.Lock()
+			d.dropped++
+			d.mu.Unlock()
 		}
 	}
+}
+
+// DropCount reports events dropped for slow browser clients.
+func (d *dashboard) DropCount() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.dropped
 }
 
 func (d *dashboard) addClient() *dashClient {
@@ -383,7 +418,10 @@ func dashStateHandler(w http.ResponseWriter, r *http.Request) {
 	td := agent.Todos()
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"stats": st, "todos": td, "can_submit": dashAllowWrite})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"stats": st, "todos": td, "can_submit": dashAllowWrite,
+		"dropped_events": dash.DropCount(),
+	})
 }
 
 // dashSessionsHandler returns the list of persisted sessions for the running

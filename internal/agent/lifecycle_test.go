@@ -227,9 +227,9 @@ func TestSessionPermissionsAndHardening(t *testing.T) {
 		t.Skip("POSIX permission bits are not enforced on Windows")
 	}
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	workdir := t.TempDir()
-	st := newSessionStore(workdir)
+	st := newTestSessionStore(t, workdir)
 	if st.dir == "" {
 		t.Fatal("session store unexpectedly disabled")
 	}
@@ -255,7 +255,7 @@ func TestSessionPermissionsAndHardening(t *testing.T) {
 	if err := os.Chmod(st.dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	st2 := newSessionStore(workdir)
+	st2 := newTestSessionStore(t, workdir)
 	for path, want := range map[string]os.FileMode{st2.dir: 0o700, legacy: 0o600, title: 0o600} {
 		info, err := os.Stat(path)
 		if err != nil {
@@ -277,7 +277,7 @@ func TestSessionPermissionsAndHardening(t *testing.T) {
 	if err := os.Chmod(other, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_ = newSessionStore(t.TempDir())
+	_ = newTestSessionStore(t, t.TempDir())
 	for path, want := range map[string]os.FileMode{other: 0o700, otherTranscript: 0o600} {
 		info, err := os.Stat(path)
 		if err != nil {
@@ -299,8 +299,8 @@ func TestSessionPermissionsAndHardening(t *testing.T) {
 
 func TestSessionSummaryCacheIncrementalAndInvalidation(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	st := newSessionStore(t.TempDir())
+	setTestHome(t, home)
+	st := newTestSessionStore(t, t.TempDir())
 	if st.dir == "" {
 		t.Fatal("session store disabled")
 	}
@@ -380,8 +380,8 @@ func TestSessionSummaryCacheIncrementalAndInvalidation(t *testing.T) {
 
 func TestSessionSummaryCacheConcurrentWithAppend(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	st := newSessionStore(t.TempDir())
+	setTestHome(t, home)
+	st := newTestSessionStore(t, t.TempDir())
 	path := filepath.Join(st.dir, "20260101-000001.jsonl")
 	if err := os.WriteFile(path, []byte("{\"role\":\"user\",\"content\":\"one\"}\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -416,8 +416,8 @@ func TestSessionSummaryCacheConcurrentWithAppend(t *testing.T) {
 
 func TestSessionSummaryCacheDetectsSameSizeRewriteWithSameModtime(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	st := newSessionStore(t.TempDir())
+	setTestHome(t, home)
+	st := newTestSessionStore(t, t.TempDir())
 	path := filepath.Join(st.dir, "20260101-000002.jsonl")
 	original := []byte("{\"role\":\"user\",\"content\":\"old prompt\"}\n")
 	replacement := []byte("{\"role\":\"user\",\"content\":\"new prompt\"}\n")
@@ -448,8 +448,8 @@ func TestSessionSummaryCacheDetectsSameSizeRewriteWithSameModtime(t *testing.T) 
 
 func TestSessionSummaryTitleSidecarUsesContentWhenMetadataMatches(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	st := newSessionStore(t.TempDir())
+	setTestHome(t, home)
+	st := newTestSessionStore(t, t.TempDir())
 	path := filepath.Join(st.dir, "20260101-000004.jsonl")
 	originalTranscript := []byte("{\"role\":\"user\",\"content\":\"transcript prompt\"}\n")
 	if err := os.WriteFile(path, originalTranscript, 0o600); err != nil {
@@ -487,8 +487,8 @@ func TestSessionSummaryTitleSidecarUsesContentWhenMetadataMatches(t *testing.T) 
 
 func TestSessionSummaryDoesNotCachePartialFinalLine(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	st := newSessionStore(t.TempDir())
+	setTestHome(t, home)
+	st := newTestSessionStore(t, t.TempDir())
 	path := filepath.Join(st.dir, "20260101-000003.jsonl")
 	full := "{\"role\":\"user\",\"content\":\"first\"}\n"
 	partial := "{\"role\":\"user\",\"content\":\"second\"}"
@@ -517,12 +517,13 @@ func TestCommandToolProcessTreeTermination(t *testing.T) {
 	preserveRuntime(t)
 	_, cancel := StartRuntime()
 	defer cancel()
+	setHelperProcessEnv(t)
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "child.pid")
 	manifest := cmdToolManifest{
 		Name:        "spawn",
 		Description: "test",
-		Command:     windowsShellCommand(pidFile),
+		Command:     spawnHelperProcess(pidFile),
 		ReadOnly:    true,
 	}
 	out := runCommandTool(&Sandbox{Root: dir}, manifest, dir, 150*time.Millisecond, map[string]any{})
@@ -548,9 +549,10 @@ func TestCommandToolProcessTreeTermination(t *testing.T) {
 }
 
 func TestMCPStopTerminatesStdioDescendants(t *testing.T) {
+	setHelperProcessEnv(t)
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "mcp-child.pid")
-	args := windowsShellCommand(pidFile)
+	args := spawnHelperProcess(pidFile)
 	cmd := exec.CommandContext(context.Background(), args[0], args[1:]...)
 	cmd.Dir = dir
 	setProcessGroup(cmd)

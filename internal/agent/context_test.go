@@ -113,3 +113,25 @@ func TestDistillShortSessionPassthrough(t *testing.T) {
 		t.Fatal("short sessions must keep the instruction last")
 	}
 }
+
+func TestDistillUsesTypedOrigins(t *testing.T) {
+	sb := &Sandbox{Root: t.TempDir()}
+	msgs := []Message{
+		{Role: "system", Content: "S"},
+		{Role: "user", Content: "real goal", Origin: OriginUser},
+		{Role: "user", Content: "[Progress check — synthetic]", Origin: OriginHarness},
+		{Role: "user", Content: "[verify] failed", Origin: OriginHarness},
+		{Role: "user", Content: "real follow-up", Origin: OriginUser},
+	}
+	wire := distill(msgs, sb)
+	joined := ""
+	for _, m := range wire {
+		joined += m.Content + "\n"
+	}
+	if strings.Contains(joined, "Progress check") || strings.Contains(joined, "[verify]") {
+		t.Fatal("harness-origin messages leaked into distilled dialogue")
+	}
+	if !strings.Contains(joined, "real goal") || !strings.Contains(joined, "real follow-up") {
+		t.Fatal("real user dialogue must survive")
+	}
+}

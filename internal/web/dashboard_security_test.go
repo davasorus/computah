@@ -228,6 +228,31 @@ func TestDashboardCSPForbidsInlineScript(t *testing.T) {
 	}
 }
 
+func TestDashboardAccessibleControls(t *testing.T) {
+	for _, want := range []string{
+		`role="status" aria-live="polite"`,
+		`id="prompt"`,
+		`aria-label="Prompt for the agent"`,
+		`aria-label="Send prompt"`,
+	} {
+		if !strings.Contains(dashHTML, want) {
+			t.Fatalf("dashboard markup missing accessibility attribute %q", want)
+		}
+	}
+	for _, want := range []string{
+		`box.setAttribute('role', 'group')`,
+		`'Approval required for '`,
+		`question.setAttribute('role', 'status')`,
+		`yes.setAttribute('aria-label', 'Approve once')`,
+		`always.setAttribute('aria-label', 'Always approve ' + String(ev.tool || 'tool'));`,
+		`no.setAttribute('aria-label', 'Deny approval')`,
+	} {
+		if !strings.Contains(dashJS, want) {
+			t.Fatalf("dashboard script missing accessibility behavior %q", want)
+		}
+	}
+}
+
 func TestDashboardJSAsset(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/dashboard.js", nil)
 	w := httptest.NewRecorder()

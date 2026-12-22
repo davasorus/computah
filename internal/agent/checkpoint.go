@@ -51,6 +51,32 @@ func inGitRepo(root string) bool {
 	return err == nil
 }
 
+// parseGitObjectID extracts a full object ID from command output that may
+// also contain Git warnings (for example, CRLF conversion notices on
+// Windows). Only a complete hexadecimal object ID is accepted.
+func parseGitObjectID(out string) string {
+	for _, field := range strings.Fields(out) {
+		if len(field) != 40 && len(field) != 64 {
+			continue
+		}
+		valid := true
+		for _, r := range field {
+			if !isHexDigit(r) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return field
+		}
+	}
+	return ""
+}
+
+func isHexDigit(r rune) bool {
+	return r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F'
+}
+
 // takeCheckpoint snapshots the tree before a model turn. Failures are
 // silent by design — a checkpoint problem must never block actual work.
 func takeCheckpoint(root, prompt string) {
@@ -61,6 +87,7 @@ func takeCheckpoint(root, prompt string) {
 	if err != nil {
 		return
 	}
+	hash = parseGitObjectID(hash)
 	if len(prompt) > 50 {
 		prompt = prompt[:50] + "…"
 	}
@@ -140,7 +167,7 @@ func handleCommit(root string) {
 	if len(diff) > 20*1024 {
 		diff = diff[:20*1024] + "\n...[diff truncated for message generation]"
 	}
-	core.EmitStatus(tint(cDim, "  (generating commit message from the diff)"))
+	core.EmitStatusC(cDim, "  (generating commit message from the diff)")
 	msgs := []Message{
 		{Role: "system", Content: promptCommitSystem()},
 		{Role: "user", Content: "Changed files:\n" + status + "\n\nDiff:\n" + diff},

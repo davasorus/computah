@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -77,6 +78,9 @@ func TestShrinkOldToolResultsBoundaries(t *testing.T) {
 }
 
 func TestExecShellKillsProcessGroup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell process groups are not available on Windows")
+	}
 	old := commandTimeout
 	commandTimeout = 1 * time.Second
 	defer func() { commandTimeout = old }()

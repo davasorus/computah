@@ -194,7 +194,7 @@ func TestAutoApprovedCode(t *testing.T) {
 	// Isolate from the real user's ~/.agent/allow.txt: autoApproved consults
 	// userAllowPrefixes(), and without this the test's result depends on
 	// whatever prefixes a real session has accumulated on this machine.
-	t.Setenv("HOME", t.TempDir())
+	setTestHome(t, t.TempDir())
 	cases := map[string]bool{
 		"code":                        true,  // exact
 		"code .":                      true,  // open workdir
@@ -220,8 +220,8 @@ func TestAutoApprovedCode(t *testing.T) {
 // messages never rewrites them: disk keeps full fidelity.
 func TestAppendThenShrinkKeepsDiskFullFidelity(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	st := newSessionStore(dir)
+	setTestHome(t, dir)
+	st := newTestSessionStore(t, dir)
 	big := strings.Repeat("z", 10_000)
 	msgs := []Message{
 		{Role: "system", Content: "sys"},

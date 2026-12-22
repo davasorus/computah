@@ -32,6 +32,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // --- messages piped from the bus / turn runner into the tea loop ---
@@ -40,6 +41,9 @@ type busMsg core.Event    // a bus event forwarded into the model
 type turnDoneMsg struct{} // the current turn finished
 type turnErrMsg struct{ err string }
 type tickMsg struct{} // periodic rail refresh (todos/stats)
+type resizeMsg struct {
+	gen int
+}
 type browserPromptMsg struct{ text string }
 
 type approvalRequestMsg struct {
@@ -84,6 +88,18 @@ type tuiModel struct {
 	approval *approvalRequestMsg
 	// owner serializes turns, shell, file, and command operations.
 	owner *tuiOwner
+
+	// pending resize is committed after a short debounce so a drag does not
+	// re-render the whole transcript on every intermediate size.
+	resizePending bool
+	resizeGen     int
+	sized         bool
+
+	// blockCache avoids re-rendering unchanged transcript blocks during
+	// high-frequency streaming updates. Keys are indexes into lines; the
+	// signature detects content changes (assistant lines append in place).
+	blockCache map[int]string
+	blockSig   map[int]string
 }
 
 // styleForRole maps a canonical core.Role to the TUI's lipgloss style, so the
@@ -125,7 +141,10 @@ func newTUIModel(submit func(string), _ *[]core.Message, _ *agent.SessionStore) 
 	ti.Focus()
 	ti.Prompt = "❯ "
 	vp := viewport.New(80, 20)
-	return &tuiModel{input: ti, vp: vp, submit: submit, hist: newTUIHistory()}
+	return &tuiModel{
+		input: ti, vp: vp, submit: submit, hist: newTUIHistory(),
+		blockCache: map[int]string{}, blockSig: map[int]string{},
+	}
 }
 
 func (m *tuiModel) Init() tea.Cmd { return tea.Batch(textinput.Blink, tickCmd()) }
@@ -135,19 +154,26 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		railW := 30
-		if m.width < 80 {
-			railW = 0 // hide rail on narrow terminals
+		// First resize commits immediately so the initial frame is right.
+		// Subsequent resize events are debounced: a terminal drag emits a
+		// burst of sizes, and reflowing the full transcript for each one is
+		// wasted work and visible flicker.
+		if !m.sized {
+			m.sized = true
+			m.applySize()
+			return m, nil
 		}
-		m.vp.Width = m.width - railW - 1
-		// Reserve exactly 3 lines: top bar + input + status.
-		bodyH := m.height - 3
-		if bodyH < 1 {
-			bodyH = 1
+		m.resizeGen++
+		m.resizePending = true
+		gen := m.resizeGen
+		return m, tea.Tick(60*time.Millisecond, func(time.Time) tea.Msg { return resizeMsg{gen: gen} })
+	case resizeMsg:
+		if msg.gen != m.resizeGen {
+			return m, nil // superseded by a newer resize
 		}
-		m.vp.Height = bodyH
-		m.input.Width = m.width - 4
-		m.reflow()
+		m.resizePending = false
+		m.applySize()
+		return m, nil
 	case tea.KeyMsg:
 		// Guard: if submit is nil the model is not fully initialized.
 		if m.submit == nil {
@@ -238,6 +264,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.mlOn {
 				m.mlBuf = append(m.mlBuf, raw)
 				m.input.Reset()
+				m.applySize()
 				return m, nil
 			}
 
@@ -510,29 +537,99 @@ func (m *tuiModel) startPrompt(text string) {
 	go m.submit(text)
 }
 
-// reflow rebuilds the viewport content and pins to bottom.
+// applySize computes the viewport and input dimensions for the current
+// terminal size. It centralizes the layout so transcript, composer, rail, and
+// status fit without overlap.
+func (m *tuiModel) applySize() {
+	w, h := m.width, m.height
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+	inputRows := m.inputHeight()
+	topRows, statusRows := m.chromeRows(inputRows)
+	railW := 0
+	if w >= 80 {
+		railW = 30
+	}
+	mainW := w
+	if railW > 0 {
+		// border left + padding left, matching renderRail.
+		mainW -= railW + 2
+		if mainW < 10 {
+			mainW = 10
+		}
+	}
+	m.vp.Width = mainW
+	m.vp.Height = h - topRows - statusRows - inputRows
+	if m.vp.Height < 0 {
+		m.vp.Height = 0
+	}
+	m.input.Width = w - lipgloss.Width(m.input.Prompt) - 1
+	if m.input.Width < 1 {
+		m.input.Width = 1
+	}
+	m.reflow()
+}
+
+// inputHeight reserves one row for a single-line composer, more for an active
+// multiline buffer, and accounts for wrapped input.
+func (m *tuiModel) inputHeight() int {
+	rows := 1
+	if m.mlOn {
+		rows = len(m.mlBuf) + 1
+	}
+	if m.input.Value() != "" && m.input.Width > 0 {
+		rows = max(rows, (lipgloss.Width(m.input.Value())+m.input.Width-1)/m.input.Width)
+	}
+	return min(max(rows, 1), 8)
+}
+
+// chromeRows reports the fixed rows above and below the transcript. The input
+// is always shown; the top bar and status yield first on very short terminals
+// so the frame never exceeds the available height.
+func (m *tuiModel) chromeRows(inputRows int) (top, status int) {
+	top, status = 1, 1
+	switch {
+	case m.height <= 1+inputRows:
+		top, status = 0, 0
+	case m.height <= 2+inputRows:
+		top, status = 1, 0
+	}
+	return top, status
+}
+
+// reflow rebuilds the viewport content and pins to bottom. Rendered blocks are
+// cached by line index and a content/width signature, so streaming updates only
+// re-render the assistant block that changed instead of the whole transcript.
 func (m *tuiModel) reflow() {
 	w := m.vp.Width
 	if w < 10 {
 		w = 10
 	}
 	var b strings.Builder
-	for _, l := range m.lines {
+	for i, l := range m.lines {
 		var block string
 		if body, ok := strings.CutPrefix(l, "\x00asst"); ok {
-			// Tables are already constrained to width by renderMarkdownBlock;
-			// other assistant text needs soft word-wrapping (the bubbletea
-			// viewport clips rather than wraps long lines).
-			block = md.RenderMarkdownBlock(body, core.UseColor, w)
+			sig := l + "\x00w=" + fmt.Sprint(w) + "\x00c=" + fmt.Sprint(core.UseColor)
+			if m.blockSig[i] == sig {
+				block = m.blockCache[i]
+			} else {
+				// Tables are already constrained to width by
+				// renderMarkdownBlock; other assistant text needs soft
+				// word-wrapping (the viewport clips rather than wraps).
+				block = md.RenderMarkdownBlock(body, core.UseColor, w)
+				m.blockSig[i] = sig
+				m.blockCache[i] = block
+			}
 		} else if body, ok := strings.CutPrefix(l, "\x00raw"); ok {
 			// Pre-formatted (diff) — verbatim, no wrap, no markdown.
 			b.WriteString(body)
 			b.WriteByte('\n')
 			continue
 		} else if body, ok := cutOverwritePrefix(l); ok {
-			// In-place line (spinner/progress) — render like any other line;
-			// applyOverwrite already replaced it in m.lines rather than
-			// appending, so it never scrolls as a duplicate.
 			block = body
 		} else {
 			block = l
@@ -540,6 +637,13 @@ func (m *tuiModel) reflow() {
 		for _, line := range strings.Split(block, "\n") {
 			b.WriteString(wrapLine(line, w))
 			b.WriteByte('\n')
+		}
+	}
+	// Drop cache entries for lines that no longer exist.
+	for i := range m.blockCache {
+		if i >= len(m.lines) {
+			delete(m.blockCache, i)
+			delete(m.blockSig, i)
 		}
 	}
 	// Auto-scroll to follow new output ONLY if the user was already at the
@@ -568,7 +672,7 @@ func (m *tuiModel) View() string {
 		return "starting…"
 	}
 	railW := 30
-	if m.width < 80 {
+	if m.width < 80 || m.vp.Height == 0 {
 		railW = 0
 	}
 
@@ -577,7 +681,9 @@ func (m *tuiModel) View() string {
 	if th == "" && m.busy {
 		th = "working…"
 	}
-	bar := stBar.Width(m.width).Render(" agent · tui   " + th)
+	barText := ansi.Truncate(" agent · tui   "+th, m.width, "…")
+	topRows, statusRows := m.chromeRows(m.inputHeight())
+	bar := stBar.Width(m.width).Render(barText)
 
 	// main + rail
 	main := m.vp.View()
@@ -591,8 +697,23 @@ func (m *tuiModel) View() string {
 	// input + status
 	in := m.input.View()
 	status := stDim.Render(" enter to send · ctrl+c to quit")
+	if m.width < lipgloss.Width(status) {
+		status = ansi.Truncate(status, m.width, "…")
+	}
 
-	return lipgloss.JoinVertical(lipgloss.Left, bar, body, in, status)
+	rows := make([]string, 0, 4)
+	if topRows > 0 {
+		rows = append(rows, bar)
+	}
+	if m.vp.Height > 0 {
+		rows = append(rows, body)
+	}
+	if statusRows > 0 {
+		rows = append(rows, in, status)
+	} else {
+		rows = append(rows, in)
+	}
+	return lipgloss.JoinVertical(lipgloss.Left, rows...)
 }
 
 func (m *tuiModel) renderRail(w int) string {

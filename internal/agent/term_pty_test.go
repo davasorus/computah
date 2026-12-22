@@ -6,6 +6,7 @@ package agent
 // what passes here is what the terminal does.
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,9 @@ type lineResult struct {
 // fn, handing fn the master side to type into.
 func withPTY(t *testing.T, fn func(typeInto func(string), read func(prompt string) lineResult)) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("pseudo-terminals are not supported on Windows")
+	}
 	ptmx, tts, err := pty.Open()
 	if err != nil {
 		t.Fatal(err)

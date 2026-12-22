@@ -13,7 +13,11 @@ func TestConfinePath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("relative path within base rejected: %v", err)
 	}
-	if want := filepath.Join(base, "sub/file.go"); got != want {
+	wantBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(wantBase, "sub/file.go"); got != want {
 		t.Fatalf("got %q want %q", got, want)
 	}
 
@@ -22,11 +26,14 @@ func TestConfinePath(t *testing.T) {
 		t.Fatalf("base dir rejected: %v", err)
 	}
 
-	// Escape attempts must all be rejected.
+	// Escape attempts must all be rejected. Build an absolute path outside the
+	// base directory on the same volume so Windows exercises the same escape
+	// check as Unix.
+	outside := filepath.Join(filepath.Dir(base), "outside-"+filepath.Base(base), "win.ini")
 	for _, bad := range []string{
 		"../../etc/passwd",
 		"sub/../../../../etc/passwd",
-		"/etc/passwd",
+		outside,
 	} {
 		if _, err := ConfinePath(base, bad); err == nil {
 			t.Fatalf("escape %q was NOT rejected", bad)
@@ -46,7 +53,10 @@ func TestConfinePath(t *testing.T) {
 	}
 
 	// Sibling-prefix trick: base "/x/user" must not admit "/x/user-evil".
-	if _, err := ConfinePath("/x/user", "/x/user-evil/secret"); err == nil {
+	parent := t.TempDir()
+	siblingBase := filepath.Join(parent, "user")
+	sibling := filepath.Join(parent, "user-evil", "secret")
+	if _, err := ConfinePath(siblingBase, sibling); err == nil {
 		t.Fatal("sibling-prefix path was NOT rejected")
 	}
 }
@@ -64,8 +74,8 @@ func TestConfinePathMissingDirs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("one missing dir rejected: %v", err)
 	}
-	if !hasSuffix(got, "newdir/file.go") {
-		t.Errorf("one-level: got %q, want suffix newdir/file.go", got)
+	if !hasSuffix(got, filepath.Join("newdir", "file.go")) {
+		t.Errorf("one-level: got %q, want suffix %s", got, filepath.Join("newdir", "file.go"))
 	}
 
 	// New file, several missing dir levels created at once.
@@ -73,8 +83,8 @@ func TestConfinePathMissingDirs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("multi missing dirs rejected: %v", err)
 	}
-	if !hasSuffix(got, "a/b/c/deep.go") {
-		t.Errorf("multi-level: got %q, want suffix a/b/c/deep.go", got)
+	if !hasSuffix(got, filepath.Join("a", "b", "c", "deep.go")) {
+		t.Errorf("multi-level: got %q, want suffix %s", got, filepath.Join("a", "b", "c", "deep.go"))
 	}
 
 	// A missing-dir path that still escapes must STILL be rejected.

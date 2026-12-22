@@ -63,3 +63,10 @@ const (
 // --- core data types (moved to core) ---
 type Message = core.Message
 type ToolCall = core.ToolCall
+
+const (
+	OriginUnknown = core.OriginUnknown
+	OriginUser    = core.OriginUser
+	OriginHarness = core.OriginHarness
+	OriginSystem  = core.OriginSystem
+)

@@ -15,13 +15,31 @@ import (
 
 // ---------- OpenAI-compatible API types ----------
 
+// wireMessage is the OpenAI-compatible request shape. Message.Origin is
+// persistence/distillation metadata and must not be sent to model servers.
+type wireMessage struct {
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+}
+
 type ChatRequest struct {
 	Model           string           `json:"model"`
-	Messages        []Message        `json:"messages"`
+	Messages        []wireMessage    `json:"messages"`
 	Tools           []map[string]any `json:"tools,omitempty"`
 	Stream          bool             `json:"stream"`
 	MaxTokens       int              `json:"max_tokens,omitempty"`
 	ReasoningEffort string           `json:"reasoning_effort,omitempty"` // low|medium|high — attacks the measured ~90%-of-wall-time thinking cost
+}
+
+// wireMessages strips local-only metadata before a request leaves the process.
+func wireMessages(messages []Message) []wireMessage {
+	out := make([]wireMessage, len(messages))
+	for i, m := range messages {
+		out[i] = wireMessage{Role: m.Role, Content: m.Content, ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID}
+	}
+	return out
 }
 
 // reasoningEffort / planReasoningEffort control the model's thinking budget
@@ -77,6 +95,7 @@ const (
 	ErrKindServer                   // HTTP 5xx — the server is unhealthy
 	ErrKindStream                   // connection dropped mid-SSE-stream
 	ErrKindModel                    // server reported an error object mid-stream (e.g. context length)
+	ErrKindMalformed                // too many malformed SSE frames; not an OpenAI-compatible stream
 )
 
 // ChatError wraps a chat() failure with enough context for the caller to
@@ -110,6 +129,14 @@ func retryable(err error) bool {
 // too-long prompt. Any other parseSSE error (a dropped connection, an I/O
 // read failure) is a transient stream break and stays retryable.
 var errStreamModel = errors.New("model/server stream error")
+
+// errStreamMalformed marks too many malformed data frames in one SSE
+// response. A single bad frame can be a proxy artifact; a bounded run means
+// the stream is not an OpenAI-compatible event stream and must fail instead
+// of silently returning an empty/partial answer.
+var errStreamMalformed = errors.New("malformed SSE stream")
+
+const maxMalformedSSEFrames = 3
 
 // ---------- Tool definitions ----------
 
@@ -162,7 +189,7 @@ var httpClient = &http.Client{Timeout: 15 * time.Minute}
 func chat(ctx context.Context, baseURL, model string, messages []Message, onToken func(string)) (Message, error) {
 	req := ChatRequest{
 		Model:           model,
-		Messages:        messages,
+		Messages:        wireMessages(messages),
 		Tools:           currentTools(),
 		Stream:          true,
 		MaxTokens:       maxGenTokens,
@@ -250,6 +277,8 @@ func chat(ctx context.Context, baseURL, model string, messages []Message, onToke
 		}
 		if errors.Is(err, errStreamModel) {
 			err = &ChatError{Kind: ErrKindModel, Retryable: false, Err: err}
+		} else if errors.Is(err, errStreamMalformed) {
+			err = &ChatError{Kind: ErrKindMalformed, Retryable: false, Err: err}
 		} else {
 			err = &ChatError{Kind: ErrKindStream, Retryable: true, Err: err}
 		}
@@ -337,6 +366,7 @@ func parseSSE(r io.Reader, onToken func(string)) (Message, string, reasoningStat
 	var calls []ToolCall
 	var think reasoningStats
 	finish := ""
+	malformed := 0
 
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1024*1024), 4*1024*1024)
@@ -351,8 +381,13 @@ func parseSSE(r io.Reader, onToken func(string)) (Message, string, reasoningStat
 		}
 		var c chunk
 		if err := json.Unmarshal([]byte(payload), &c); err != nil {
-			continue // tolerate keep-alives / unknown frames
+			malformed++
+			if malformed >= maxMalformedSSEFrames {
+				return msg, finish, think, fmt.Errorf("%w: %d malformed data frames", errStreamMalformed, malformed)
+			}
+			continue // tolerate isolated bad frames / unknown frames
 		}
+		malformed = 0
 		if c.Error != nil {
 			return msg, finish, think, fmt.Errorf("%w: %s", errStreamModel, c.Error.Message)
 		}

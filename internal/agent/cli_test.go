@@ -94,7 +94,7 @@ func TestCompleteLinePaths(t *testing.T) {
 
 func TestFileHistoryPersistsAcrossInstances(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	h := newFileHistory()
 	h.Add("first command")
 	h.Add("second command")
@@ -112,7 +112,7 @@ func TestFileHistoryPersistsAcrossInstances(t *testing.T) {
 
 func TestFileHistoryBounded(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	h := newFileHistory()
 	for i := 0; i < maxHistory+50; i++ {
 		h.Add(strings.Repeat("x", 3) + string(rune('a'+i%26)) + strings.Repeat("y", i%7) + " " + strings.Repeat("z", 1) + " " + string(rune('0'+i%10)) + " " + strings.Repeat("q", 1) + " " + string(rune('A'+i%26)) + " " + string(rune('a'+(i/26)%26)) + string(rune('a'+i%26)))
@@ -149,7 +149,7 @@ func TestPTYTabCompletion(t *testing.T) {
 
 func TestPTYHistorySurvivesSessions(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	// Session one: type a command.
 	withPTY(t, func(typeInto func(string), read func(string) lineResult) {
 		go func() { time.Sleep(50 * time.Millisecond); typeInto("go build ./...\r") }()

@@ -427,11 +427,49 @@ func builtinAutoApproved(cmd string) bool {
 		}
 	}
 	for _, p := range autoApprovedPrefixes {
-		if strings.HasPrefix(cmd, p) {
+		if strings.HasPrefix(p, "git ") {
+			continue // git uses the option-aware check below
+		}
+		if cmd == p || strings.HasPrefix(cmd, p) {
 			return true
 		}
 	}
-	return false
+	// git is checked separately: a plain prefix match would make a write
+	// option such as "git diff --output=file" auto-approved.
+	return gitAutoApproved(cmd)
+}
+
+// gitAutoApproved validates auto-approved git invocations by subcommand and
+// option. Prefix matching alone would accept "git difftool" as "git diff" and,
+// worse, allow the diff write-option "git diff --output=<file>". Options after
+// "--" are paths, so they do not affect this check.
+func gitAutoApproved(cmd string) bool {
+	fields := strings.Fields(cmd)
+	if len(fields) < 2 || fields[0] != "git" {
+		return false
+	}
+	switch fields[1] {
+	case "status", "diff", "log", "show", "ls-files", "blame":
+	case "stash":
+		if len(fields) < 3 || fields[2] != "list" {
+			return false
+		}
+	default:
+		return false
+	}
+	for _, arg := range fields[2:] {
+		if arg == "--" {
+			break
+		}
+		switch {
+		case arg == "--output", strings.HasPrefix(arg, "--output="),
+			arg == "--ext-diff", arg == "--textconv":
+			// --output writes the diff/log to a file; the diff/textconv
+			// helpers can execute configured commands.
+			return false
+		}
+	}
+	return true
 }
 
 // ---------- Hooks ----------
@@ -501,7 +539,8 @@ func runHookWithEnv(cmdStr string, values map[string]string) (string, bool) {
 	if err := core.VetCommand(cmdStr); err != nil {
 		return err.Error(), false
 	}
-	cmd := exec.CommandContext(ctx, "bash", "-lc", cmdStr)
+	shell, shellArgs := shellCommand(cmdStr)
+	cmd := exec.CommandContext(ctx, shell, shellArgs...)
 	cmd.Dir = curRoot
 	cmd.Env = env
 	setProcessGroup(cmd)
@@ -1209,40 +1248,38 @@ func ExecShell(cmdStr, dir string, live bool) (string, int, error) {
 		return "", -1, err
 	}
 	// Running a model-proposed shell command is the core, intended function of
-	// this agent. It deliberately uses `bash -lc` so real dev workflows (pipes,
-	// redirects, env) work. The security controls are (1) the approval gate in
-	// toolRunCommand — mutating commands are declined by default and require
-	// explicit y/always plus an optional pre_command hook — and (2) VetCommand
-	// above. Static analysers flag this exec as command-injection because a
-	// dynamic string reaches the shell; that is inherent to a command-running
-	// agent and is accepted per SECURITY.md.
-	cmd := exec.CommandContext(ctx, "bash", "-lc", cmdStr)
+	// this agent. It deliberately uses the platform shell (Git Bash on Windows,
+	// bash -lc elsewhere) so real dev workflows (pipes, redirects, env) work.
+	// The security controls are (1) the approval gate in toolRunCommand —
+	// mutating commands are declined by default and require explicit y/always
+	// plus an optional pre_command hook — and (2) VetCommand above. Static
+	// analysers flag this exec as command-injection because a dynamic string
+	// reaches the shell; that is inherent to a command-running agent and is
+	// accepted per SECURITY.md.
+	shell, shellArgs := shellCommand(cmdStr)
+	cmd := exec.CommandContext(ctx, shell, shellArgs...)
 	cmd.Dir = dir
 	setProcessGroup(cmd)            // platform-specific: kill the whole process tree on cancel
 	cmd.WaitDelay = 5 * time.Second // don't block forever on inherited pipes
-	var buf bytes.Buffer
+	const outputLimit = 100 * 1024
+	buf := newTailBuffer(outputLimit)
 	if live && outputIsTerminal() {
 		outputText("\033[2m") // whole stream dim; reset below
-		w := io.MultiWriter(&buf, EngineWriter())
+		w := io.MultiWriter(buf, EngineWriter())
 		cmd.Stdout, cmd.Stderr = w, w
 	} else if live {
-		w := io.MultiWriter(&buf, EngineWriter())
+		w := io.MultiWriter(buf, EngineWriter())
 		cmd.Stdout, cmd.Stderr = w, w
 	} else {
-		cmd.Stdout, cmd.Stderr = &buf, &buf
+		cmd.Stdout, cmd.Stderr = buf, buf
 	}
 	err := cmd.Run()
 	if live && outputIsTerminal() {
 		outputText("\033[0m")
 	}
-	// Large cap: build/test output can be big, and with a 262k-context model
-	// the model can handle it. When output IS truncated, keep the TAIL rather
-	// than the head — the actual error and summary line usually come last.
-	const limit = 100 * 1024
+	// Only the tail is retained. Build/test output can be unbounded; keeping
+	// the end preserves failures and summaries without holding the whole log.
 	result := buf.String()
-	if len(result) > limit {
-		result = "...[earlier output truncated; showing last 100KB]\n" + result[len(result)-limit:]
-	}
 	if err != nil {
 		// Order matters: a timed-out command also surfaces as an ExitError
 		// (the group was SIGKILLed), so the context check must come first.

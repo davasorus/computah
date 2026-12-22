@@ -150,8 +150,8 @@ const dashHTML = `<!doctype html>
 <body>
   <header>
     <span class="brand"><b>agent</b> · live</span>
-    <span class="live"><span class="dot" id="dot"></span><span id="conn">connecting…</span></span>
-    <span class="working" id="working"><span class="spin" id="spin"></span><span id="worktext">idle</span></span>
+    <span class="live" role="status" aria-live="polite"><span class="dot" id="dot" aria-hidden="true"></span><span id="conn">connecting…</span></span>
+    <span class="working" id="working" role="status" aria-live="polite"><span class="spin" id="spin" aria-hidden="true"></span><span id="worktext">idle</span></span>
     <div class="stats">
       <div class="stat"><span class="k">requests</span><span class="v" id="s-req">—</span></div>
       <div class="stat"><span class="k">sent tk</span><span class="v" id="s-prompt">—</span></div>

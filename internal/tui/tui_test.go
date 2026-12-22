@@ -9,6 +9,7 @@ import (
 	"github.com/davasorus/computah/internal/core"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 func TestTUIApplyEventBuildsTranscript(t *testing.T) {
@@ -225,5 +226,86 @@ func TestTUIBrowserPromptStartsTurn(t *testing.T) {
 	nm2 := updated2.(*tuiModel)
 	if !nm2.busy {
 		t.Fatal("should still be busy")
+	}
+}
+
+func TestTUILayoutFitsTerminal(t *testing.T) {
+	for _, size := range []struct{ w, h int }{
+		{120, 40}, {80, 24}, {79, 20}, {40, 10}, {20, 5}, {10, 3}, {10, 2}, {10, 1},
+	} {
+		m := newTUIModel(func(string) {}, nil, nil)
+		m.width, m.height = size.w, size.h
+		m.applySize()
+		m.lines = []string{
+			"\x00asst" + strings.Repeat("assistant output ", 20),
+			"\x00raw+added\n-removed\n@@ -1 +1 @@",
+		}
+		m.thinking = "working on a very long task description that would overflow"
+		m.todos = []agent.TodoItem{{Text: "one"}, {Text: strings.Repeat("long todo ", 10)}}
+		m.input.SetValue(strings.Repeat("typed ", 30))
+		m.applySize()
+		view := m.View()
+		if got := lipgloss.Height(view); got > size.h {
+			t.Fatalf("%dx%d: frame height %d exceeds terminal: %q", size.w, size.h, got, view)
+		}
+		for i, line := range strings.Split(view, "\n") {
+			if got := lipgloss.Width(line); got > size.w {
+				t.Fatalf("%dx%d: line %d width %d exceeds terminal", size.w, size.h, i, got)
+			}
+		}
+		if strings.Contains(view, "[2m") || strings.Contains(view, "[0m") {
+			t.Fatalf("%dx%d: literal ANSI escape in frame: %q", size.w, size.h, view)
+		}
+	}
+}
+
+func TestTUIResizeDebounces(t *testing.T) {
+	m := newTUIModel(func(string) {}, nil, nil)
+	updated, cmd := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(*tuiModel)
+	if cmd != nil || !m.sized {
+		t.Fatal("first resize must commit immediately without a debounce command")
+	}
+	updated, cmd = m.Update(tea.WindowSizeMsg{Width: 90, Height: 25})
+	m = updated.(*tuiModel)
+	if cmd == nil || !m.resizePending {
+		t.Fatal("subsequent resize must be debounced")
+	}
+	gen := m.resizeGen
+	updated, _ = m.Update(resizeMsg{gen: gen - 1})
+	m = updated.(*tuiModel)
+	if !m.resizePending {
+		t.Fatal("stale resize must not commit")
+	}
+	updated, _ = m.Update(resizeMsg{gen: gen})
+	m = updated.(*tuiModel)
+	if m.resizePending {
+		t.Fatal("current resize should commit")
+	}
+	if m.vp.Width != 58 || m.vp.Height != 22 {
+		t.Fatalf("geometry after resize = %dx%d, want 58x22", m.vp.Width, m.vp.Height)
+	}
+}
+
+func TestTUIReflowCachesUnchangedAssistantBlocks(t *testing.T) {
+	m := newTUIModel(func(string) {}, nil, nil)
+	m.width, m.height = 100, 30
+	m.applySize()
+	m.lines = []string{"\x00asst# Heading", "stable line"}
+	m.reflow()
+	first := m.blockCache[0]
+	sig := m.blockSig[0]
+	if first == "" || sig == "" {
+		t.Fatal("assistant block should be cached")
+	}
+	m.lines[1] = "stable line changed"
+	m.reflow()
+	if m.blockSig[0] != sig || m.blockCache[0] != first {
+		t.Fatal("unchanged assistant block must reuse its cached rendering")
+	}
+	m.lines[0] += "\nmore"
+	m.reflow()
+	if m.blockCache[0] == first {
+		t.Fatal("changed assistant block must re-render")
 	}
 }

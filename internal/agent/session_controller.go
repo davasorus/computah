@@ -188,12 +188,18 @@ func (c *SessionController) runPlanLocked(task string) TurnResult {
 	c.Checkpoint("plan: " + task)
 	turnStart := time.Now()
 	modifiedBefore := c.sb.ModifiedCount()
-	messages := runPlanTurn(c.baseURL, c.Model(), c.sb, c.st, c.Snapshot(), task)
+	messages, turnErr := runPlanTurnResult(c.baseURL, c.Model(), c.sb, c.st, c.Snapshot(), task)
 	c.Replace(messages)
 	c.Persist()
-	messages = c.runVerify(c.Model(), messages, modifiedBefore)
+	if turnErr == nil {
+		messages, turnErr = c.runVerifyResult(c.Model(), messages, c.st, modifiedBefore)
+	}
 	c.Replace(messages)
 	c.Persist()
+	if turnErr != nil {
+		c.setExitCode(1)
+		return TurnResult{Messages: c.Snapshot(), Handled: true, Err: turnErr}
+	}
 	notifyTurnDone(time.Since(turnStart))
 	checkBudget()
 	c.runPostTurnHook()
@@ -206,9 +212,9 @@ func (c *SessionController) runPlanLocked(task string) TurnResult {
 func (c *SessionController) runPostTurnHook() {
 	out, ok := runHook("post_turn", nil)
 	if !ok {
-		core.EmitStatus(tint(cYellow, "  (post_turn hook failed)\n"+tail(out, 1024)))
+		core.EmitStatusC(cYellow, "  (post_turn hook failed)\n"+tail(out, 1024))
 	} else if strings.TrimSpace(out) != "" {
-		core.EmitStatus(tint(cDim, strings.TrimRight(out, "\n")))
+		core.EmitStatusC(cDim, strings.TrimRight(out, "\n"))
 	}
 }
 
@@ -218,7 +224,7 @@ func (c *SessionController) runPromptLocked(text, checkpointPrompt string) TurnR
 	}
 	expanded, attached := expandFileRefs(text, c.sb.Root)
 	if len(attached) > 0 {
-		core.EmitStatus(tint(cDim, "  (attached: "+strings.Join(attached, ", ")+")"))
+		core.EmitStatusC(cDim, "  (attached: "+strings.Join(attached, ", ")+")")
 	}
 	c.Checkpoint(checkpointPrompt)
 	turnStart := time.Now()
@@ -226,29 +232,37 @@ func (c *SessionController) runPromptLocked(text, checkpointPrompt string) TurnR
 	model := c.turnModel(text)
 
 	c.mu.Lock()
-	c.messages = append(c.messages, Message{Role: "user", Content: expanded})
+	c.messages = append(c.messages, userMessage(expanded))
 	c.mu.Unlock()
 	core.EmitUser(expanded)
 
 	messages := c.Snapshot()
+	var turnErr error
 	if contextV2 {
 		// The model sees a distilled wire context; the canonical transcript
 		// keeps full fidelity for sessions and resume.
 		wire := distill(messages, c.sb)
-		core.EmitStatus(tint(cDim, fmt.Sprintf("  (context v2: sending ~%dk distilled from ~%dk)",
-			estimateTokens(wire)/1000, estimateTokens(messages)/1000)))
+		core.EmitStatusC(cDim, fmt.Sprintf("  (context v2: sending ~%dk distilled from ~%dk)",
+			estimateTokens(wire)/1000, estimateTokens(messages)/1000))
 		base := len(wire)
-		out := c.runTurnWithStore(model, wire, &SessionStore{})
-		out = c.runVerifyWithStore(model, out, &SessionStore{}, modifiedBefore)
+		out, err := c.runTurnResult(model, wire, &SessionStore{})
+		turnErr = err
 		messages = append(messages, out[base:]...)
 	} else {
-		messages = c.runTurn(model, messages)
+		messages, turnErr = c.runTurnResult(model, messages, c.st)
 		c.Replace(messages)
 		c.Persist() // autosave every turn — crashes lose nothing
-		messages = c.runVerify(model, messages, modifiedBefore)
+	}
+	if turnErr == nil {
+		messages, turnErr = c.runVerifyResult(model, messages, c.st, modifiedBefore)
 	}
 	c.Replace(messages)
 	c.Persist()
+
+	if turnErr != nil {
+		c.setExitCode(1)
+		return TurnResult{Messages: c.Snapshot(), Handled: true, Err: turnErr}
+	}
 
 	notifyTurnDone(time.Since(turnStart))
 	checkBudget()
@@ -260,7 +274,7 @@ func (c *SessionController) runPromptLocked(text, checkpointPrompt string) TurnR
 	// Keep long sessions bounded. This runs on the owner path so a frontend
 	// cannot observe a partially compacted transcript.
 	if estimateTokens(messages) > autoCompactTokens {
-		core.EmitStatus(tint(cDim, fmt.Sprintf("  (context ~%d tokens — auto-compacting)", estimateTokens(messages))))
+		core.EmitStatusC(cDim, fmt.Sprintf("  (context ~%d tokens — auto-compacting)", estimateTokens(messages)))
 		messages = Compact(c.baseURL, auxModelFor(), messages, c.st)
 		c.Replace(messages)
 		c.Persist()
@@ -280,25 +294,17 @@ func (c *SessionController) turnModel(input string) string {
 	return modelForTurnWith(c.Model(), input)
 }
 
-func (c *SessionController) runTurn(model string, messages []Message) []Message {
-	return RunTurn(c.baseURL, model, c.sb, c.st, messages)
-}
-
-// runTurnWithStore is the isolation seam for distilled context. The wire
+// runTurnResult is the isolation seam for distilled context. The wire
 // transcript must never be appended to the canonical session store.
-func (c *SessionController) runTurnWithStore(model string, messages []Message, st *SessionStore) []Message {
-	return RunTurn(c.baseURL, model, c.sb, st, messages)
+func (c *SessionController) runTurnResult(model string, messages []Message, st *SessionStore) ([]Message, error) {
+	return runTurnResult(c.baseURL, model, c.sb, st, messages)
 }
 
-func (c *SessionController) runVerify(model string, messages []Message, modifiedBefore int) []Message {
-	return c.runVerifyWithStore(model, messages, c.st, modifiedBefore)
-}
-
-func (c *SessionController) runVerifyWithStore(model string, messages []Message, st *SessionStore, modifiedBefore int) []Message {
+func (c *SessionController) runVerifyResult(model string, messages []Message, st *SessionStore, modifiedBefore int) ([]Message, error) {
 	if verifyCommand == "" || c.sb.ModifiedCount() == modifiedBefore {
-		return messages
+		return messages, nil
 	}
-	return RunVerifyLoop(c.baseURL, model, c.sb, st, messages, modifiedBefore)
+	return runVerifyLoopResult(c.baseURL, model, c.sb, st, messages, modifiedBefore)
 }
 
 // RunShell executes a user shell escape and adds its output to context.
@@ -322,9 +328,10 @@ func (c *SessionController) RunShell(command string) TurnResult {
 	c.Append(Message{
 		Role:    "user",
 		Content: fmt.Sprintf("[shell] $ %s (%s)\n%s", command, detail, Tail(out, 8192)),
+		Origin:  core.OriginHarness,
 	})
 	c.Persist()
-	core.EmitStatus(tint(cDim, fmt.Sprintf("  (%s — output added to context)", detail)))
+	core.EmitStatusC(cDim, fmt.Sprintf("  (%s — output added to context)", detail))
 	return TurnResult{Messages: c.Snapshot(), Handled: true, Output: out, ExitCode: code, Err: err}
 }
 
@@ -497,7 +504,7 @@ func (c *SessionController) verifyLocked() TurnResult {
 	case err != nil:
 		core.EmitError(fmt.Sprintf("verify error: %v\n%s", err, Tail(out, 4096)))
 	case code == 0:
-		core.EmitStatus(tint(cGreen, "  ✓ verify passed"))
+		core.EmitStatusC(cGreen, "  ✓ verify passed")
 	default:
 		core.EmitError(fmt.Sprintf("%s\n%s", tint(cRed, fmt.Sprintf("  ✗ verify failed (exit %d)", code)), Tail(out, 4096)))
 	}
@@ -534,4 +541,7 @@ func (c *SessionController) Shutdown() {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	c.Persist()
+	if c.st != nil {
+		c.st.Close()
+	}
 }

@@ -76,9 +76,17 @@ func (s *stdoutSubscriber) OnEvent(e Event) {
 			s.println(tint(cDim, st.Pad()+st.Glyph+" "+core.LogSafe(e.Text)))
 		}
 	case EvError:
-		s.println(tint(core.ANSIForRole(core.RoleError), core.LogSafe(e.Text)))
+		color := e.Color
+		if color == "" {
+			color = core.ANSIForRole(core.RoleError)
+		}
+		s.println(tint(color, core.LogSafe(e.Text)))
 	case EvStatus:
-		s.println(core.LogSafe(e.Text))
+		if e.Color != "" {
+			s.println(tint(e.Color, core.LogSafe(e.Text)))
+		} else {
+			s.println(core.LogSafe(e.Text))
+		}
 	case EvThinking:
 		// Thinking progress is handled by the live spinner today; the bus
 		// event exists for the TUI/dashboard. stdout stays quiet to avoid

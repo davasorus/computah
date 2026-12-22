@@ -7,8 +7,8 @@ import (
 
 func TestForkTree(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	st := newSessionStore(t.TempDir())
+	setTestHome(t, home)
+	st := newTestSessionStore(t, t.TempDir())
 	msgs := []Message{{Role: "system", Content: "s"}, {Role: "user", Content: "root work"}}
 	st.Append(msgs)
 	rootName := filepath.Base(st.Path())
