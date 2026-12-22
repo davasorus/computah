@@ -7,7 +7,6 @@ package agent
 var runTurn = RunTurn
 var runVerifyLoop = RunVerifyLoop
 var runInfoCommand = RunInfoCommand
-var compact = Compact
 var execShell = ExecShell
 var setApprovalMode = SetApprovalMode
 var tail = Tail

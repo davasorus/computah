@@ -39,7 +39,7 @@ func powershellPath() string {
 // bell rings the terminal (tab badge/flash in Windows Terminal).
 func bell() {
 	if notifySec > 0 && useTTY() {
-		fmt.Print("\a")
+		outputText("\a")
 	}
 }
 

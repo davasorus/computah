@@ -69,6 +69,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -674,6 +675,8 @@ func Run(opts Options) int {
 		return 0
 	}
 
+	ctrl := NewSessionController(baseURL, model, sb, st, messages)
+	messages = ctrl.Snapshot()
 	for {
 		core.EmitStatus(statusLine(model, messages, root))
 		// Drain any browser (dashboard) submission first — non-blocking — so
@@ -696,39 +699,14 @@ func Run(opts Options) int {
 		if input == "" {
 			continue
 		}
-		// ! shell escape: run it yourself, no model round-trip. Output goes
-		// into the context (and the transcript) so the model shares your
-		// ground truth on its next turn.
-		if strings.HasPrefix(input, "!") {
-			cmdStr := strings.TrimSpace(input[1:])
-			if cmdStr == "" {
-				continue
-			}
-			out, code, err := execShell(cmdStr, root, true)
-			detail := fmt.Sprintf("exit %d", code)
-			if err != nil {
-				detail = core.LogSafe(err.Error())
-			}
-			messages = append(messages, Message{
-				Role:    "user",
-				Content: fmt.Sprintf("[shell] $ %s (%s)\n%s", cmdStr, detail, tail(out, 8192)),
-			})
-			st.Append(messages)
-			core.EmitStatus(tint(cDim, fmt.Sprintf("  (%s — output added to context)", detail)))
-			continue
-		}
-		// Read-only/informational commands go through the shared dispatcher
-		// (same path the TUI uses). Stateful commands fall through to the
-		// inline handlers below.
+		// The shared dispatcher handles read-only commands and the stateful
+		// commands that are safe in every frontend. Terminal-only commands
+		// fall through to their REPL handlers below.
 		if strings.HasPrefix(input, "/") {
-			if out, handled := runInfoCommand(input, baseURL, model, messages, st); handled {
-				core.EmitLine(out)
+			if result := ctrl.RunCommand(input); result.Handled {
+				messages = ctrl.Snapshot()
 				continue
 			}
-		}
-		if input == "/copy" {
-			handleCopy(messages)
-			continue
 		}
 		if input == "/resume" {
 			if path, err := st.pickSession(); err != nil {
@@ -736,69 +714,17 @@ func Run(opts Options) int {
 			} else if hist, herr := loadSession(path, resumeTail); herr != nil {
 				core.EmitError("resume: " + core.LogSafe(herr.Error()))
 			} else {
-				messages = append(messages, hist...)
-				st.Append(messages)
+				for _, m := range hist {
+					ctrl.Append(m)
+				}
+				ctrl.Persist()
+				messages = ctrl.Snapshot()
 				core.EmitStatus(fmt.Sprintf("pulled %d messages from %s into this session", len(hist), filepath.Base(path)))
 			}
 			continue
 		}
-		if input == "/budget" {
-			printBudget()
-			continue
-		}
-		if input == "/stats" {
-			stats.print()
-			continue
-		}
-		if input == "/effort" || strings.HasPrefix(input, "/effort ") {
-			arg := strings.TrimSpace(strings.TrimPrefix(input, "/effort"))
-			switch arg {
-			case "":
-				cur := reasoningEffort
-				if cur == "" {
-					cur = "(unset — server default)"
-				}
-				plan := planReasoningEffort
-				if plan == "" {
-					plan = "(same as normal)"
-				}
-				core.EmitStatus(fmt.Sprintf("reasoning effort: %s · plan mode: %s — /effort low|medium|high|off", cur, plan))
-			case "off":
-				reasoningEffort = ""
-				core.EmitStatus("reasoning_effort no longer sent — server default applies")
-			case "low", "medium", "high":
-				reasoningEffort = arg
-				core.EmitStatus(fmt.Sprintf("reasoning effort → %s (takes effect next request)", core.LogSafe(arg)))
-			default:
-				core.EmitStatus("usage: /effort [low|medium|high|off]")
-			}
-			continue
-		}
-		if input == "/models" {
-			listServerModels(baseURL, model)
-			continue
-		}
-		if input == "/ctx" || strings.HasPrefix(input, "/ctx ") {
-			switch strings.TrimSpace(strings.TrimPrefix(input, "/ctx")) {
-			case "":
-				mode := "v1 (full transcript, cache-friendly)"
-				if contextV2 {
-					mode = "v2 (distilled per turn — experimental)"
-				}
-				core.EmitStatus("context mode: " + mode + " — /ctx v1 | /ctx v2")
-			case "v2":
-				contextV2 = true
-				core.EmitStatus("context v2 ON — each turn sends a distilled context; watch /stats TTFB for the reprocess cost")
-			case "v1":
-				contextV2 = false
-				core.EmitStatus("context v1 — full transcript resumes next turn")
-			default:
-				core.EmitStatus("usage: /ctx [v1|v2]")
-			}
-			continue
-		}
 		if input == "/fork" {
-			name, err := st.Fork(messages)
+			name, err := st.Fork(ctrl.Snapshot())
 			if err != nil {
 				core.EmitError("fork: " + core.LogSafe(err.Error()))
 				continue
@@ -810,18 +736,6 @@ func Run(opts Options) int {
 			handleReload(baseURL, model, root)
 			continue // only reached when the rebuild failed
 		}
-		if input == "/todos" {
-			if todosLen() == 0 {
-				core.EmitStatus("no checklist — the model maintains one via update_todos on multi-step work")
-			} else {
-				renderTodos()
-			}
-			continue
-		}
-		if input == "/agents" {
-			listAgentRoles()
-			continue
-		}
 		if input == "/rewind" {
 			handleRewind(root)
 			continue
@@ -830,102 +744,12 @@ func Run(opts Options) int {
 			handleCommit(root)
 			continue
 		}
-		if strings.HasPrefix(input, "/plan") {
-			task := strings.TrimSpace(strings.TrimPrefix(input, "/plan"))
-			if task == "" {
-				core.EmitStatus("usage: /plan <task> — explores read-only, proposes a plan, executes on your approval")
-				continue
-			}
-			takeCheckpoint(root, "plan: "+task)
-			turnStart := time.Now()
-			modifiedBefore := sb.ModifiedCount()
-			messages = runPlanTurn(baseURL, model, sb, st, messages, task)
-			st.Append(messages)
-			messages = runVerifyLoop(baseURL, model, sb, st, messages, modifiedBefore)
-			notifyTurnDone(time.Since(turnStart))
-			checkBudget()
-			continue
-		}
-		if input == "/tree" {
-			st.printSessionTree()
-			continue
-		}
-		if input == "/sessions" {
-			st.listSessions()
-			continue
-		}
-		if input == "/tools" {
-			core.EmitStatus("available tools:")
-			for _, t := range registry {
-				core.EmitStatus(fmt.Sprintf("  %-18s %s", t.Name, firstSentence(t.Desc)))
-			}
-			continue
-		}
-		if input == "/context" {
-			core.EmitStatus(fmt.Sprintf("context: ~%d tokens of a %d-token budget (%d messages)",
-				estimateTokens(messages), autoCompactTokens, len(messages)))
-			continue
-		}
 		if input == "/diff" || strings.HasPrefix(input, "/diff ") {
 			handleDiff(sb, strings.TrimSpace(strings.TrimPrefix(input, "/diff")))
 			continue
 		}
 		if strings.HasPrefix(input, "/undo") {
 			handleUndo(sb, strings.TrimSpace(strings.TrimPrefix(input, "/undo")))
-			continue
-		}
-		if input == "/verify" {
-			if verifyCommand == "" {
-				core.EmitStatus(`no verify command configured — set "verify_command" in ~/.agent/config.json`)
-				continue
-			}
-			out, code, err := execShell(verifyCommand, root, true)
-			switch {
-			case err != nil:
-				core.EmitError(fmt.Sprintf("verify error: %v\n%s", err, tail(out, 4096)))
-			case code == 0:
-				core.EmitStatus(tint(cGreen, "  ✓ verify passed"))
-			default:
-				core.EmitError(fmt.Sprintf("%s\n%s", tint(cRed, fmt.Sprintf("  ✗ verify failed (exit %d)", code)), tail(out, 4096)))
-			}
-			continue
-		}
-		if input == "/model" || strings.HasPrefix(input, "/model ") {
-			arg := strings.TrimSpace(strings.TrimPrefix(input, "/model"))
-			if arg == "" {
-				core.EmitStatus(fmt.Sprintf("current model: %s", model))
-				if avail, err := listModels(baseURL); err == nil {
-					core.EmitStatus("available:")
-					for _, m := range avail {
-						marker := "  "
-						if m == model {
-							marker = "* "
-						}
-						core.EmitStatus(marker + m)
-					}
-				}
-			} else {
-				model = arg
-				curModel = arg
-				core.EmitStatus(fmt.Sprintf("switched to model: %s", model))
-			}
-			continue
-		}
-		if input == "/help" {
-			core.EmitStatus("commands: /plan <task> /init /verify /commit /rewind /stats /budget /models /effort /reload /fork /tree /ctx /compact /context /diff [path] /undo <path> /resume /sessions /tools /model [id] /allow [prefix] /copy /todos /agents /help")
-			core.EmitStatus("input: Tab completes /commands and paths · ↑/↓ history (persists across sessions) · !cmd runs shell directly, output joins context · @path attaches a file · paste multi-line directly · Ctrl+C clears (double = quit), Ctrl+D quits")
-			core.EmitStatus(`input: single line, or """ alone to open a multi-line block (""" again to send)`)
-			continue
-		}
-		if input == "/init" {
-			core.EmitStatus("(exploring the repository and generating AGENTS.md — this may take a while)")
-			messages = append(messages, Message{Role: "user", Content: initPrompt})
-			messages = runTurn(baseURL, model, sb, st, messages)
-			st.Append(messages)
-			continue
-		}
-		if input == "/compact" {
-			messages = compact(baseURL, auxModelFor(), messages, st)
 			continue
 		}
 		if input == "/allow" || strings.HasPrefix(input, "/allow ") {
@@ -948,54 +772,15 @@ func Run(opts Options) int {
 				continue
 			}
 		}
-		modifiedBefore := sb.ModifiedCount()
-		expanded, attached := expandFileRefs(input, root)
-		if len(attached) > 0 {
-			core.EmitStatus(tint(cDim, "  (attached: "+strings.Join(attached, ", ")+")"))
-		}
-		takeCheckpoint(root, input)
-		turnStart := time.Now()
-		emitUser(expanded) // dashboard/TUI: show what the user asked
-		messages = append(messages, Message{Role: "user", Content: expanded})
-		if contextV2 {
-			// v2: the model sees a distilled context; the canonical
-			// transcript (messages) keeps full fidelity for sessions and
-			// resume. The turn's new messages are grafted back on at the
-			// end. Mid-turn autosave is off in this mode (wire ≠ canonical).
-			wire := distill(messages, sb)
-			core.EmitStatus(tint(cDim, fmt.Sprintf("  (context v2: sending ~%dk distilled from ~%dk)", estimateTokens(wire)/1000, estimateTokens(messages)/1000)))
-			base := len(wire)
-			out := runTurn(baseURL, model, sb, &SessionStore{}, wire)
-			out = runVerifyLoop(baseURL, model, sb, &SessionStore{}, out, modifiedBefore)
-			messages = append(messages, out[base:]...)
-			st.Append(messages)
-		} else {
-			turnModel := modelForTurn(input) // plan → strong model; trivial follow-up → fast model
-			messages = runTurn(baseURL, turnModel, sb, st, messages)
-			st.Append(messages) // autosave every turn — crashes lose nothing
-
-			// Close the loop against reality: if this turn modified files and a
-			// verify command is configured, run it and feed failures back.
-			messages = runVerifyLoop(baseURL, turnModel, sb, st, messages, modifiedBefore)
-		}
-		notifyTurnDone(time.Since(turnStart))
-		checkBudget()
-		if out, ok := runHook("post_turn", nil); !ok {
-			core.EmitStatus(tint(cYellow, "  (post_turn hook failed)\n"+tail(out, 1024)))
-		} else if strings.TrimSpace(out) != "" {
-			core.EmitStatus(tint(cDim, strings.TrimRight(out, "\n")))
-		}
-
-		// Long-session safety: when the conversation grows past the soft
-		// budget, distill it before the next turn rather than letting it
-		// eventually exceed the model's context and fail abruptly.
-		if estimateTokens(messages) > autoCompactTokens {
-			core.EmitStatus(tint(cDim, fmt.Sprintf("  (context ~%d tokens — auto-compacting)", estimateTokens(messages))))
-			messages = compact(baseURL, auxModelFor(), messages, st)
-			st.Append(messages)
+		result := ctrl.Submit(input)
+		messages = ctrl.Snapshot()
+		if result.Err != nil && !errors.Is(result.Err, context.Canceled) {
+			core.EmitError(result.Err.Error())
 		}
 	}
+	ctrl.Shutdown()
 	sb.Summary()
+	messages = ctrl.Snapshot()
 	if st.file != nil {
 		st.generateTitle(messages) // one-line title for /resume pick (best-effort)
 		core.EmitStatus("session saved: " + st.Path() + " — resume with: -resume latest")
@@ -1003,7 +788,7 @@ func Run(opts Options) int {
 			core.EmitStatus(fmt.Sprintf("titled: %q", t))
 		}
 	}
-	return 0
+	return ctrl.ExitCode()
 }
 
 // statusLine composes the dim per-prompt status: model · context pressure ·
@@ -1123,7 +908,7 @@ func handleReload(baseURL, model, root string) {
 // startup) — where /reload rebuilds.
 var agentSourceDir string
 
-// listServerModels implements /models: which models the server has and —
+// renderServerModels implements /models: which models the server has and —
 // when the server is LM Studio — which are LOADED right now. LM Studio's
 // native REST API (/api/v0/models) reports per-model state and context
 // length; anything else falls back to the plain /v1/models list. Note on
@@ -1131,7 +916,7 @@ var agentSourceDir string
 // means /model <id> works without touching the server — the first request
 // after a switch loads the model and will be slow; whether the OLD model
 // unloads is governed by the server's auto-unload/TTL settings, not by us.
-func listServerModels(baseURL, current string) {
+func renderServerModels(baseURL, current string) string {
 	type v0Model struct {
 		ID        string `json:"id"`
 		Type      string `json:"type"`
@@ -1143,6 +928,7 @@ func listServerModels(baseURL, current string) {
 	var out struct {
 		Data []v0Model `json:"data"`
 	}
+	var b strings.Builder
 	resp, err := httpClient.Get(baseURL + "/api/v0/models")
 	if err == nil && resp.StatusCode == http.StatusOK {
 		defer func() { _ = resp.Body.Close() }()
@@ -1163,10 +949,10 @@ func listServerModels(baseURL, current string) {
 				if m.MaxCtx > 0 {
 					extra += fmt.Sprintf(" · %dk ctx", m.MaxCtx/1000)
 				}
-				core.EmitStatus(fmt.Sprintf("%s%-45s %-11s %-6s %s", marker, m.ID, "["+state+"]", m.Type, extra))
+				fmt.Fprintf(&b, "%s%-45s %-11s %-6s %s\n", marker, m.ID, "["+state+"]", m.Type, extra)
 			}
-			core.EmitStatus("switch with /model <id> — an unloaded model JIT-loads on its first request (slow first turn)")
-			return
+			b.WriteString("switch with /model <id> — an unloaded model JIT-loads on its first request (slow first turn)")
+			return b.String()
 		}
 		_ = resp.Body.Close()
 	} else if resp != nil {
@@ -1175,16 +961,16 @@ func listServerModels(baseURL, current string) {
 	// Not LM Studio (or native API disabled): plain list, no state info.
 	models, err := listModels(baseURL)
 	if err != nil {
-		core.EmitError("models: " + core.LogSafe(err.Error()))
-		return
+		return "models: " + core.LogSafe(err.Error())
 	}
 	for _, m := range models {
 		marker := "  "
 		if m == current {
 			marker = "* "
 		}
-		core.EmitStatus(marker + m)
+		b.WriteString(marker + m + "\n")
 	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // handleDiff implements /diff [path]: what this session changed, per file —

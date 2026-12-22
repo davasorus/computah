@@ -23,7 +23,9 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -51,21 +53,19 @@ func runOneShot(root string, sb *Sandbox, prompt string) int {
 		core.EmitStatus("(tip: -p without -yes will still stop to ask about mutating commands)")
 	}
 	st := newSessionStore(root)
-	messages := []Message{
-		{Role: "system", Content: buildSystemPrompt(root)},
-		{Role: "user", Content: prompt},
-	}
-	st.Append(messages)
-	modifiedBefore := sb.ModifiedCount()
-	messages = runTurn(curBaseURL, curModel, sb, st, messages)
-	st.Append(messages)
-	messages = runVerifyLoop(curBaseURL, curModel, sb, st, messages, modifiedBefore)
-	st.Append(messages)
+	messages := []Message{{Role: "system", Content: buildSystemPrompt(root)}}
+	ctrl := NewSessionController(curBaseURL, curModel, sb, st, messages)
+	result := ctrl.RunPrompt(prompt)
+	ctrl.Shutdown()
 	sb.Summary()
 	if st.file != nil {
 		core.EmitStatus("session saved: " + st.Path() + " — resume with: -resume latest")
 	}
-	return 0
+	if result.Err != nil && !errors.Is(result.Err, context.Canceled) {
+		core.EmitError(result.Err.Error())
+		return 1
+	}
+	return ctrl.ExitCode()
 }
 
 // runEval executes every case in the file `runs` times and reports pass

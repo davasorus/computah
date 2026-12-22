@@ -18,8 +18,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/davasorus/computah/internal/core"
 )
 
 var (
@@ -76,9 +74,6 @@ func checkBudget() {
 		}
 	}
 }
-
-// printBudget implements /budget.
-func printBudget() { core.EmitLine(renderBudget()) }
 
 func renderBudget() string {
 	var b strings.Builder

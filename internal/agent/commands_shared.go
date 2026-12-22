@@ -18,39 +18,8 @@ package agent
 
 import (
 	"fmt"
-	"io"
-	"os"
 	"strings"
-	"sync"
 )
-
-// capture runs f with os.Stdout redirected to a pipe and returns everything
-// it printed. This lets the shared dispatcher reuse the REPL's existing
-// printer functions (listServerModels, printSessionTree, …) verbatim instead
-// of rewriting each into a string builder — thorough coverage, minimal risk.
-// Serialized: concurrent captures would fight over os.Stdout.
-var captureMu sync.Mutex
-
-func capture(f func()) string {
-	captureMu.Lock()
-	defer captureMu.Unlock()
-	orig := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		f() // fall back to direct output on pipe failure
-		return ""
-	}
-	os.Stdout = w
-	done := make(chan string, 1)
-	go func() {
-		data, _ := io.ReadAll(r)
-		done <- string(data)
-	}()
-	f()
-	_ = w.Close()
-	os.Stdout = orig
-	return <-done
-}
 
 // infoCommands is the set runInfoCommand handles — the read-only ones.
 var infoCommands = map[string]bool{
@@ -91,20 +60,20 @@ func RunInfoCommand(cmd, baseURL, model string, messages []Message, st *SessionS
 		return fmt.Sprintf("context: ~%d tokens of a %d-token budget (%d messages)\n",
 			estimateTokens(messages), autoCompactTokens, len(messages)), true
 	case "/models":
-		return capture(func() { listServerModels(baseURL, model) }), true
+		return renderServerModels(baseURL, model), true
 	case "/tree":
-		return capture(func() { st.printSessionTree() }), true
+		return st.sessionTree(), true
 	case "/sessions":
-		return capture(func() { st.listSessions() }), true
+		return st.sessions(), true
 	case "/todos":
-		return capture(renderTodos), true
+		return renderTodoLines(), true
 	case "/effort":
 		if len(fields) > 1 {
 			return "", false // /effort <level> mutates state — REPL handles it
 		}
 		return renderEffort(), true
 	case "/agents":
-		return capture(func() { listAgentRoles() }), true
+		return renderAgentRoles(), true
 	}
 	return "", false
 }
