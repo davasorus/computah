@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"fmt"
+
 	"github.com/spf13/cobra"
 
 	"github.com/davasorus/computah/internal/agent"
@@ -24,7 +26,7 @@ Run this command again after a manifest change.`,
 		if err != nil {
 			return err
 		}
-		cmd.Printf("trusted %d command-tool manifest(s) in %s\n", count, root)
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "trusted %d command-tool manifest(s) in %s\n", count, root)
 		return nil
 	},
 }
