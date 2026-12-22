@@ -17,6 +17,8 @@ package md
 
 import (
 	"fmt"
+	"io"
+	"os"
 	"strings"
 
 	"github.com/davasorus/computah/internal/core"
@@ -28,13 +30,43 @@ type Writer struct {
 	pending  string   // a held-back line awaiting lookahead (table detection)
 	tableBuf []string // accumulating table lines when inTable
 	inTable  bool
+
+	out   io.Writer
+	color *bool
+	emit  func(string)
 }
 
 func NewMDWriter() *Writer { return &Writer{} }
 
-// Write consumes a streamed token, printing every completed line. Both color
-// and no-color modes route completed lines through handleLine so tables are
-// detected and rendered (box-drawing with color, aligned plain without).
+// NewMDWriterWithOptions redirects terminal output and assistant events.
+// A nil emit uses core.EmitAssistant. The caller owns out.
+func NewMDWriterWithOptions(out io.Writer, color bool, emit func(string)) *Writer {
+	return &Writer{out: out, color: &color, emit: emit}
+}
+
+func (m *Writer) output() io.Writer {
+	if m.out != nil {
+		return m.out
+	}
+	return os.Stdout
+}
+
+func (m *Writer) useColor() bool {
+	if m.color != nil {
+		return *m.color
+	}
+	return core.UseColor
+}
+
+func (m *Writer) emitAssistant(line string) {
+	if m.emit != nil {
+		m.emit(line)
+		return
+	}
+	core.EmitAssistant(line)
+}
+
+// Write consumes a streamed token, printing every completed line.
 func (m *Writer) Write(tok string) {
 	m.buf.WriteString(tok)
 	for {
@@ -99,12 +131,12 @@ func (m *Writer) handleLine(line string) {
 // or scroll horizontally). The bus gets the RAW line (the dashboard/TUI wrap
 // themselves). No-color mode stays byte-exact for pipes.
 func (m *Writer) emitLine(line string) {
-	if core.UseColor {
-		fmt.Println(WrapANSI(m.renderLine(line), core.TermWidth()))
+	if m.useColor() {
+		_, _ = fmt.Fprintln(m.output(), WrapANSI(m.renderLine(line), core.TermWidth()))
 	} else {
-		fmt.Println(line) // byte-exact markdown for pipes/NO_COLOR
+		_, _ = fmt.Fprintln(m.output(), line) // byte-exact markdown for pipes/NO_COLOR
 	}
-	core.EmitAssistant(line)
+	m.emitAssistant(line)
 }
 
 // flushPending emits any held candidate line as ordinary text.
@@ -126,15 +158,15 @@ func (m *Writer) flushTable() {
 	}
 	t, _ := parseTable(m.tableBuf, 0)
 	var rendered string
-	if core.UseColor {
+	if m.useColor() {
 		rendered = renderTableANSI(t, RenderInline, StripMarkdown, core.TermWidth())
 	} else {
 		rendered = renderTablePlain(t, StripMarkdown, core.TermWidth())
 	}
-	fmt.Println(rendered)
+	_, _ = fmt.Fprintln(m.output(), rendered)
 	// The dashboard gets the RAW markdown lines (it renders its own HTML).
 	for _, l := range m.tableBuf {
-		core.EmitAssistant(l)
+		m.emitAssistant(l)
 	}
 	m.tableBuf, m.inTable = nil, false
 }

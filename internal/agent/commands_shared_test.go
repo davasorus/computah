@@ -1,7 +1,8 @@
 package agent
 
 import (
-	"fmt"
+	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -56,10 +57,26 @@ func TestIsInfoCommand(t *testing.T) {
 	}
 }
 
-func TestCaptureRedirectsStdout(t *testing.T) {
-	got := capture(func() { fmt.Print("hello capture") })
-	if !strings.Contains(got, "hello capture") {
-		t.Fatalf("capture missed output: %q", got)
+func TestInfoCommandsDoNotWriteProcessStdout(t *testing.T) {
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+
+	out, handled := runInfoCommand("/tools", "http://x", "m", nil, &SessionStore{})
+	_ = w.Close()
+	os.Stdout = old
+	captured, _ := io.ReadAll(r)
+	_ = r.Close()
+
+	if !handled || strings.TrimSpace(out) == "" {
+		t.Fatalf("info command returned no string output: handled=%v out=%q", handled, out)
+	}
+	if len(captured) != 0 {
+		t.Fatalf("info command leaked to os.Stdout: %q", captured)
 	}
 }
 

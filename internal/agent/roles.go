@@ -56,16 +56,27 @@ func auxModelFor() string {
 // Each tier falls back to curModel when its model isn't configured, so the
 // default (nothing set) is unchanged: every turn uses the main model.
 func modelForTurn(userInput string) string {
+	return modelForTurnWith(curModel, userInput)
+}
+
+// modelForTurnWith is the controller-safe form of modelForTurn. Frontends
+// carry their own model selection, so a turn must not fall back to a stale
+// package global.
+func modelForTurnWith(base, userInput string) string {
+	fallback := base
+	if fallback == "" {
+		fallback = curModel
+	}
 	if planMode {
 		if planModel != "" {
 			return planModel
 		}
-		return curModel
+		return fallback
 	}
 	if fastModel != "" && isTrivialTurn(userInput) {
 		return fastModel
 	}
-	return curModel
+	return fallback
 }
 
 // isTrivialTurn is a deliberately CONSERVATIVE heuristic: it returns true only
@@ -164,23 +175,24 @@ func parseAgentRole(name, body string) agentRole {
 	return role
 }
 
-func listAgentRoles() {
+func renderAgentRoles() string {
 	if len(agentRoles) == 0 {
-		emitLine("no agent roles defined — add .agent/agents/<name>.md (see file header of roles.go)")
-		return
+		return "no agent roles defined — add .agent/agents/<name>.md (see file header of roles.go)"
 	}
 	var names []string
 	for n := range agentRoles {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	var b strings.Builder
 	for _, n := range names {
 		r := agentRoles[n]
 		model := r.Model
 		if model == "" {
 			model = "(main model)"
 		}
-		emitLine(fmt.Sprintf("  %-14s %-30s %s", n, model, firstSentence(r.Prompt)))
+		fmt.Fprintf(&b, "  %-14s %-30s %s\n", n, model, firstSentence(r.Prompt))
 	}
-	emitLine(`the model delegates with spawn_task {"role": "<name>", "task": "..."}`)
+	b.WriteString(`the model delegates with spawn_task {"role": "<name>", "task": "..."}`)
+	return b.String()
 }

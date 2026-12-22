@@ -491,12 +491,11 @@ func (st *SessionStore) sessionParent(name string) string {
 	return strings.TrimSpace(string(data))
 }
 
-// printSessionTree renders sessions as a parent/child forest (for /tree).
-func (st *SessionStore) printSessionTree() {
+// sessionTree renders sessions as a parent/child forest (for /tree).
+func (st *SessionStore) sessionTree() string {
 	names := st.sessionNames()
 	if len(names) == 0 {
-		emitLine("no sessions for this directory")
-		return
+		return "no sessions for this directory"
 	}
 	parent := map[string]string{}
 	children := map[string][]string{}
@@ -514,13 +513,14 @@ func (st *SessionStore) printSessionTree() {
 			roots = append(roots, n)
 		}
 	}
+	var b strings.Builder
 	var walk func(name, indent string)
 	walk = func(name, indent string) {
 		label := strings.TrimSuffix(name, ".jsonl")
 		if t := sessionTitle(filepath.Join(st.dir, name)); t != "" {
 			label += "  " + tint(cDim, "“"+t+"”")
 		}
-		emitLine(indent + label)
+		b.WriteString(indent + label + "\n")
 		kids := children[name]
 		sort.Strings(kids)
 		for _, k := range kids {
@@ -531,6 +531,7 @@ func (st *SessionStore) printSessionTree() {
 	for _, r := range roots {
 		walk(r, "  ")
 	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // sessionNames returns this directory's session files, newest first.
@@ -553,16 +554,19 @@ func (st *SessionStore) sessionNames() []string {
 }
 
 func (st *SessionStore) listSessions() {
+	emitLine(st.sessions())
+}
+
+func (st *SessionStore) sessions() string {
 	if st.dir == "" {
-		emitLine("session persistence unavailable")
-		return
+		return "session persistence unavailable"
 	}
 	names := st.sessionNames()
 	if len(names) == 0 {
-		emitLine("no sessions saved for this directory yet")
-		return
+		return "no sessions saved for this directory yet"
 	}
-	emitLine(fmt.Sprintf("sessions for this directory (%s):", st.dir))
+	var b strings.Builder
+	fmt.Fprintf(&b, "sessions for this directory (%s):\n", st.dir)
 	for i, name := range names {
 		msgs, _ := loadSession(filepath.Join(st.dir, name), 1<<30)
 		preview := "(empty)"
@@ -583,9 +587,10 @@ func (st *SessionStore) listSessions() {
 		if t := sessionTitle(filepath.Join(st.dir, name)); t != "" {
 			label = t // model-written title beats a raw prompt excerpt
 		}
-		emitLine(fmt.Sprintf("  %2d) %-24s %3d msgs  %q%s", i+1, strings.TrimSuffix(name, ".jsonl"), len(msgs), label, marker))
+		fmt.Fprintf(&b, "  %2d) %-24s %3d msgs  %q%s\n", i+1, strings.TrimSuffix(name, ".jsonl"), len(msgs), label, marker)
 	}
-	emitLine("resume with: -resume latest, -resume <name>, -resume pick, or /resume in-session")
+	b.WriteString("resume with: -resume latest, -resume <name>, -resume pick, or /resume in-session")
+	return b.String()
 }
 
 // pickSession lists sessions numbered and asks which to load. Returns the

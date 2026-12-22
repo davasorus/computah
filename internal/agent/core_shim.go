@@ -41,7 +41,6 @@ var (
 	emitError          = core.EmitError
 	emitThinking       = core.EmitThinking
 	emitBusy           = core.EmitBusy
-	emitUser           = core.EmitUser
 	emitToolCall       = core.EmitToolCall
 	emitToolCallInline = core.EmitToolCallInline
 	emitStats          = core.EmitStats

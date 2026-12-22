@@ -19,7 +19,6 @@
 package agent
 
 import (
-	"fmt"
 	"sync"
 
 	"github.com/davasorus/computah/internal/core"
@@ -38,7 +37,7 @@ var stdoutSub = &stdoutSubscriber{}
 // hold s.mu.
 func (s *stdoutSubscriber) eraseOverwriteLocked() {
 	if s.owActive {
-		fmt.Print("\r\033[K")
+		outputText("\r\033[K")
 		s.owActive = false
 	}
 }
@@ -48,7 +47,7 @@ func (s *stdoutSubscriber) println(line string) {
 	s.mu.Lock()
 	s.eraseOverwriteLocked()
 	s.mu.Unlock()
-	fmt.Println(core.LogSafe(line))
+	outputLine(core.LogSafe(line))
 }
 
 func (s *stdoutSubscriber) OnEvent(e Event) {
@@ -105,9 +104,9 @@ func (s *stdoutSubscriber) OnEvent(e Event) {
 // status entirely.
 func (s *stdoutSubscriber) onOverwrite(e Event) {
 	safeText := core.LogSafe(e.Text)
-	if !useColor {
+	if !outputIsTerminal() {
 		if e.Meta["clear"] != "1" && safeText != "" {
-			fmt.Println(safeText)
+			outputLine(safeText)
 		}
 		return
 	}
@@ -121,6 +120,6 @@ func (s *stdoutSubscriber) onOverwrite(e Event) {
 	if e.Color != "" {
 		line = tint(e.Color, line)
 	}
-	fmt.Print("\r\033[K" + line)
+	outputText("\r\033[K" + line)
 	s.owActive = true
 }

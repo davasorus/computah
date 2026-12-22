@@ -546,12 +546,6 @@ func currentTodos() []todoItem {
 	return out
 }
 
-func todosLen() int {
-	todosState.RLock()
-	defer todosState.RUnlock()
-	return len(todosState.items)
-}
-
 func (s *Sandbox) toolUpdateTodos(a toolArgs) string {
 	raw, err := json.Marshal(a["todos"])
 	if err != nil {
@@ -580,13 +574,19 @@ func (s *Sandbox) toolUpdateTodos(a toolArgs) string {
 }
 
 func renderTodos() {
+	emitLine(renderTodoLines())
+}
+
+func renderTodoLines() string {
+	var b strings.Builder
 	for _, t := range currentTodos() {
 		if t.Done {
-			emitLineC(cDim, "    ☑ "+t.Text)
+			b.WriteString("    ☑ " + t.Text + "\n")
 		} else {
-			emitLine("    ☐ " + t.Text)
+			b.WriteString("    ☐ " + t.Text + "\n")
 		}
 	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // ---------- Tool execution ----------
@@ -1221,19 +1221,19 @@ func ExecShell(cmdStr, dir string, live bool) (string, int, error) {
 	setProcessGroup(cmd)            // platform-specific: kill the whole process tree on cancel
 	cmd.WaitDelay = 5 * time.Second // don't block forever on inherited pipes
 	var buf bytes.Buffer
-	if live && useColor {
-		fmt.Print("\033[2m") // whole stream dim; reset below
-		w := io.MultiWriter(&buf, os.Stdout)
+	if live && outputIsTerminal() {
+		outputText("\033[2m") // whole stream dim; reset below
+		w := io.MultiWriter(&buf, EngineWriter())
 		cmd.Stdout, cmd.Stderr = w, w
 	} else if live {
-		w := io.MultiWriter(&buf, os.Stdout)
+		w := io.MultiWriter(&buf, EngineWriter())
 		cmd.Stdout, cmd.Stderr = w, w
 	} else {
 		cmd.Stdout, cmd.Stderr = &buf, &buf
 	}
 	err := cmd.Run()
-	if live && useColor {
-		fmt.Print("\033[0m")
+	if live && outputIsTerminal() {
+		outputText("\033[0m")
 	}
 	// Large cap: build/test output can be big, and with a 262k-context model
 	// the model can handle it. When output IS truncated, keep the TAIL rather

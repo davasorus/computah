@@ -20,6 +20,7 @@ package tui
 
 import (
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -637,6 +638,10 @@ func RunTUI(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, me
 	defer stopRuntime()
 	agent.SilenceStdout(true) // the TUI owns the screen
 	defer agent.SilenceStdout(false)
+	// Direct engine writes must not compete with Bubble Tea's renderer.
+	// Structured bus events still drive the TUI transcript.
+	restoreSink := agent.SetOutputSink(agent.NewWriterOutputSink(io.Discard, false))
+	defer restoreSink()
 	defer agent.SetApprovalTerminal()
 	core.SetBrowserIntake(true)
 	defer core.SetBrowserIntake(false)

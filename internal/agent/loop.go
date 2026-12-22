@@ -89,7 +89,9 @@ func streamChat(baseURL, model string, messages []Message) (Message, bool, error
 	var err error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		streamed := false
-		mdw := md.NewMDWriter() // markdown → ANSI, line-buffered (see md.go)
+		mdw := md.NewMDWriterWithOptions(EngineWriter(), useColor, func(line string) {
+			core.EmitAssistant(line)
+		})
 		sp := startSpinner(thinkingLabels[rand.Intn(len(thinkingLabels))])
 		// Surface tool-call generation on the spinner: without this, a long
 		// (or runaway) call is silent — no tokens print, nothing moves.
@@ -174,7 +176,7 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 			messages = append(messages, Message{Role: "user", Content: promptTurnBudgetReached()})
 			if final, intr, err := streamChat(baseURL, model, messages); err == nil && !intr {
 				messages = append(messages, final)
-				fmt.Println()
+				outputLine("")
 			}
 			return messages
 		}
@@ -214,7 +216,7 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 		}
 		messages = append(messages, reply)
 		if reply.Content != "" {
-			fmt.Println() // finish the streamed line(s)
+			outputLine("") // finish the streamed line(s)
 		}
 
 		// Native structured tool calls: execute all (results are keyed by id).
@@ -252,7 +254,7 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 					})
 					if final, intr, err := streamChat(baseURL, model, messages); err == nil && !intr {
 						messages = append(messages, final)
-						fmt.Println()
+						outputLine("")
 					}
 					return messages
 				}
@@ -336,7 +338,7 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 				})
 				if final, intr, err := streamChat(baseURL, model, messages); err == nil && !intr {
 					messages = append(messages, final)
-					fmt.Println()
+					outputLine("")
 				}
 				return messages
 			}
@@ -466,7 +468,9 @@ func currentTools() []map[string]any {
 }
 
 // runPlanTurn explores read-only, produces a plan, and on approval executes
-// it as a normal turn (verify loop applies via the caller's flow).
+// it as a normal turn (verify loop applies via the caller's flow). The
+// approval question goes through the active frontend; it must never read
+// terminal input directly while the TUI or web frontend owns the session.
 func runPlanTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, task string) []Message {
 	planMode = true
 	messages = append(messages, Message{
@@ -476,16 +480,16 @@ func runPlanTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 	messages = runTurn(baseURL, model, sb, st, messages)
 	planMode = false
 	st.Append(messages)
-	ans, ok := askLine("execute this plan? [y/N/edit] ")
+	ans, ok := askPlanApproval()
 	if !ok {
 		return messages
 	}
-	switch strings.ToLower(ans) {
+	switch strings.ToLower(strings.TrimSpace(ans)) {
 	case "y", "yes":
 		messages = append(messages, Message{Role: "user", Content: promptPlanApproved()})
 		return runTurn(baseURL, model, sb, st, messages)
 	case "edit":
-		note, nok := askLine("what should change about the plan? ")
+		note, nok := askPlanEdit()
 		if !nok || strings.TrimSpace(note) == "" {
 			return messages
 		}
@@ -494,6 +498,34 @@ func runPlanTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 		emitLine("(plan kept in context, nothing executed — refine it or /plan again)")
 		return messages
 	}
+}
+
+// askPlanApproval uses the active frontend's approval channel. TUI and
+// headless only offer execute/deny; the terminal keeps the edit option.
+func askPlanApproval() (string, bool) {
+	approvals.mu.Lock()
+	mode := approvals.mode
+	approvals.mu.Unlock()
+	if mode == approvalTerminal {
+		return askLine("execute this plan? [y/N/edit] ")
+	}
+	switch approvals.request("execute this plan? [y/N] ", "plan") {
+	case approveOnce, approveAlways:
+		return "y", true
+	default:
+		return "n", true
+	}
+}
+
+func askPlanEdit() (string, bool) {
+	approvals.mu.Lock()
+	mode := approvals.mode
+	approvals.mu.Unlock()
+	if mode != approvalTerminal {
+		emitLine("(plan edit needs the terminal — run /plan in the REPL to revise the plan)")
+		return "", false
+	}
+	return askLine("what should change about the plan? ")
 }
 
 // ---------- Verify loop ----------
