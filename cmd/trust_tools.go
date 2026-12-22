@@ -26,7 +26,7 @@ Run this command again after a manifest change.`,
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "trusted %d command-tool manifest(s) in %s\n", count, root)
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "trusted %d command-tool manifest(s) in %s\n", count, root)
 		return nil
 	},
 }
