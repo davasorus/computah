@@ -1,7 +1,11 @@
 package web
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,8 +25,6 @@ func TestHeadlessInfoCommandRoutes(t *testing.T) {
 	}))
 	defer unsub()
 
-	// Directly exercise the classification + info-dispatch path the headless
-	// loop uses (we don't spin the whole loop — that needs a model).
 	kind, arg := agent.ClassifyInput("/tools")
 	if kind != agent.InputCommand {
 		t.Fatalf("/tools should classify as command, got %d", kind)
@@ -37,10 +39,8 @@ func TestHeadlessInfoCommandRoutes(t *testing.T) {
 // TestHeadlessQueueConsumption verifies the browser queue is FIFO and the
 // headless consumer would see submissions in order (queue-level test).
 func TestHeadlessQueueOrder(t *testing.T) {
-	// drain any residue
-	for len(core.BrowserSubmissions) > 0 {
-		<-core.BrowserSubmissions
-	}
+	core.ResetBrowserIntakeForTest()
+	defer core.ResetBrowserIntakeForTest()
 	core.BrowserSubmissions <- "first"
 	core.BrowserSubmissions <- "second"
 	got := []string{}
@@ -56,4 +56,133 @@ func TestHeadlessQueueOrder(t *testing.T) {
 	if got[0] != "first" || got[1] != "second" {
 		t.Fatalf("queue not FIFO: %v", got)
 	}
+}
+
+// TestHeadlessSubmitRejectedDuringShutdown verifies the HTTP enqueue path
+// refuses work after intake closes and never touches the queue.
+func TestHeadlessSubmitRejectedDuringShutdown(t *testing.T) {
+	core.ResetBrowserIntakeForTest()
+	defer core.ResetBrowserIntakeForTest()
+	dashAllowWrite = true
+	defer func() { dashAllowWrite = false }()
+	core.SetBrowserIntake(false)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/submit", strings.NewReader(`{"text":"late"}`))
+	w := httptest.NewRecorder()
+	dashSubmitHandler(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("closed intake status = %d, want 503", w.Code)
+	}
+	if got := core.DrainBrowserSubmission(); got != "" {
+		t.Fatalf("closed intake still queued %q", got)
+	}
+}
+
+// TestHeadlessReturnsOnRuntimeShutdown drives the full loop with a browser
+// prompt and a fake model that blocks until the runtime cancels it. The loop
+// must return normally and leave the prompt in the persisted transcript.
+func TestHeadlessReturnsOnRuntimeShutdown(t *testing.T) {
+	core.ResetBrowserIntakeForTest()
+	defer core.ResetBrowserIntakeForTest()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	st := agent.NewSessionStore(t.TempDir())
+
+	requestStarted := make(chan struct{})
+	block := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-requestStarted:
+		default:
+			close(requestStarted)
+		}
+		<-block
+	}))
+	defer server.Close()
+	// Let the request handler observe cancellation; the server close below
+	// releases it if the client somehow does not.
+	defer func() { close(block) }()
+
+	// Queue the prompt before starting the loop.
+	if !core.EnqueueBrowserSubmission("do work") {
+		t.Fatal("could not enqueue prompt")
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		RunHeadless(server.URL, "m", &agent.Sandbox{Root: t.TempDir()}, st, nil)
+	}()
+
+	select {
+	case <-requestStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("headless turn did not reach the model")
+	}
+	agent.CancelRuntime()
+	waitDone := make(chan struct{})
+	go func() { wg.Wait(); close(waitDone) }()
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("headless did not return after runtime shutdown")
+	}
+	if got := core.BrowserIntakeOpen(); got {
+		t.Fatal("headless must close browser intake on exit")
+	}
+	if st.Path() == "" {
+		t.Fatal("headless did not persist session")
+	}
+}
+
+func TestHeadlessPersistsCanceledTurn(t *testing.T) {
+	core.ResetBrowserIntakeForTest()
+	defer core.ResetBrowserIntakeForTest()
+	t.Setenv("HOME", t.TempDir())
+	st := agent.NewSessionStore(t.TempDir())
+	requestStarted := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-requestStarted:
+		default:
+			close(requestStarted)
+		}
+		<-release
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+
+	if !core.EnqueueBrowserSubmission("persist me") {
+		t.Fatal("could not enqueue prompt")
+	}
+	done := make(chan struct{})
+	go func() { RunHeadless(server.URL, "m", &agent.Sandbox{Root: t.TempDir()}, st, nil); close(done) }()
+	select {
+	case <-requestStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("model request did not start")
+	}
+	agent.CancelRuntime()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("headless did not stop")
+	}
+	// st.Path() is the file once Append ran. Read it and verify the user prompt
+	// survived cancellation.
+	data, err := readFileIfExists(st.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "persist me") {
+		t.Fatalf("canceled turn was not persisted: %q", data)
+	}
+}
+
+func readFileIfExists(path string) ([]byte, error) {
+	return os.ReadFile(path)
 }

@@ -2,10 +2,34 @@
 
 package agent
 
-import "os/exec"
+import (
+	"os/exec"
+	"strconv"
+)
 
-// setProcessGroup is a no-op on Windows, which has no POSIX process groups.
-// exec.CommandContext's default Cancel (Process.Kill) still terminates the
-// direct child on timeout; killing a full process tree would require Job
-// Objects, which this local agent doesn't need on its primary Linux/WSL2 target.
-func setProcessGroup(cmd *exec.Cmd) {}
+// setProcessGroup wires Cancel to terminate the whole process tree on
+// timeout/shutdown. Windows has no POSIX process groups, so taskkill /T walks
+// the live tree, then falls back to the direct child.
+func setProcessGroup(cmd *exec.Cmd) {
+	cmd.Cancel = func() error {
+		killProcessTree(cmd)
+		return nil
+	}
+}
+
+// killProcessTree terminates cmd's descendants and the direct child. It is
+// also called from the runtime shutdown path.
+func killProcessTree(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	pid := cmd.Process.Pid
+	kill := exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(pid))
+	if err := kill.Run(); err != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
+func terminateMCPCommand(cmd *exec.Cmd) {
+	killProcessTree(cmd)
+}

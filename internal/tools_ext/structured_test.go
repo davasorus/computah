@@ -54,8 +54,11 @@ func TestEditFilesAtomicRollback(t *testing.T) {
 	if string(a) != "alpha\n" {
 		t.Fatalf("valid edit must NOT have applied when a later edit failed: %q", a)
 	}
-	if len(sb.Modified) != 0 {
-		t.Fatal("no files should be marked modified on rollback")
+	if sb.ModifiedFiles() == nil {
+		t.Fatal("ModifiedFiles must return a snapshot")
+	}
+	if got := sb.ModifiedCount(); got != 0 {
+		t.Fatalf("expected zero modified files, got %d", got)
 	}
 }
 

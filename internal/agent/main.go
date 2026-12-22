@@ -811,7 +811,7 @@ func Run(opts Options) int {
 			continue // only reached when the rebuild failed
 		}
 		if input == "/todos" {
-			if len(todos) == 0 {
+			if todosLen() == 0 {
 				core.EmitStatus("no checklist — the model maintains one via update_todos on multi-step work")
 			} else {
 				renderTodos()
@@ -838,7 +838,7 @@ func Run(opts Options) int {
 			}
 			takeCheckpoint(root, "plan: "+task)
 			turnStart := time.Now()
-			modifiedBefore := len(sb.Modified)
+			modifiedBefore := sb.ModifiedCount()
 			messages = runPlanTurn(baseURL, model, sb, st, messages, task)
 			st.Append(messages)
 			messages = runVerifyLoop(baseURL, model, sb, st, messages, modifiedBefore)
@@ -948,7 +948,7 @@ func Run(opts Options) int {
 				continue
 			}
 		}
-		modifiedBefore := len(sb.Modified)
+		modifiedBefore := sb.ModifiedCount()
 		expanded, attached := expandFileRefs(input, root)
 		if len(attached) > 0 {
 			core.EmitStatus(tint(cDim, "  (attached: "+strings.Join(attached, ", ")+")"))
@@ -1200,7 +1200,7 @@ func handleDiff(sb *Sandbox, arg string) {
 		}
 		paths[p] = true
 	} else {
-		for _, p := range sb.Modified {
+		for _, p := range sb.ModifiedFiles() {
 			paths[p] = true
 		}
 		if len(paths) == 0 {
@@ -1243,13 +1243,13 @@ func handleDiff(sb *Sandbox, arg string) {
 // per the backup-once-per-session rule — holds the pre-session original.
 func handleUndo(sb *Sandbox, arg string) {
 	if arg == "" {
-		if len(sb.Modified) == 0 {
+		if sb.ModifiedCount() == 0 {
 			core.EmitStatus("nothing modified this session")
 			return
 		}
 		core.EmitStatus("usage: /undo <path> — files modified this session:")
 		seen := map[string]bool{}
-		for _, p := range sb.Modified {
+		for _, p := range sb.ModifiedFiles() {
 			if !seen[p] {
 				seen[p] = true
 				core.EmitStatus("  " + core.LogSafe(p))
@@ -1267,7 +1267,7 @@ func handleUndo(sb *Sandbox, arg string) {
 		core.EmitError(fmt.Sprintf("undo: no backup at %s.bak", core.LogSafe(path)))
 		return
 	}
-	if err := writeAtomic(path, bak); err != nil {
+	if err := sb.RestoreFromBackup(path); err != nil {
 		core.EmitError("undo: " + core.LogSafe(err.Error()))
 		return
 	}

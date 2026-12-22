@@ -1,8 +1,13 @@
 package agent
 
 import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -41,9 +46,7 @@ type TodoItem = todoItem
 
 // Todos returns a copy of the current todo list.
 func Todos() []TodoItem {
-	out := make([]TodoItem, len(todos))
-	copy(out, todos)
-	return out
+	return currentTodos()
 }
 
 // ApprovalDecision mirrors the internal approval outcome type for the web UI.
@@ -57,6 +60,22 @@ func AnswerWebApproval(id string, d ApprovalDecision) bool {
 
 // SetApprovalWeb routes tool approvals to the browser (headless mode).
 func SetApprovalWeb() { setApprovalMode(approvalWeb) }
+
+// SetApprovalTUI routes tool approvals through the Bubble Tea owner. The
+// handler must send the request to the TUI event loop and return the
+// user's decision. It must not read terminal stdin.
+func SetApprovalTUI(handler func(id, prompt, tool string) ApprovalDecision) {
+	if handler == nil {
+		setTUIApprovalHandler(nil)
+		return
+	}
+	setTUIApprovalHandler(func(id, prompt, tool string) approvalDecision {
+		return handler(id, prompt, tool)
+	})
+}
+
+// SetApprovalTerminal restores terminal approval for non-TUI callers.
+func SetApprovalTerminal() { setTUIApprovalHandler(nil) }
 
 var UseTTY = useTTY
 
@@ -84,7 +103,7 @@ func VerifyCommand() string { return verifyCommand }
 
 // SetTodos replaces the current todo list. Primarily for tests and headless
 // setup; normal updates flow through the update_todos tool.
-func SetTodos(items []TodoItem) { todos = items }
+func SetTodos(items []TodoItem) { setTodos(items) }
 
 // --- tool-plugin API: lets tool packages (decision, structured, embed) live
 // outside the engine while still registering into its tool registry. ---
@@ -190,7 +209,7 @@ func UnregisterTools(names ...string) { unregisterTools(names...) }
 // SetHooks replaces the lifecycle hooks map (used by tests).
 func SetHooks(h map[string]string) { hooks = h }
 
-// Hooks returns the current lifecycle hooks map (used by tests to save/restore).
+// Hooks returns the current lifecycle hooks map (used to save/restore in tests).
 func Hooks() map[string]string { return hooks }
 
 // activeSessionStore holds the session store for the running agent so
@@ -228,17 +247,7 @@ func (st *SessionStore) SessionSummaries() []SessionSummary {
 	out := make([]SessionSummary, 0, len(names))
 	for i, name := range names {
 		full := filepath.Join(st.dir, name)
-		msgs, _ := loadSession(full, 1<<30)
-		label := ""
-		for _, m := range msgs {
-			if m.Role == "user" && !strings.HasPrefix(m.Content, "[") {
-				label = m.Content
-				if len(label) > 80 {
-					label = label[:80] + "..."
-				}
-				break
-			}
-		}
+		msgs, label := st.sessionMetadata(name)
 		if t := sessionTitle(full); t != "" {
 			label = t // model-written title beats a raw prompt excerpt
 		}
@@ -248,11 +257,223 @@ func (st *SessionStore) SessionSummaries() []SessionSummary {
 		out = append(out, SessionSummary{
 			Name:     strings.TrimSuffix(name, ".jsonl"),
 			Title:    label,
-			Messages: len(msgs),
+			Messages: msgs,
 			Latest:   i == 0,
 		})
 	}
 	return out
+}
+
+// sessionMetadata returns the message count and first real user-prompt label
+// for one session. It scans only appended bytes after the first call and
+// skips the system prompt. A partial final line is retried on the next poll.
+func (st *SessionStore) sessionMetadata(name string) (int, string) {
+	full := filepath.Join(st.dir, name)
+	info, err := os.Stat(full)
+	if err != nil {
+		return 0, ""
+	}
+	key := filepath.Clean(full)
+
+	st.summaryMu.Lock()
+	defer st.summaryMu.Unlock()
+	if st.summaryCache == nil {
+		st.summaryCache = map[string]sessionSummaryCache{}
+	}
+	cached, cacheHit := st.summaryCache[key]
+
+	f, err := os.Open(full)
+	if err != nil {
+		return 0, ""
+	}
+	defer func() { _ = f.Close() }()
+	openedInfo, err := f.Stat()
+	if err != nil || !os.SameFile(info, openedInfo) {
+		return 0, ""
+	}
+	info = openedInfo
+
+	// Verify bounded content probes even when size and mtime match. A restored
+	// backup can preserve both while changing the transcript. Probe reads do
+	// not count toward summaryBytesRead: that counter tracks JSONL scanning.
+	sameFile := cacheHit && cached.fileInfo != nil && os.SameFile(cached.fileInfo, info)
+	probesOK := sameFile && cached.offset == cached.size &&
+		(cached.size == 0 || len(cached.probes) > 0) &&
+		sessionProbesMatch(f, cached.probes)
+
+	// Unchanged content: reuse the metadata without rescanning.
+	if cacheHit && sameFile && probesOK && cached.size == info.Size() {
+		cached.fileInfo = info
+		st.summaryCache[key] = cached
+		return cached.msgs, cached.label
+	}
+
+	// Appends can reuse the already-scanned prefix only when every stored
+	// probe still matches. Any mismatch means a rewrite: rescan from zero.
+	appendOnly := sameFile && probesOK && info.Size() > cached.size
+	msgs, label := 0, ""
+	offset := int64(0)
+	if appendOnly {
+		offset = cached.offset
+		msgs, label = cached.msgs, cached.label
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return 0, ""
+		}
+	} else if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return 0, ""
+	}
+
+	complete, scanned := scanSessionMetadata(f, &msgs, &label)
+	st.summaryBytesRead += scanned
+	if !complete {
+		return msgs, label
+	}
+
+	// The file may have grown while we scanned it. Do not cache a snapshot
+	// that does not match the state we actually consumed; the next poll will
+	// retry from a fresh stat.
+	after, err := f.Stat()
+	if err != nil || after.Size() != info.Size() || offset+scanned != after.Size() {
+		return msgs, label
+	}
+	probes, err := sessionProbes(f, after.Size())
+	if err != nil {
+		return msgs, label
+	}
+	cached = sessionSummaryCache{
+		size:     after.Size(),
+		fileInfo: after,
+		offset:   offset + scanned,
+		msgs:     msgs,
+		label:    label,
+		probes:   probes,
+	}
+	st.summaryCache[key] = cached
+	return msgs, label
+}
+
+// scanSessionMetadata reads complete JSONL records from the current file
+// position. It returns false for a partial final line so callers do not cache
+// incomplete data. scanned is the exact number of bytes consumed.
+func scanSessionMetadata(r io.Reader, msgs *int, label *string) (bool, int64) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var scanned int64
+	for {
+		line, err := readSummaryLine(br)
+		// A non-newline-terminated final fragment is a crash-truncated write.
+		// Leave it uncached so the next poll retries once it is complete.
+		if err == io.EOF && len(line) > 0 {
+			return false, scanned
+		}
+		if len(line) > 0 {
+			scanned += int64(len(line))
+			line = trimLineEnding(line)
+			if len(line) > 0 {
+				var m Message
+				if json.Unmarshal(line, &m) != nil {
+					return false, scanned
+				}
+				if m.Role != "system" {
+					(*msgs)++
+					if *label == "" && m.Role == "user" && !strings.HasPrefix(m.Content, "[") {
+						*label = m.Content
+						if len(*label) > 80 {
+							*label = (*label)[:80] + "..."
+						}
+					}
+				}
+			}
+		}
+		switch err {
+		case nil:
+			continue
+		case io.EOF:
+			return true, scanned
+		default:
+			return false, scanned
+		}
+	}
+}
+
+// readSummaryLine reads one newline-delimited record with a hard cap matching
+// the transcript loader. This prevents a corrupt file from growing memory
+// without bound while the dashboard polls.
+func readSummaryLine(r *bufio.Reader) ([]byte, error) {
+	const maxLine = 16 * 1024 * 1024
+	var line []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(line)+len(frag) > maxLine {
+			return line, errSummaryLineTooLong
+		}
+		line = append(line, frag...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return line, err
+	}
+}
+
+var errSummaryLineTooLong = fmt.Errorf("session line exceeds 16 MiB")
+
+func trimLineEnding(line []byte) []byte {
+	if len(line) > 0 && line[len(line)-1] == '\n' {
+		line = line[:len(line)-1]
+	}
+	if len(line) > 0 && line[len(line)-1] == '\r' {
+		line = line[:len(line)-1]
+	}
+	return line
+}
+
+// sessionProbes fingerprints bounded regions spread across the file. The
+// probe set is stored with the metadata cache and rechecked on the next poll.
+func sessionProbes(r io.ReaderAt, size int64) ([]sessionProbe, error) {
+	if size <= 0 {
+		return nil, nil
+	}
+	count := summaryProbeCount
+	if size <= summaryProbeBytes {
+		count = 1
+	}
+	span := size - summaryProbeBytes
+	if span < 0 {
+		span = 0
+	}
+	probes := make([]sessionProbe, 0, count)
+	for i := 0; i < count; i++ {
+		offset := int64(0)
+		if count > 1 {
+			offset = int64(i) * span / int64(count-1)
+		}
+		n := int64(summaryProbeBytes)
+		if remaining := size - offset; remaining < n {
+			n = remaining
+		}
+		buf := make([]byte, int(n))
+		if _, err := r.ReadAt(buf, offset); err != nil && err != io.EOF {
+			return nil, err
+		}
+		probes = append(probes, sessionProbe{
+			offset: offset,
+			size:   len(buf),
+			hash:   sha256.Sum256(buf),
+		})
+	}
+	return probes, nil
+}
+
+func sessionProbesMatch(r io.ReaderAt, probes []sessionProbe) bool {
+	for _, p := range probes {
+		buf := make([]byte, p.size)
+		if _, err := r.ReadAt(buf, p.offset); err != nil && err != io.EOF {
+			return false
+		}
+		if sha256.Sum256(buf) != p.hash {
+			return false
+		}
+	}
+	return true
 }
 
 // SessionTranscript returns the messages of a named session (without the

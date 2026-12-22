@@ -29,10 +29,11 @@ func mkConvo() []Message {
 }
 
 func TestDistillInvariants(t *testing.T) {
-	sb := &Sandbox{Root: t.TempDir(), Modified: []string{"todo/repository.go", "todo/repository.go", "Database/db.go"}}
-	oldTodos := todos
-	todos = []todoItem{{Text: "map ListItems", Done: true}, {Text: "map SaveItems"}}
-	defer func() { todos = oldTodos }()
+	sb := &Sandbox{Root: t.TempDir()}
+	sb.RecordMutation("todo/repository.go", "todo/repository.go", "Database/db.go")
+	oldTodos := currentTodos()
+	setTodos([]todoItem{{Text: "map ListItems", Done: true}, {Text: "map SaveItems"}})
+	defer setTodos(oldTodos)
 
 	wire := distill(mkConvo(), sb)
 

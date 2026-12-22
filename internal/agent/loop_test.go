@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -90,13 +91,17 @@ func TestRunVerifyLoopRespectsConfiguredMaxFixAttempts(t *testing.T) {
 	maxFixAttempts = 3
 	verifyCommand = "false" // always fails, forcing the loop to keep retrying
 	var fixAttempts int32
+	var seq int32
 	runTurn = func(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) []Message {
 		atomic.AddInt32(&fixAttempts, 1)
-		sb.Modified = append(sb.Modified, "f.go") // keep the loop from stopping on "no files changed"
+		// Each attempt must change a distinct path so deduplicated mutation
+		// accounting observes progress.
+		sb.RecordMutation(fmt.Sprintf("f-%d.go", atomic.AddInt32(&seq, 1)))
 		return messages
 	}
 
-	sb := &Sandbox{Root: t.TempDir(), Modified: []string{"f.go"}}
+	sb := &Sandbox{Root: t.TempDir()}
+	sb.RecordMutation("f.go")
 	st := &SessionStore{}
 	RunVerifyLoop("", "test-model", sb, st, []Message{{Role: "user", Content: "hi"}}, 0)
 

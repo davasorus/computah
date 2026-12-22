@@ -59,7 +59,7 @@ func interruptibleChat(baseURL, model string, messages []Message, onToken func(s
 	case <-interrupt:
 	default:
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(RuntimeContext())
 	defer cancel()
 	done := make(chan struct{})
 	defer close(done)
@@ -162,7 +162,7 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 		// work or wandering — the anchor tells the model which, because the
 		// original instruction has long since scrolled out of attention.
 		if iters == 15 || iters == 28 {
-			messages = append(messages, Message{Role: "user", Content: promptProgressCheck(iters, anchor, todos)})
+			messages = append(messages, Message{Role: "user", Content: promptProgressCheck(iters, anchor, currentTodos())})
 			core.EmitStatus(fmt.Sprintf("  (progress check injected at %d calls)", iters))
 		}
 		// Hard budget: past this, the turn ends with an accounting rather
@@ -506,7 +506,7 @@ func runPlanTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 // If a fix attempt modifies nothing, retrying is pointless and control
 // returns to the user immediately.
 func RunVerifyLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, modifiedBefore int) []Message {
-	if verifyCommand == "" || len(sb.Modified) == modifiedBefore {
+	if verifyCommand == "" || sb.ModifiedCount() == modifiedBefore {
 		return messages
 	}
 	for attempt := 0; ; attempt++ {
@@ -535,10 +535,10 @@ func RunVerifyLoop(baseURL, model string, sb *Sandbox, st *SessionStore, message
 		}
 		feedback := promptVerifyFeedback(verifyCommand, detail, parsed, outputTail)
 		messages = append(messages, Message{Role: "user", Content: feedback})
-		before := len(sb.Modified)
+		before := sb.ModifiedCount()
 		messages = runTurn(baseURL, model, sb, st, messages)
 		st.Append(messages)
-		if len(sb.Modified) == before {
+		if sb.ModifiedCount() == before {
 			emitLineC(cYellow, "  (fix attempt changed no files — stopping verify retries)")
 			return messages
 		}

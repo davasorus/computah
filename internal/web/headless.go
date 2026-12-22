@@ -30,84 +30,102 @@ import (
 func RunHeadless(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, messages []core.Message) {
 	// Headless has no terminal, so tool approvals must go to the browser.
 	agent.SetApprovalWeb()
-	// The dashboard renders core.Bus events; make sure stdout also logs a little
-	// so the operator watching the process sees life. We keep the stdout
-	// subscriber active (not silenced) so `docker logs` / the terminal shows
-	// activity, but there's no interactive prompt.
+	agent.StartRuntime()
+	defer agent.CancelRuntime()
+	core.SetBrowserIntake(true)
+	defer core.SetBrowserIntake(false)
+
 	core.EmitStatus("headless: no terminal UI — drive from the dashboard at the served address")
 	fmt.Println("headless mode: open the dashboard to interact. Ctrl+C to quit.")
 
-	// Graceful shutdown on SIGINT/SIGTERM.
+	// Signals only stop intake and cancel the runtime. The owner goroutine
+	// below persists state and returns after the active operation unwinds.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
 	go func() {
-		<-sig
-		core.EmitStatus("headless: shutting down — flushing session…")
+		select {
+		case <-sig:
+			core.EmitStatus("headless: shutting down — stopping intake and cancelling work…")
+			core.SetBrowserIntake(false)
+			agent.CancelRuntime()
+		case <-agent.RuntimeDone():
+		}
+	}()
+
+	defer func() {
 		st.Append(messages)
 		core.EmitStatus("session saved: " + st.Path() + " — resume with: -resume latest")
-		close(core.BrowserSubmissions)
-		os.Exit(0)
 	}()
 
 	for {
-		text, ok := <-core.BrowserSubmissions
-		if !ok {
+		select {
+		case <-agent.RuntimeDone():
 			return
-		}
-		text = strings.TrimSpace(text)
-		if text == "" {
-			continue
-		}
-		core.EmitUser(text)
-
-		kind, arg := agent.ClassifyInput(text)
-		switch kind {
-		case agent.InputBlank:
-			continue
-
-		case agent.InputShell:
-			out, code, err := agent.ExecShell(arg, sb.Root, false)
-			detail := ""
-			if err != nil {
-				detail = " " + err.Error()
-			}
-			core.EmitLine(agent.Tail(out, 4096))
-			messages = append(messages, core.Message{
-				Role:    "user",
-				Content: "[shell] $ " + arg + " (exit " + strconv.Itoa(code) + detail + ")\n" + agent.Tail(out, 8192),
-			})
-			st.Append(messages)
-
-		case agent.InputFile:
-			abs, err := core.ConfinePath(sb.Root, arg)
-			if err != nil {
-				core.EmitError("  @ " + err.Error())
+		case <-core.BrowserIntakeDone():
+			return
+		case text := <-core.BrowserSubmissions:
+			text = strings.TrimSpace(text)
+			if text == "" {
 				continue
 			}
-			data, err := os.ReadFile(abs)
-			if err != nil {
-				core.EmitError("  @ cannot read " + arg + ": " + err.Error())
+			core.EmitUser(text)
+
+			kind, arg := agent.ClassifyInput(text)
+			switch kind {
+			case agent.InputBlank:
 				continue
-			}
-			messages = append(messages, core.Message{
-				Role:    "user",
-				Content: "[attached " + arg + "]\n" + string(data),
-			})
-			st.Append(messages)
-			core.EmitLine("  @ attached " + arg + " (" + strconv.Itoa(len(data)) + " bytes)")
 
-		case agent.InputCommand:
-			if out, handled := agent.RunInfoCommand(arg, baseURL, model, messages, st); handled {
-				core.EmitLine(strings.TrimRight(out, "\n"))
-			} else {
-				core.EmitStatus("  " + arg + " — stateful commands aren't available in headless mode (no REPL)")
-			}
+			case agent.InputShell:
+				out, code, err := agent.ExecShell(arg, sb.Root, false)
+				if agent.RuntimeStopped() {
+					return
+				}
+				detail := ""
+				if err != nil {
+					detail = " " + err.Error()
+				}
+				core.EmitLine(agent.Tail(out, 4096))
+				messages = append(messages, core.Message{
+					Role:    "user",
+					Content: "[shell] $ " + arg + " (exit " + strconv.Itoa(code) + detail + ")\n" + agent.Tail(out, 8192),
+				})
+				st.Append(messages)
 
-		case agent.InputPrompt:
-			messages = append(messages, core.Message{Role: "user", Content: text})
-			messages = agent.RunTurn(baseURL, model, sb, st, messages)
-			messages = runVerifyLoopIfConfigured(baseURL, model, sb, st, messages)
-			st.Append(messages)
+			case agent.InputFile:
+				abs, err := core.ConfinePath(sb.Root, arg)
+				if err != nil {
+					core.EmitError("  @ " + err.Error())
+					continue
+				}
+				data, err := os.ReadFile(abs)
+				if err != nil {
+					core.EmitError("  @ cannot read " + arg + ": " + err.Error())
+					continue
+				}
+				messages = append(messages, core.Message{
+					Role:    "user",
+					Content: "[attached " + arg + "]\n" + string(data),
+				})
+				st.Append(messages)
+				core.EmitLine("  @ attached " + arg + " (" + strconv.Itoa(len(data)) + " bytes)")
+
+			case agent.InputCommand:
+				if out, handled := agent.RunInfoCommand(arg, baseURL, model, messages, st); handled {
+					core.EmitLine(strings.TrimRight(out, "\n"))
+				} else {
+					core.EmitStatus("  " + arg + " — stateful commands aren't available in headless mode (no REPL)")
+				}
+
+			case agent.InputPrompt:
+				messages = append(messages, core.Message{Role: "user", Content: text})
+				messages = agent.RunTurn(baseURL, model, sb, st, messages)
+				if agent.RuntimeStopped() {
+					return
+				}
+				messages = runVerifyLoopIfConfigured(baseURL, model, sb, st, messages)
+				st.Append(messages)
+			}
 		}
 	}
 }
@@ -116,7 +134,7 @@ func RunHeadless(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStor
 // set, mirroring what the REPL does after a normal turn. Kept small and
 // separate so headless stays readable.
 func runVerifyLoopIfConfigured(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, messages []core.Message) []core.Message {
-	if agent.VerifyCommand() == "" {
+	if agent.VerifyCommand() == "" || agent.RuntimeStopped() {
 		return messages
 	}
 	// modifiedBefore=0: the verify loop re-checks build/tests regardless.
