@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/davasorus/computah/internal/agent"
 	"github.com/davasorus/computah/internal/core"
@@ -119,6 +120,58 @@ func TestDashSSEStreamDeliversEmittedEvent(t *testing.T) {
 	got := string(buf[:n])
 	if !strings.Contains(got, "event: tool_call") || !strings.Contains(got, "grep") {
 		t.Fatalf("SSE stream did not carry the emitted event: %q", got)
+	}
+}
+
+func TestBoundedEventPreservesUTF8AndMarksTruncation(t *testing.T) {
+	long := strings.Repeat("a", maxEventText-1) + "é" + strings.Repeat("b", 100)
+	e := boundedEvent(core.Event{Kind: core.EvLine, Text: long, Meta: map[string]string{"keep": "yes"}})
+	if len(e.Text) > maxEventText+len("…[truncated]") {
+		t.Fatalf("bounded text too long: %d", len(e.Text))
+	}
+	if !strings.HasSuffix(e.Text, "…[truncated]") {
+		t.Fatalf("bounded text missing marker: %q", e.Text[len(e.Text)-20:])
+	}
+	if e.Meta["keep"] != "yes" || e.Meta["truncated"] != "1" {
+		t.Fatalf("metadata not preserved/marked: %+v", e.Meta)
+	}
+	if !utf8.ValidString(e.Text) {
+		t.Fatal("bounded text must remain valid UTF-8")
+	}
+	short := core.Event{Text: "short"}
+	if got := boundedEvent(short); got.Text != "short" || got.Meta != nil {
+		t.Fatalf("short event must not change: %+v", got)
+	}
+}
+
+func TestDashboardDropCounterIncrementsForSlowClient(t *testing.T) {
+	d := &dashboard{clients: map[*dashClient]bool{}}
+	c := &dashClient{ch: make(chan core.Event), done: make(chan struct{})}
+	d.clients[c] = true
+	d.OnEvent(core.Event{Kind: core.EvLine, Text: "drop me"})
+	if got := d.DropCount(); got != 1 {
+		t.Fatalf("drop count = %d, want 1", got)
+	}
+	select {
+	case <-c.ch:
+		t.Fatal("unbuffered slow client must not receive the event")
+	default:
+	}
+}
+
+func TestDashStateIncludesDropCounter(t *testing.T) {
+	old := dash
+	dash = &dashboard{clients: map[*dashClient]bool{}, dropped: 7}
+	t.Cleanup(func() { dash = old })
+	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	w := httptest.NewRecorder()
+	dashStateHandler(w, req)
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("state must be valid JSON: %v", err)
+	}
+	if got := body["dropped_events"]; got != float64(7) {
+		t.Fatalf("dropped_events = %v, want 7", got)
 	}
 }
 

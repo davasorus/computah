@@ -83,6 +83,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
+
 	"github.com/davasorus/computah/internal/core"
 )
 
@@ -550,6 +552,15 @@ func Run(opts Options) int {
 	if model == "" {
 		model = cfg.Model
 	}
+	// API key for authenticated endpoints: config "api_key", overridable by
+	// COMPUTAH_API_KEY (env wins, matching the url/model precedence). Empty
+	// for local servers — no auth header is sent. Resolve it BEFORE model
+	// discovery: authenticated gateways also require auth on /v1/models.
+	apiKey = cfg.APIKey
+	if v := os.Getenv("COMPUTAH_API_KEY"); v != "" {
+		apiKey = v
+	}
+
 	if model == "" {
 		m, err := firstModel(baseURL)
 		if err != nil {
@@ -560,14 +571,6 @@ func Run(opts Options) int {
 		model = m
 	}
 	curBaseURL, curModel = baseURL, model
-
-	// API key for authenticated endpoints: config "api_key", overridable by
-	// COMPUTAH_API_KEY (env wins, matching the url/model precedence). Empty
-	// for local servers — no auth header is sent.
-	apiKey = cfg.APIKey
-	if v := os.Getenv("COMPUTAH_API_KEY"); v != "" {
-		apiKey = v
-	}
 
 	// Working directory: first positional arg, else cwd.
 	root, _ := os.Getwd()
@@ -678,7 +681,7 @@ func Run(opts Options) int {
 	ctrl := NewSessionController(baseURL, model, sb, st, messages)
 	messages = ctrl.Snapshot()
 	for {
-		core.EmitStatus(statusLine(model, messages, root))
+		core.EmitStatusC(cDim, statusLine(model, messages, root))
 		// Drain any browser (dashboard) submission first — non-blocking — so
 		// a prompt sent while idle is picked up without a terminal Enter.
 		// Otherwise block on terminal input as normal. (Sequential by design:
@@ -689,7 +692,7 @@ func Run(opts Options) int {
 		var ok bool
 		if q := core.DrainBrowserSubmission(); q != "" {
 			input, ok = q, true
-			core.EmitStatus(tint(cDim, "  (from dashboard) ") + q)
+			core.EmitStatusC(cDim, "  (from dashboard) "+q)
 		} else {
 			input, ok = readInput()
 		}
@@ -759,7 +762,7 @@ func Run(opts Options) int {
 		// Custom command templates run as a normal model turn with the
 		// expanded prompt (checkpoint, verify, notify all apply below).
 		if expanded, ok := expandCustomCommand(input); ok {
-			core.EmitStatus(tint(cDim, "  (expanded custom command)"))
+			core.EmitStatusC(cDim, "  (expanded custom command)")
 			input = expanded
 		} else if strings.HasPrefix(input, "/") {
 			name, _, _ := strings.Cut(strings.TrimPrefix(input, "/"), " ")
@@ -812,7 +815,17 @@ func statusLine(model string, messages []Message, root string) string {
 		}
 		s += fmt.Sprintf(" (%s%s)", branch, dirty)
 	}
-	return tint(cDim, s)
+	return truncateCells(s, core.TermWidth())
+}
+
+// truncateCells limits a plain (unstyled) status line to the terminal width so
+// a long model/branch name cannot overflow the prompt line. Callers must pass
+// unstyled text; ANSI wrappers are applied afterward by the caller.
+func truncateCells(s string, width int) string {
+	if width <= 0 {
+		return s
+	}
+	return ansi.Truncate(s, width, "…")
 }
 
 // expandFileRefs inlines @path references: "fix the bug in @cmd/add.go"
@@ -885,7 +898,7 @@ func handleReload(baseURL, model, root string) {
 		core.EmitError("reload: agent source directory unknown (started outside `go run`?)")
 		return
 	}
-	core.EmitStatus(tint(cDim, "  (rebuilding agent from "+srcDir+")"))
+	core.EmitStatusC(cDim, "  (rebuilding agent from "+srcDir+")")
 	out, code, err := execShell("go build -o /dev/null .", srcDir, false)
 	if err != nil || code != 0 {
 		core.EmitError("reload: build failed — staying on the current binary:")
@@ -1020,7 +1033,7 @@ func handleDiff(sb *Sandbox, arg string) {
 			core.EmitStatus(fmt.Sprintf("%s: no changes vs session start", core.LogSafe(p)))
 			continue
 		}
-		core.EmitStatus(tint(cCyan, "  "+core.LogSafe(p)+" (vs pre-session .bak)"))
+		core.EmitStatusC(cCyan, "  "+core.LogSafe(p)+" (vs pre-session .bak)")
 		core.EmitDiff(renderDiff(hunks, useColor, 400))
 	}
 }
@@ -1091,7 +1104,7 @@ func handleAllow(arg string) {
 	core.EmitStatus(fmt.Sprintf("added to allowlist: %q (effective immediately; edit %s to remove)", core.LogSafe(arg), allowFile()))
 }
 
-// tail returns the last n bytes of s (for showing the end of long output,
+// Tail returns the last n bytes of s (for showing the end of long output,
 // where the actual error usually lives).
 func Tail(s string, n int) string {
 	if len(s) <= n {

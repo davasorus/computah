@@ -55,7 +55,7 @@ func TestMDStreamingAcrossTokens(t *testing.T) {
 	for _, tok := range []string{"he", "llo **wo", "rld**"} {
 		m.Write(tok) // no newline yet: nothing printed, no panic
 	}
-	if m.buf.String() != "hello **world**" {
-		t.Fatalf("buffer misassembled: %q", m.buf.String())
+	if string(m.buf) != "hello **world**" {
+		t.Fatalf("buffer misassembled: %q", m.buf)
 	}
 }

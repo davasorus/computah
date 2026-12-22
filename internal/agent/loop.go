@@ -135,7 +135,16 @@ func streamChat(baseURL, model string, messages []Message) (Message, bool, error
 // execute any tool calls (read-only ones concurrently), append results, and
 // repeat until the model answers with plain text. No iteration cap by
 // design — the loop breaker and the user's Ctrl+C are the exits.
+//
+// RunTurn keeps the historical message-only signature for callers that
+// render the transcript themselves. The controller uses runTurnResult so a
+// terminal model failure cannot be mistaken for a successful empty reply.
 func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) []Message {
+	out, _ := runTurnResult(baseURL, model, sb, st, messages)
+	return out
+}
+
+func runTurnResult(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) ([]Message, error) {
 	emitBusy(true)
 	defer emitBusy(false)
 	lastCall := ""      // signature of the previous single tool call, to break retry loops
@@ -148,9 +157,11 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 	// The task anchor: what this turn is FOR. Small models drift when the
 	// instruction is twenty tool-results back; the anchor is re-injected at
 	// the soft check-in so the turn's purpose can't scroll out of mind.
+	// Harness messages may trail the last real instruction (e.g. resumed
+	// transcripts), so skip synthetic origins.
 	anchor := ""
 	for i := len(messages) - 1; i >= 0; i-- {
-		if messages[i].Role == "user" {
+		if messages[i].Role == "user" && messages[i].Origin != OriginHarness {
 			anchor = messages[i].Content
 			if len(anchor) > 300 {
 				anchor = anchor[:300] + "…"
@@ -164,7 +175,7 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 		// work or wandering — the anchor tells the model which, because the
 		// original instruction has long since scrolled out of attention.
 		if iters == 15 || iters == 28 {
-			messages = append(messages, Message{Role: "user", Content: promptProgressCheck(iters, anchor, currentTodos())})
+			messages = append(messages, harnessUserMessage(promptProgressCheck(iters, anchor, currentTodos())))
 			core.EmitStatus(fmt.Sprintf("  (progress check injected at %d calls)", iters))
 		}
 		// Hard budget: past this, the turn ends with an accounting rather
@@ -173,12 +184,16 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 		// breaker, not a leash.
 		if iters > maxTurnIters {
 			core.EmitError(fmt.Sprintf("  (turn budget: %d tool calls — stopping)", maxTurnIters))
-			messages = append(messages, Message{Role: "user", Content: promptTurnBudgetReached()})
-			if final, intr, err := streamChat(baseURL, model, messages); err == nil && !intr {
+			messages = append(messages, harnessUserMessage(promptTurnBudgetReached()))
+			final, intr, err := streamChat(baseURL, model, messages)
+			if err != nil {
+				return messages, err
+			}
+			if !intr {
 				messages = append(messages, final)
 				outputLine("")
 			}
-			return messages
+			return messages, nil
 		}
 		// Persist before any shrinking below: the session file must always
 		// hold full-fidelity content, and a crash mid-turn then loses at
@@ -204,15 +219,12 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 				reply.Content += "\n[reply cut off here by the user's interrupt]"
 				messages = append(messages, reply)
 			}
-			messages = append(messages, Message{
-				Role:    "user",
-				Content: promptTurnInterrupted(anchor),
-			})
-			return messages
+			messages = append(messages, harnessUserMessage(promptTurnInterrupted(anchor)))
+			return messages, nil
 		}
 		if err != nil {
 			core.EmitError(fmt.Sprintf("error: %v", err))
-			return messages
+			return messages, err
 		}
 		messages = append(messages, reply)
 		if reply.Content != "" {
@@ -252,11 +264,15 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 						ToolCallID: reply.ToolCalls[0].ID,
 						Content:    promptIdenticalFailedCallStop(),
 					})
-					if final, intr, err := streamChat(baseURL, model, messages); err == nil && !intr {
+					final, intr, err := streamChat(baseURL, model, messages)
+					if err != nil {
+						return messages, err
+					}
+					if !intr {
 						messages = append(messages, final)
 						outputLine("")
 					}
-					return messages
+					return messages, nil
 				}
 				// Success-repeat, WINDOWED: an identical read-only call
 				// repeated anywhere in the recent window cannot produce new
@@ -332,15 +348,16 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 			sig := call.Function.Name + call.Function.Arguments
 			if sig == lastCall {
 				emitLineC(cRed, "\n(stopped: model repeated the same failed tool call)\n")
-				messages = append(messages, Message{
-					Role:    "user",
-					Content: promptInlineRepeatedCallStop(),
-				})
-				if final, intr, err := streamChat(baseURL, model, messages); err == nil && !intr {
+				messages = append(messages, harnessUserMessage(promptInlineRepeatedCallStop()))
+				final, intr, err := streamChat(baseURL, model, messages)
+				if err != nil {
+					return messages, err
+				}
+				if !intr {
 					messages = append(messages, final)
 					outputLine("")
 				}
-				return messages
+				return messages, nil
 			}
 			lastCall = sig
 
@@ -355,10 +372,7 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 			// No real tool_call_id exists on the assistant message, so feed
 			// the result back as a user message; a role=tool message without
 			// a matching id can be rejected or mangled by the template.
-			messages = append(messages, Message{
-				Role:    "user",
-				Content: promptInlineToolResult(call.Function.Name, result, len(inline) > 1),
-			})
+			messages = append(messages, harnessUserMessage(promptInlineToolResult(call.Function.Name, result, len(inline) > 1)))
 			continue
 		}
 
@@ -372,15 +386,12 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 		if lastFinishReason == "length" && capNudges < capNudgeLimit {
 			capNudges++
 			emitLineC(cYellow, "  (cap reached mid-deliberation with no action — nudging the model to act)")
-			messages = append(messages, Message{
-				Role:    "user",
-				Content: promptCapStallNudge(),
-			})
+			messages = append(messages, harnessUserMessage(promptCapStallNudge()))
 			continue
 		}
 
 		// Plain text (already streamed live): end of turn.
-		return messages
+		return messages, nil
 	}
 }
 
@@ -472,31 +483,36 @@ func currentTools() []map[string]any {
 // approval question goes through the active frontend; it must never read
 // terminal input directly while the TUI or web frontend owns the session.
 func runPlanTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, task string) []Message {
+	out, _ := runPlanTurnResult(baseURL, model, sb, st, messages, task)
+	return out
+}
+
+func runPlanTurnResult(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, task string) ([]Message, error) {
 	planMode = true
-	messages = append(messages, Message{
-		Role:    "user",
-		Content: promptPlanModeTask(task),
-	})
-	messages = runTurn(baseURL, model, sb, st, messages)
+	messages = append(messages, userMessage(promptPlanModeTask(task)))
+	messages, err := runTurnResult(baseURL, model, sb, st, messages)
 	planMode = false
 	st.Append(messages)
+	if err != nil {
+		return messages, err
+	}
 	ans, ok := askPlanApproval()
 	if !ok {
-		return messages
+		return messages, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(ans)) {
 	case "y", "yes":
-		messages = append(messages, Message{Role: "user", Content: promptPlanApproved()})
-		return runTurn(baseURL, model, sb, st, messages)
+		messages = append(messages, harnessUserMessage(promptPlanApproved()))
+		return runTurnResult(baseURL, model, sb, st, messages)
 	case "edit":
 		note, nok := askPlanEdit()
 		if !nok || strings.TrimSpace(note) == "" {
-			return messages
+			return messages, nil
 		}
-		return runPlanTurn(baseURL, model, sb, st, messages, "Revise the previous plan: "+note)
+		return runPlanTurnResult(baseURL, model, sb, st, messages, "Revise the previous plan: "+note)
 	default:
 		emitLine("(plan kept in context, nothing executed — refine it or /plan again)")
-		return messages
+		return messages, nil
 	}
 }
 
@@ -538,15 +554,20 @@ func askPlanEdit() (string, bool) {
 // If a fix attempt modifies nothing, retrying is pointless and control
 // returns to the user immediately.
 func RunVerifyLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, modifiedBefore int) []Message {
+	out, _ := runVerifyLoopResult(baseURL, model, sb, st, messages, modifiedBefore)
+	return out
+}
+
+func runVerifyLoopResult(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, modifiedBefore int) ([]Message, error) {
 	if verifyCommand == "" || sb.ModifiedCount() == modifiedBefore {
-		return messages
+		return messages, nil
 	}
 	for attempt := 0; ; attempt++ {
 		emitLineC(cDim, "  $ "+verifyCommand+" (verify)")
 		out, code, err := execShell(verifyCommand, sb.Root, true)
 		if err == nil && code == 0 {
 			emitLineC(cGreen, "  ✓ verify passed")
-			return messages
+			return messages, nil
 		}
 		detail := fmt.Sprintf("exit %d", code)
 		if err != nil {
@@ -555,7 +576,7 @@ func RunVerifyLoop(baseURL, model string, sb *Sandbox, st *SessionStore, message
 		emitLineC(cRed, "  ✗ verify failed ("+detail+")")
 		if attempt >= maxFixAttempts {
 			emitLineC(cYellow, "  (verify still failing after fix attempts — over to you)")
-			return messages
+			return messages, nil
 		}
 		// Parsed failures give the model a target (failing tests +
 		// file:line assertions, or the compiler error lines) instead of a
@@ -566,13 +587,13 @@ func RunVerifyLoop(baseURL, model string, sb *Sandbox, st *SessionStore, message
 			outputTail = tail(out, 2048)
 		}
 		feedback := promptVerifyFeedback(verifyCommand, detail, parsed, outputTail)
-		messages = append(messages, Message{Role: "user", Content: feedback})
+		messages = append(messages, harnessUserMessage(feedback))
 		before := sb.ModifiedCount()
 		messages = runTurn(baseURL, model, sb, st, messages)
 		st.Append(messages)
 		if sb.ModifiedCount() == before {
 			emitLineC(cYellow, "  (fix attempt changed no files — stopping verify retries)")
-			return messages
+			return messages, nil
 		}
 	}
 }
@@ -622,8 +643,8 @@ func toolSpawnTask(s *Sandbox, a toolArgs) string {
 	}
 	emitLineC(cCyan, "  ⧉ "+label+": "+preview(task))
 	sub := []Message{
-		{Role: "system", Content: buildSystemPrompt(s.Root) + rolePrompt},
-		{Role: "user", Content: task},
+		{Role: "system", Content: buildSystemPrompt(s.Root) + rolePrompt, Origin: OriginSystem},
+		userMessage(task),
 	}
 	// Subtask internals aren't persisted (disabled store) — the parent
 	// transcript records the spawn call and the returned summary, and file

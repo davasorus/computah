@@ -140,7 +140,7 @@ func handleCommit(root string) {
 	if len(diff) > 20*1024 {
 		diff = diff[:20*1024] + "\n...[diff truncated for message generation]"
 	}
-	core.EmitStatus(tint(cDim, "  (generating commit message from the diff)"))
+	core.EmitStatusC(cDim, "  (generating commit message from the diff)")
 	msgs := []Message{
 		{Role: "system", Content: promptCommitSystem()},
 		{Role: "user", Content: "Changed files:\n" + status + "\n\nDiff:\n" + diff},

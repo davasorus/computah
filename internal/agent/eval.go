@@ -182,10 +182,10 @@ func runEval(root, path string, runs int) int {
 				elapsed, dReq, dPrompt/1000, dThink, dGen, dTTFB.Round(time.Second))
 			if err == nil && code == 0 {
 				r.passes++
-				core.EmitStatus(fmt.Sprintf("%s (%s)", tint(cGreen, "   PASS"), detail))
+				core.EmitStatusC(cGreen, fmt.Sprintf("%s (%s)", "   PASS", detail))
 			} else {
 				allPassed = false
-				core.EmitError(fmt.Sprintf("%s (%s)\n%s\n\n", tint(cRed, "   FAIL"), detail, tail(out, 1024)))
+				core.EmitErrorC(cRed, fmt.Sprintf("%s (%s)\n%s\n\n", "   FAIL", detail, tail(out, 1024)))
 			}
 		}
 		results = append(results, r)

@@ -16,6 +16,7 @@
 package md
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -25,7 +26,8 @@ import (
 )
 
 type Writer struct {
-	buf      strings.Builder
+	buf      []byte // unconsumed bytes of the current line
+	scan     int    // start of the unsearched suffix in buf
 	inFence  bool
 	pending  string   // a held-back line awaiting lookahead (table detection)
 	tableBuf []string // accumulating table lines when inTable
@@ -68,18 +70,25 @@ func (m *Writer) emitAssistant(line string) {
 
 // Write consumes a streamed token, printing every completed line.
 func (m *Writer) Write(tok string) {
-	m.buf.WriteString(tok)
+	m.buf = append(m.buf, tok...)
+	// Scan only bytes that arrived since the last call. lineStart tracks
+	// consumed input independently from the search offset: when no newline
+	// arrives, the whole buffer remains unconsumed.
+	lineStart, search := 0, m.scan
 	for {
-		s := m.buf.String()
-		i := strings.IndexByte(s, '\n')
-		if i == -1 {
-			return
+		i := bytes.IndexByte(m.buf[search:], '\n')
+		if i < 0 {
+			break
 		}
-		line := s[:i]
-		m.handleLine(line)
-		m.buf.Reset()
-		m.buf.WriteString(s[i+1:])
+		i += search
+		m.handleLine(string(m.buf[lineStart:i]))
+		lineStart = i + 1
+		search = lineStart
 	}
+	if lineStart > 0 {
+		m.buf = append(m.buf[:0], m.buf[lineStart:]...)
+	}
+	m.scan = len(m.buf)
 }
 
 // handleLine processes one completed line with one-line lookahead so tables
@@ -175,11 +184,12 @@ func (m *Writer) flushTable() {
 // pending candidate line, and any partial (newline-less) buffered text.
 func (m *Writer) Flush() {
 	// Complete any buffered whole line first (rare: stream ended mid-line).
-	if s := m.buf.String(); s != "" {
+	if s := m.buf; len(s) > 0 {
 		// Treat a trailing partial line as a completed line for rendering.
-		m.handleLine(s)
-		m.buf.Reset()
+		m.handleLine(string(s))
+		m.buf = nil
 	}
+	m.scan = 0
 	if m.inTable {
 		m.flushTable()
 	}

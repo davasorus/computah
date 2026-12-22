@@ -11,7 +11,20 @@ package agent
 import (
 	"fmt"
 	"strings"
+
+	"github.com/davasorus/computah/internal/core"
 )
+
+// harnessUserMessage builds a synthetic user-role message from the harness.
+// It is tagged so context-v2 can exclude it from real user dialogue.
+func harnessUserMessage(text string) Message {
+	return Message{Role: "user", Content: text, Origin: core.OriginHarness}
+}
+
+// userMessage builds a real user-authored message.
+func userMessage(text string) Message {
+	return Message{Role: "user", Content: text, Origin: core.OriginUser}
+}
 
 // ---------- Turn control (loop.go: RunTurn) ----------
 
@@ -166,8 +179,10 @@ func promptCompactRequest() string {
 
 // promptCompactCarryOver frames the compacted summary as the start of the
 // fresh, post-compact context.
+const promptCompactCarryPrefix = "Context carried over from a previous session (compacted summary):"
+
 func promptCompactCarryOver(summary string) string {
-	return "Context carried over from a previous session (compacted summary):\n" + summary
+	return promptCompactCarryPrefix + "\n" + summary
 }
 
 // ---------- Context v2 (context.go: distill) ----------

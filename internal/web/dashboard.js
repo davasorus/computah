@@ -145,6 +145,13 @@
       var yes = el('button', 'apr-y', 'yes');
       var always = el('button', 'apr-a', 'always ' + (ev.tool || ''));
       var no = el('button', 'apr-n', 'no');
+      box.setAttribute('role', 'group');
+      box.setAttribute('aria-label', 'Approval required for ' + String(ev.tool || 'tool'));
+      question.setAttribute('role', 'status');
+      question.setAttribute('aria-live', 'polite');
+      yes.setAttribute('aria-label', 'Approve once');
+      always.setAttribute('aria-label', 'Always approve ' + String(ev.tool || 'tool'));
+      no.setAttribute('aria-label', 'Deny approval');
       yes.type = always.type = no.type = 'button';
       body.appendChild(question);
       body.appendChild(yes);

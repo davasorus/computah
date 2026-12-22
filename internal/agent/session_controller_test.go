@@ -209,6 +209,29 @@ func TestSessionControllerOneShotExitCodeStaysZero(t *testing.T) {
 	}
 }
 
+func TestSessionControllerModelFailureSetsExitCode(t *testing.T) {
+	preserveRuntime(t)
+	StartRuntime()
+	t.Cleanup(CancelRuntime)
+	root := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad model", http.StatusBadRequest)
+	}))
+	t.Cleanup(srv.Close)
+	oldRetries := chatRetryAttempts
+	chatRetryAttempts = 1
+	t.Cleanup(func() { chatRetryAttempts = oldRetries })
+	ctrl, _ := newTestController(t, srv.URL, root, []Message{{Role: "system", Content: "test"}})
+
+	result := ctrl.RunPrompt("fail")
+	if result.Err == nil {
+		t.Fatal("terminal model failure must return an error")
+	}
+	if got := ctrl.ExitCode(); got != 1 {
+		t.Fatalf("failed model turn exit code = %d, want 1", got)
+	}
+}
+
 func TestSessionControllerPostTurnHookRuns(t *testing.T) {
 	preserveRuntime(t)
 	StartRuntime()

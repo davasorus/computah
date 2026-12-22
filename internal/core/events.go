@@ -131,8 +131,22 @@ func EmitLineC(color, text string) {
 func EmitDiff(text string) {
 	Bus.Emit(Event{Kind: EvLine, Text: text, Meta: map[string]string{"raw": "1"}})
 }
-func EmitStatus(text string)   { Bus.Emit(Event{Kind: EvStatus, Text: text}) }
-func EmitError(text string)    { Bus.Emit(Event{Kind: EvError, Text: text}) }
+func EmitStatus(text string) { Bus.Emit(Event{Kind: EvStatus, Text: text}) }
+
+// EmitStatusC emits a status line with a color hint. Callers must pass plain,
+// unstyled text: subscribers choose whether to render ANSI, HTML, or no color.
+// Passing text already wrapped by Tint/LogSafe is a bug because LogSafe strips
+// the ESC byte and leaves literal "[2m" artifacts behind.
+func EmitStatusC(color, text string) {
+	Bus.Emit(Event{Kind: EvStatus, Text: text, Color: color})
+}
+func EmitError(text string) { Bus.Emit(Event{Kind: EvError, Text: text}) }
+
+// EmitErrorC emits an error line with a color hint. Callers must pass plain
+// text; subscribers apply the style.
+func EmitErrorC(color, text string) {
+	Bus.Emit(Event{Kind: EvError, Text: text, Color: color})
+}
 func EmitToken(text string)    { Bus.Emit(Event{Kind: EvToken, Text: text}) }
 func EmitThinking(text string) { Bus.Emit(Event{Kind: EvThinking, Text: text}) }
 func EmitBusy(working bool) {

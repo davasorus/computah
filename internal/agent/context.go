@@ -45,6 +45,46 @@ var distillBudget = 6000
 // (config "context_v2_window").
 var contextV2Window = 12
 
+// compactCarryOver returns the latest post-compact summary. It is harness
+// context, not user dialogue, but must survive distillation or /compact would
+// silently discard the only summary of the earlier session.
+func compactCarryOver(messages []Message) (Message, bool) {
+	for i := len(messages) - 1; i >= 0; i-- {
+		m := messages[i]
+		if m.Origin == OriginHarness && strings.HasPrefix(m.Content, promptCompactCarryPrefix) {
+			return m, true
+		}
+	}
+	return Message{}, false
+}
+
+// dialogueMessages selects real user dialogue and final assistant replies.
+// Harness-origin messages are synthetic (progress checks, verify feedback,
+// interrupt markers, shell echoes) and must not become a session goal or
+// inflate the dialogue window. Legacy messages without an Origin keep the
+// historical bracket heuristic so existing transcripts still distill safely.
+func dialogueMessages(messages []Message) []Message {
+	var dialogue []Message
+	for _, m := range messages {
+		switch {
+		case m.Role == "user":
+			switch m.Origin {
+			case OriginHarness:
+				continue
+			case OriginUser:
+				dialogue = append(dialogue, m)
+			default:
+				if !strings.HasPrefix(m.Content, "[") {
+					dialogue = append(dialogue, m)
+				}
+			}
+		case m.Role == "assistant" && len(m.ToolCalls) == 0 && strings.TrimSpace(m.Content) != "":
+			dialogue = append(dialogue, m)
+		}
+	}
+	return dialogue
+}
+
 // distill builds the v2 wire context from the canonical transcript.
 // messages[0] must be the system prompt; the last message must be the new
 // user instruction.
@@ -55,20 +95,16 @@ func distill(messages []Message, sb *Sandbox) []Message {
 	wire := []Message{messages[0]}
 
 	// Session state block: the ground truth that must never scroll away.
-	wire = append(wire, Message{Role: "user", Content: promptSessionState(sb.ModifiedFiles(), currentTodos())})
-
-	// Dialogue window: user messages and FINAL assistant replies only.
-	// No tool results, no tool-calling assistant messages — by construction
-	// the wire cannot contain half of a call/result pair.
-	var dialogue []Message
-	for _, m := range messages[1:] {
-		switch {
-		case m.Role == "user" && !strings.HasPrefix(m.Content, "["):
-			dialogue = append(dialogue, m)
-		case m.Role == "assistant" && len(m.ToolCalls) == 0 && strings.TrimSpace(m.Content) != "":
-			dialogue = append(dialogue, m)
-		}
+	wire = append(wire, harnessUserMessage(promptSessionState(sb.ModifiedFiles(), currentTodos())))
+	if summary, ok := compactCarryOver(messages[1:]); ok {
+		wire = append(wire, summary)
 	}
+
+	// Dialogue window: real user messages and FINAL assistant replies only.
+	// No tool results, no tool-calling assistant messages, no synthetic
+	// harness prompts — by construction the wire cannot contain half of a
+	// call/result pair or mistake harness feedback for user intent.
+	dialogue := dialogueMessages(messages[1:])
 	if len(dialogue) == 0 {
 		// Degenerate (shouldn't happen: the new user msg qualifies) — fall
 		// back to v1 semantics rather than send a task-free context.
@@ -82,7 +118,7 @@ func distill(messages []Message, sb *Sandbox) []Message {
 		window = window[1:]
 	}
 	if window[0].Content != goal.Content {
-		wire = append(wire, Message{Role: "user", Content: promptSessionGoalPrefix + clip(goal.Content, 400)})
+		wire = append(wire, harnessUserMessage(promptSessionGoalPrefix+clip(goal.Content, 400)))
 	}
 	return append(wire, window...)
 }
