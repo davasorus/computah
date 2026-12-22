@@ -378,15 +378,22 @@ func runCommandTool(s *Sandbox, m cmdToolManifest, root string, timeout time.Dur
 
 	// Provide args as JSON on stdin as well, for scripts that prefer it.
 	stdinJSON, _ := json.Marshal(map[string]any(args))
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := operationContext(timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = root
 	cmd.Stdin = bytes.NewReader(stdinJSON)
+	setProcessGroup(cmd)
+	cmd.WaitDelay = 5 * time.Second
+	untrack := trackProcessTree(cmd)
+	defer untrack()
 	out, err := cmd.CombinedOutput()
 	result := strings.TrimSpace(string(out))
 	if ctx.Err() == context.DeadlineExceeded {
 		return fmt.Sprintf("ERROR: %s timed out after %s. Partial output:\n%s", m.Name, timeout, tail(result, 2048))
+	}
+	if IsRuntimeCancellation(ctx.Err()) {
+		return fmt.Sprintf("ERROR: %s stopped because the session is shutting down. Partial output:\n%s", m.Name, tail(result, 2048))
 	}
 	if err != nil {
 		return fmt.Sprintf("%s exited with error (%v):\n%s", m.Name, err, tail(result, 4096))

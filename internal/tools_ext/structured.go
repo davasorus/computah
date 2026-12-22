@@ -98,19 +98,17 @@ func toolEditFiles(s *agent.Sandbox, a agent.ToolArgs) string {
 		working[abs] = []byte(strings.Replace(string(data), e.OldStr, e.NewStr, 1))
 	}
 
-	// PASS 2 — everything validated; commit. Backups first (pre-session
-	// originals), then atomic writes.
+	// PASS 2 — everything validated; commit the complete set through one
+	// rollback-capable transaction. Hooks run only after every write succeeds.
+	mutations := make([]agent.SandboxMutation, 0, len(order))
+	for _, abs := range order {
+		mutations = append(mutations, agent.SandboxMutation{Path: abs, Data: working[abs]})
+	}
+	if err := s.ApplyMutations(mutations); err != nil {
+		return "ERROR: " + err.Error()
+	}
 	var b strings.Builder
 	for _, abs := range order {
-		if _, err := s.Backup(abs); err != nil {
-			return "ERROR: " + err.Error() + fmt.Sprintf(" (some of %d files may be unwritten — check /diff)", len(order))
-		}
-	}
-	for _, abs := range order {
-		if err := agent.WriteAtomic(abs, working[abs]); err != nil {
-			return "ERROR: write failed for " + abs + ": " + err.Error() + " — check /diff for partial state"
-		}
-		s.Modified = append(s.Modified, abs)
 		rel, _ := filepath.Rel(s.Root, abs)
 		fmt.Println(core.Tint(core.ColorYellow, "  ✏ EDITED "+core.LogSafe(rel)+" (atomic set)"))
 		if out, ok := agent.RunHook("post_edit", map[string]string{"file": abs}); !ok {
@@ -165,8 +163,10 @@ func toolRenameSymbol(s *agent.Sandbox, a agent.ToolArgs) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	// -w writes changes across the workspace; -d would show a diff instead.
-	cmd := exec.CommandContext(ctx, "gopls", "rename", "-w",
+	// -d returns a unified diff and does not write the workspace. Every target
+	// is validated, backed up, written atomically, and recorded in sandbox
+	// accounting before the tool reports success.
+	cmd := exec.CommandContext(ctx, "gopls", "rename", "-d",
 		fmt.Sprintf("%s:#%d", abs, off), newName)
 	cmd.Dir = s.Root
 	out, err := cmd.CombinedOutput()
@@ -174,16 +174,16 @@ func toolRenameSymbol(s *agent.Sandbox, a agent.ToolArgs) string {
 		return fmt.Sprintf("ERROR: gopls rename failed: %s\n%s\nFall back to edit_files if this symbol is tricky.",
 			err, agent.Tail(string(out), 1024))
 	}
-	// gopls edited files behind our back; they're now modified this session.
-	// Mark the whole workspace dirty conservatively so /diff and verify see
-	// it. (We can't know exactly which files gopls touched without -d
-	// parsing; the git checkpoint taken before the turn is the safety net.)
-	fmt.Println(core.Tint(core.ColorYellow, fmt.Sprintf("  ✏ RENAMED %s → %s (gopls, workspace-wide)", core.LogSafe(sym), core.LogSafe(newName))))
-	msg := strings.TrimSpace(string(out))
-	if msg == "" {
-		msg = "renamed across the workspace"
+	if len(out) == 0 {
+		return "ERROR: gopls rename produced no diff — nothing applied"
 	}
-	return "OK: " + msg + " — run go_diagnostics or the verify command to confirm the build."
+	paths, err := s.ApplyUnifiedDiff(out)
+	if err != nil {
+		return "ERROR: gopls rename was not applied: " + err.Error()
+	}
+	fmt.Println(core.Tint(core.ColorYellow, fmt.Sprintf("  ✏ RENAMED %s → %s (gopls, %d file(s))", core.LogSafe(sym), core.LogSafe(newName), len(paths))))
+	return fmt.Sprintf("OK: renamed %s → %s across %d file(s): %s — run go_diagnostics or the verify command to confirm the build.",
+		sym, newName, len(paths), strings.Join(core.RelPaths(s.Root, paths), ", "))
 }
 
 func toolGoDiagnostics(s *agent.Sandbox, a agent.ToolArgs) string {

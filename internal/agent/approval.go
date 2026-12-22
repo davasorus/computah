@@ -35,11 +35,15 @@ type approvalModeT int
 const (
 	approvalTerminal approvalModeT = iota // askLine on the terminal
 	approvalWeb                           // route to the dashboard
+	approvalTUI                           // route to the Bubble Tea owner
 )
 
 type approvalBrokerT struct {
 	mu   sync.Mutex
 	mode approvalModeT
+	// tuiHandler is installed by the TUI. It must deliver the request through
+	// Bubble Tea and return the user's decision.
+	tuiHandler func(id, prompt, tool string) approvalDecision
 	// pending is the in-flight web approval (only one at a time — tool
 	// execution is serial per turn). Answer is delivered on the channel.
 	pending *pendingApproval
@@ -68,10 +72,35 @@ func (b *approvalBrokerT) request(prompt, tok string) approvalDecision {
 	mode := b.mode
 	b.mu.Unlock()
 
-	if mode == approvalTerminal {
+	switch mode {
+	case approvalTerminal:
 		return b.requestTerminal(prompt, tok)
+	case approvalTUI:
+		b.mu.Lock()
+		h := b.tuiHandler
+		b.mu.Unlock()
+		if h == nil {
+			return approveDeny
+		}
+		id := fmt.Sprintf("apr-%d", time.Now().UnixNano())
+		return h(id, prompt, tok)
+	default:
+		return b.requestWeb(prompt, tok)
 	}
-	return b.requestWeb(prompt, tok)
+}
+
+// setTUIApprovalHandler installs the Bubble Tea bridge and switches approval
+// mode. A nil handler restores terminal approval.
+func setTUIApprovalHandler(h func(id, prompt, tool string) approvalDecision) {
+	approvals.mu.Lock()
+	if h == nil {
+		approvals.mode = approvalTerminal
+		approvals.tuiHandler = nil
+	} else {
+		approvals.mode = approvalTUI
+		approvals.tuiHandler = h
+	}
+	approvals.mu.Unlock()
 }
 
 func (b *approvalBrokerT) requestTerminal(prompt, tok string) approvalDecision {
@@ -105,11 +134,16 @@ func (b *approvalBrokerT) requestWeb(prompt, tok string) approvalDecision {
 
 	// Block until the browser answers (or a long timeout as a safety net so
 	// a closed browser can't wedge the agent forever).
+	timer := time.NewTimer(10 * time.Minute)
+	defer timer.Stop()
 	select {
 	case d := <-p.respCh:
 		b.clearPending(p.id)
 		return d
-	case <-time.After(10 * time.Minute):
+	case <-RuntimeDone():
+		b.clearPending(p.id)
+		return approveDeny
+	case <-timer.C:
 		b.clearPending(p.id)
 		emitError("  approval timed out after 10 min with no response — denying")
 		return approveDeny

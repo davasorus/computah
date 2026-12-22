@@ -39,9 +39,12 @@ import (
 	"github.com/davasorus/computah/internal/core"
 )
 
-// dashClient is one connected browser (one SSE stream).
+// dashClient is one connected browser (one SSE stream). The hub never
+// closes ch: removal signals done, and the producer selects on done before
+// sending. That avoids a send-on-closed-channel race during disconnects.
 type dashClient struct {
-	ch chan core.Event
+	ch   chan core.Event
+	done chan struct{}
 }
 
 // dashboard is the SSE hub: a core.Bus subscriber that fans events out to every
@@ -70,14 +73,20 @@ func (d *dashboard) OnEvent(e core.Event) {
 	d.mu.Unlock()
 	for _, c := range clients {
 		select {
+		case <-c.done:
+			continue
+		default:
+		}
+		select {
 		case c.ch <- e:
+		case <-c.done:
 		default: // slow client — drop rather than block the emit path
 		}
 	}
 }
 
 func (d *dashboard) addClient() *dashClient {
-	c := &dashClient{ch: make(chan core.Event, 256)}
+	c := &dashClient{ch: make(chan core.Event, 256), done: make(chan struct{})}
 	d.mu.Lock()
 	// Seed with the recent ring so a new browser shows history immediately.
 	backfill := make([]core.Event, len(d.ring))
@@ -95,9 +104,11 @@ func (d *dashboard) addClient() *dashClient {
 
 func (d *dashboard) removeClient(c *dashClient) {
 	d.mu.Lock()
-	delete(d.clients, c)
+	if _, ok := d.clients[c]; ok {
+		delete(d.clients, c)
+		close(c.done)
+	}
 	d.mu.Unlock()
-	close(c.ch)
 }
 
 // isLoopback reports whether addr refers to a loopback address. Unspecified
@@ -343,10 +354,7 @@ func dashEventsHandler(w http.ResponseWriter, r *http.Request) {
 		case <-ping.C:
 			_, _ = fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
-		case e, ok := <-c.ch:
-			if !ok {
-				return
-			}
+		case e := <-c.ch:
 			data, _ := json.Marshal(map[string]any{
 				"kind": e.Kind,
 				"text": e.Text,
@@ -444,11 +452,16 @@ func dashSubmitHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "expected {\"text\": \"...\"}", http.StatusBadRequest)
 		return
 	}
-	select {
-	case core.BrowserSubmissions <- body.Text:
+	if !core.BrowserIntakeOpen() {
+		http.Error(w, "dashboard is shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	if core.EnqueueBrowserSubmission(body.Text) {
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte(`{"queued":true}`))
-	default:
+	} else if !core.BrowserIntakeOpen() {
+		http.Error(w, "dashboard is shutting down", http.StatusServiceUnavailable)
+	} else {
 		http.Error(w, "submission queue full", http.StatusServiceUnavailable)
 	}
 }

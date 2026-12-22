@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -170,11 +171,39 @@ func shrinkOldToolResults(messages []Message) []Message {
 }
 
 type SessionStore struct {
+	mu        sync.Mutex
 	dir       string
 	name      string // optional fixed filename (evals); default = timestamp
 	file      *os.File
 	persisted int // messages already written to the current file
+
+	summaryMu        sync.Mutex
+	summaryCache     map[string]sessionSummaryCache
+	summaryBytesRead int64 // total bytes read by the summary scanner (tests)
 }
+
+type sessionSummaryCache struct {
+	size     int64
+	fileInfo os.FileInfo
+	offset   int64
+	msgs     int
+	label    string
+	probes   []sessionProbe
+}
+
+// sessionProbe is a bounded content fingerprint for one region of a scanned
+// session prefix. It catches same-size rewrites that preserve both mtime and
+// the directory entry identity.
+type sessionProbe struct {
+	offset int64
+	size   int
+	hash   [32]byte
+}
+
+const (
+	summaryProbeBytes = 4096
+	summaryProbeCount = 8
+)
 
 // newSessionStore opens a per-directory session store under
 // ~/.agent/sessions/<workdir-hash>/. Any failure returns a disabled store —
@@ -185,15 +214,57 @@ func newSessionStore(workdir string) *SessionStore {
 		return &SessionStore{} // persistence disabled, agent still works
 	}
 	h := sha256.Sum256([]byte(workdir))
-	dir := filepath.Join(home, ".agent", "sessions", hex.EncodeToString(h[:8]))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	sessionsDir := filepath.Join(home, ".agent", "sessions")
+	if err := os.MkdirAll(sessionsDir, 0o700); err != nil {
 		return &SessionStore{}
 	}
-	return &SessionStore{dir: dir}
+	dir := filepath.Join(sessionsDir, hex.EncodeToString(h[:8]))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return &SessionStore{}
+	}
+	hardenSessionRoot(sessionsDir)
+	return &SessionStore{dir: dir, summaryCache: map[string]sessionSummaryCache{}}
+}
+
+// hardenSessionRoot tightens the session root and each workdir directory.
+// It does not follow symlinks.
+func hardenSessionRoot(root string) {
+	_ = os.Chmod(root, 0o700)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+			continue
+		}
+		hardenSessionDirectory(filepath.Join(root, entry.Name()))
+	}
+}
+
+// hardenSessionDirectory tightens a workdir's session transcripts and
+// sidecars to owner-only permissions. It does not follow symlinks.
+func hardenSessionDirectory(dir string) {
+	_ = os.Chmod(dir, 0o700)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 || entry.IsDir() {
+			continue
+		}
+		switch filepath.Ext(entry.Name()) {
+		case ".jsonl", ".title", ".parent":
+			_ = os.Chmod(filepath.Join(dir, entry.Name()), 0o600)
+		}
+	}
 }
 
 // Append persists any messages beyond what's already on disk.
 func (st *SessionStore) Append(messages []Message) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	if st.dir == "" {
 		return
 	}
@@ -203,11 +274,12 @@ func (st *SessionStore) Append(messages []Message) {
 			base = time.Now().Format("20060102-150405")
 		}
 		name := filepath.Join(st.dir, base+".jsonl")
-		f, err := os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			st.dir = "" // disable quietly rather than nag every turn
 			return
 		}
+		_ = f.Chmod(0o600)
 		st.file = f
 	}
 	enc := json.NewEncoder(st.file)
@@ -221,6 +293,8 @@ func (st *SessionStore) Append(messages []Message) {
 // Rotate closes the current file so the next Append starts a fresh session
 // (used by /compact so the compacted context begins a new transcript).
 func (st *SessionStore) Rotate() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	if st.file != nil {
 		_ = st.file.Close()
 		st.file = nil
@@ -229,6 +303,8 @@ func (st *SessionStore) Rotate() {
 }
 
 func (st *SessionStore) Path() string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	if st.file != nil {
 		return st.file.Name()
 	}
@@ -363,7 +439,7 @@ func (st *SessionStore) generateTitle(messages []Message) {
 		{Role: "system", Content: promptTitleSystem()},
 		{Role: "user", Content: strings.Join(userMsgs, "\n---\n")},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(RuntimeContext(), 30*time.Second)
 	defer cancel()
 	reply, err := chat(ctx, curBaseURL, auxModelFor(), req, func(string) {})
 	if err != nil {
@@ -376,7 +452,8 @@ func (st *SessionStore) generateTitle(messages []Message) {
 	if len(title) > 80 {
 		title = title[:80]
 	}
-	_ = os.WriteFile(titlePath(st.Path()), []byte(title+"\n"), 0o644)
+	_ = os.WriteFile(titlePath(st.Path()), []byte(title+"\n"), 0o600)
+	_ = os.Chmod(titlePath(st.Path()), 0o600)
 }
 
 // Fork starts a NEW session file seeded with the current conversation and
@@ -399,7 +476,9 @@ func (st *SessionStore) Fork(messages []Message) (string, error) {
 		return "", fmt.Errorf("could not create fork session file")
 	}
 	// Record parentage so /tree can render the branch structure.
-	_ = os.WriteFile(strings.TrimSuffix(st.Path(), ".jsonl")+".parent", []byte(parent+"\n"), 0o644)
+	parentFile := strings.TrimSuffix(st.Path(), ".jsonl") + ".parent"
+	_ = os.WriteFile(parentFile, []byte(parent+"\n"), 0o600)
+	_ = os.Chmod(parentFile, 0o600)
 	return filepath.Base(st.Path()), nil
 }
 

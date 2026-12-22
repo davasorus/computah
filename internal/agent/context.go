@@ -55,7 +55,7 @@ func distill(messages []Message, sb *Sandbox) []Message {
 	wire := []Message{messages[0]}
 
 	// Session state block: the ground truth that must never scroll away.
-	wire = append(wire, Message{Role: "user", Content: promptSessionState(sb.Modified, todos)})
+	wire = append(wire, Message{Role: "user", Content: promptSessionState(sb.ModifiedFiles(), currentTodos())})
 
 	// Dialogue window: user messages and FINAL assistant replies only.
 	// No tool results, no tool-calling assistant messages — by construction

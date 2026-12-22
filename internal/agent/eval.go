@@ -56,7 +56,7 @@ func runOneShot(root string, sb *Sandbox, prompt string) int {
 		{Role: "user", Content: prompt},
 	}
 	st.Append(messages)
-	modifiedBefore := len(sb.Modified)
+	modifiedBefore := sb.ModifiedCount()
 	messages = runTurn(curBaseURL, curModel, sb, st, messages)
 	st.Append(messages)
 	messages = runVerifyLoop(curBaseURL, curModel, sb, st, messages, modifiedBefore)
@@ -155,7 +155,8 @@ func runEval(root, path string, runs int) int {
 				// sessions hunting the eval's planted-bug prompt in a repo
 				// where the bug was already fixed.)
 				st.dir = filepath.Join(st.dir, "evals")
-				_ = os.MkdirAll(st.dir, 0o755)
+				_ = os.MkdirAll(st.dir, 0o700)
+				hardenSessionDirectory(st.dir)
 			}
 			st.name = fmt.Sprintf("eval-%s-run%d-%s", c.Name, run, time.Now().Format("150405"))
 			// Per-run deltas from the global stats recorder.

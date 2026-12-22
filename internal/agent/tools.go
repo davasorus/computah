@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/davasorus/computah/internal/core"
@@ -495,7 +496,7 @@ func runHookWithEnv(cmdStr string, values map[string]string) (string, bool) {
 		envName := "COMPUTAH_HOOK_" + strings.ToUpper(key)
 		env = append(env, envName+"="+value)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	ctx, cancel := operationContext(commandTimeout)
 	defer cancel()
 	if err := core.VetCommand(cmdStr); err != nil {
 		return err.Error(), false
@@ -526,7 +527,30 @@ type todoItem struct {
 	Done bool   `json:"done"`
 }
 
-var todos []todoItem
+var todosState struct {
+	sync.RWMutex
+	items []todoItem
+}
+
+func setTodos(items []todoItem) {
+	todosState.Lock()
+	todosState.items = append([]todoItem(nil), items...)
+	todosState.Unlock()
+}
+
+func currentTodos() []todoItem {
+	todosState.RLock()
+	defer todosState.RUnlock()
+	out := make([]todoItem, len(todosState.items))
+	copy(out, todosState.items)
+	return out
+}
+
+func todosLen() int {
+	todosState.RLock()
+	defer todosState.RUnlock()
+	return len(todosState.items)
+}
 
 func (s *Sandbox) toolUpdateTodos(a toolArgs) string {
 	raw, err := json.Marshal(a["todos"])
@@ -538,13 +562,13 @@ func (s *Sandbox) toolUpdateTodos(a toolArgs) string {
 		return "ERROR: todos must be an array of {text, done}"
 	}
 	if len(items) == 0 {
-		todos = nil
+		setTodos(nil)
 		return "OK: todo list cleared"
 	}
 	if len(items) > 20 {
 		return "ERROR: keep the checklist to 20 items or fewer — group steps"
 	}
-	todos = items
+	setTodos(items)
 	renderTodos()
 	done := 0
 	for _, t := range items {
@@ -556,7 +580,7 @@ func (s *Sandbox) toolUpdateTodos(a toolArgs) string {
 }
 
 func renderTodos() {
-	for _, t := range todos {
+	for _, t := range currentTodos() {
 		if t.Done {
 			emitLineC(cDim, "    ☑ "+t.Text)
 		} else {
@@ -574,7 +598,18 @@ var commandTimeout = 5 * time.Minute
 
 type Sandbox struct {
 	Root     string
-	Modified []string // absolute paths of every file written this session
+	modified mutationState // canonical paths of every file written this session
+
+	// writeFile is the low-level write primitive used by mutation
+	// transactions. Tests may replace it to simulate a mid-batch failure.
+	writeFile func(path string, data []byte, mode os.FileMode) error
+}
+
+func (s *Sandbox) mutationWriter() func(string, []byte, os.FileMode) error {
+	if s.writeFile != nil {
+		return s.writeFile
+	}
+	return mutationWrite
 }
 
 func (s *Sandbox) resolve(p string) (string, error) {
@@ -588,46 +623,10 @@ func (s *Sandbox) resolve(p string) (string, error) {
 	return core.ConfinePath(s.Root, p)
 }
 
-// backup copies an existing file to <path>.bak; returns whether it existed.
-// The backup is written only on the FIRST touch of a path each session, so
-// <path>.bak always holds the pre-session original — a second bad write can
-// never clobber the only good copy with the first bad write.
+// backup snapshots the pre-session content at <path>.bak. The backup is
+// created once per canonical path, and symlinks are rejected.
 func (s *Sandbox) backup(path string) (bool, error) {
-	old, err := os.ReadFile(path)
-	if err != nil {
-		return false, nil // no existing file, nothing to back up
-	}
-	for _, p := range s.Modified {
-		if p == path {
-			return true, nil // .bak already holds the pre-session content
-		}
-	}
-	if err := os.WriteFile(path+".bak", old, 0o644); err != nil {
-		return true, fmt.Errorf("could not create backup: %w", err)
-	}
-	return true, nil
-}
-
-// writeAtomic writes to a temp file in the same directory, then renames over
-// the target. A crash mid-write leaves the original intact rather than a
-// half-written file. Same-dir temp guarantees the rename is atomic (not a
-// cross-device copy).
-func writeAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".agent-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }() // no-op if the rename succeeded
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
+	return s.backupCanonical(path)
 }
 
 // Execute dispatches a tool call by name through the registry. A panic in a
@@ -722,10 +721,9 @@ func (s *Sandbox) toolWriteFile(a toolArgs) string {
 		return "ERROR: " + err.Error()
 	}
 	overwriteDiff := ""
-	if err := writeAtomic(path, []byte(content)); err != nil {
+	if err := s.ApplyMutations([]SandboxMutation{{Path: path, Data: []byte(content)}}); err != nil {
 		return "ERROR: " + err.Error()
 	}
-	s.Modified = append(s.Modified, path)
 	if overwrote {
 		emitLineC(cYellow, fmt.Sprintf("  ✏ OVERWROTE %s (%d bytes, backup at %s.bak)", path, len(content), path))
 		hunks := diffLines(string(prevData), content)
@@ -796,10 +794,9 @@ func (s *Sandbox) toolEditFile(a toolArgs) string {
 		count = n
 	}
 	updated := strings.Replace(content, oldStr, newStr, count)
-	if err := writeAtomic(path, []byte(updated)); err != nil {
+	if err := s.ApplyMutations([]SandboxMutation{{Path: path, Data: []byte(updated)}}); err != nil {
 		return "ERROR: " + err.Error()
 	}
-	s.Modified = append(s.Modified, path)
 	fuzzyNote := ""
 	if usedFuzzy {
 		fuzzyNote = " [whitespace-normalized match]"
@@ -1135,7 +1132,7 @@ func (s *Sandbox) toolFetchURL(a toolArgs) string {
 			return "User declined to fetch this URL."
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := operationContext(30 * time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", raw, nil)
 	if err != nil {
@@ -1175,7 +1172,7 @@ func (s *Sandbox) toolFetchURL(a toolArgs) string {
 // stdout+stderr, the exit code, and any error. The command timeout and the
 // VetCommand backstop still apply.
 func ExecArgv(dir string, name string, args ...string) (string, int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	ctx, cancel := operationContext(commandTimeout)
 	defer cancel()
 	// VetCommand guards the reconstructed command line as defense-in-depth,
 	// consistent with ExecShell; argv exec already prevents metachar injection.
@@ -1201,7 +1198,7 @@ func ExecArgv(dir string, name string, args ...string) (string, int, error) {
 }
 
 func ExecShell(cmdStr, dir string, live bool) (string, int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	ctx, cancel := operationContext(commandTimeout)
 	defer cancel()
 	// Defense-in-depth backstop: block a small set of catastrophic,
 	// irreversible commands (rm -rf /, fork bombs, disk-format/dd, curl|sh)
@@ -1305,13 +1302,14 @@ func (s *Sandbox) toolRunCommand(a toolArgs) string {
 
 // Summary prints every file modified this session, deduplicated in order.
 func (s *Sandbox) Summary() {
-	if len(s.Modified) == 0 {
+	paths := s.ModifiedFiles()
+	if len(paths) == 0 {
 		emitLine("\nNo files were modified this session.")
 		return
 	}
 	emitLine("\nFiles modified this session:")
 	seen := map[string]bool{}
-	for _, p := range s.Modified {
+	for _, p := range paths {
 		if !seen[p] {
 			seen[p] = true
 			emitLine("  " + p)

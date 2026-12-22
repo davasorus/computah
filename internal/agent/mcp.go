@@ -31,9 +31,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -58,8 +60,9 @@ type MCPServerConfig struct {
 }
 
 const (
-	mcpCallTimeout = 60 * time.Second
-	mcpInitTimeout = 20 * time.Second
+	mcpCallTimeout       = 60 * time.Second
+	mcpInitTimeout       = 20 * time.Second
+	mcpTerminateDuration = time.Second
 )
 
 // preferredMCP names servers the model should reach for first (config
@@ -111,22 +114,58 @@ func snapshotBuiltinTools() {
 
 // mcpServer wraps a live SDK client session.
 type mcpServer struct {
-	name    string
-	session *mcp.ClientSession
+	name     string
+	session  *mcp.ClientSession
+	cmd      *exec.Cmd
+	untrack  func()
+	stopOnce sync.Once
 }
 
-// headerRoundTripper injects static headers (bearer token, custom) on every
-// request — the SDK takes auth via a custom HTTPClient, not a header map.
-type headerRoundTripper struct {
+// originBoundTransport attaches static headers only to requests that remain
+// on the configured MCP origin. The SDK takes auth via a custom HTTPClient,
+// not a header map. Cross-origin redirects must not receive bearer tokens or
+// configured custom headers.
+type originBoundTransport struct {
 	base    http.RoundTripper
 	headers map[string]string
+	origin  string
 }
 
-func (h *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	for k, v := range h.headers {
-		req.Header.Set(k, v)
+func (t *originBoundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if sameOrigin(req.URL, t.origin) {
+		for k, v := range t.headers {
+			req.Header.Set(k, v)
+		}
+	} else {
+		req.Header.Del("Authorization")
+		for k := range t.headers {
+			req.Header.Del(k)
+		}
 	}
-	return h.base.RoundTrip(req)
+	return t.base.RoundTrip(req)
+}
+
+func sameOrigin(u *url.URL, origin string) bool {
+	if u == nil {
+		return false
+	}
+	want, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, want.Scheme) &&
+		strings.EqualFold(u.Hostname(), want.Hostname()) &&
+		effectivePort(u) == effectivePort(want)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
 }
 
 // startMCPServers launches every configured server, registers its tools, and
@@ -171,7 +210,7 @@ func startMCPServer(name string, cfg MCPServerConfig) (*mcpServer, int, error) {
 		}
 		httpClient := &http.Client{
 			Timeout:   mcpCallTimeout + 30*time.Second, // room for long SSE streams
-			Transport: &headerRoundTripper{base: base, headers: headers},
+			Transport: &originBoundTransport{base: base, headers: headers, origin: cfg.URL},
 		}
 		transport = &mcp.StreamableClientTransport{
 			Endpoint:   strings.TrimRight(cfg.URL, "/"),
@@ -191,19 +230,30 @@ func startMCPServer(name string, cfg MCPServerConfig) (*mcpServer, int, error) {
 				cmd.Env = append(cmd.Env, k+"="+v)
 			}
 		}
-		transport = &mcp.CommandTransport{Command: cmd}
+		setProcessGroup(cmd)
+		transport = &mcp.CommandTransport{
+			Command:           cmd,
+			TerminateDuration: mcpTerminateDuration,
+		}
 	default:
 		return nil, 0, fmt.Errorf("server needs either a command (stdio) or a url (http)")
 	}
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "agent", Version: "1.0"}, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), mcpInitTimeout)
+	ctx, cancel := context.WithTimeout(RuntimeContext(), mcpInitTimeout)
 	defer cancel()
 	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
+		if cmd, ok := transport.(*mcp.CommandTransport); ok {
+			terminateMCPCommand(cmd.Command)
+		}
 		return nil, 0, fmt.Errorf("connect: %w", err)
 	}
 	srv := &mcpServer{name: name, session: session}
+	if connTransport, ok := transport.(*mcp.CommandTransport); ok {
+		srv.cmd = connTransport.Command
+		srv.untrack = trackProcessTree(connTransport.Command)
+	}
 
 	if cfg.Prefer {
 		preferredMCP = append(preferredMCP, name)
@@ -216,7 +266,7 @@ func startMCPServer(name string, cfg MCPServerConfig) (*mcpServer, int, error) {
 	}
 
 	// Discover and register tools.
-	listCtx, listCancel := context.WithTimeout(context.Background(), mcpInitTimeout)
+	listCtx, listCancel := context.WithTimeout(RuntimeContext(), mcpInitTimeout)
 	defer listCancel()
 	res, err := session.ListTools(listCtx, nil)
 	if err != nil {
@@ -255,7 +305,7 @@ func (s *mcpServer) callTool(tool string, args map[string]any) string {
 	if args == nil {
 		args = map[string]any{}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), mcpCallTimeout)
+	ctx, cancel := operationContext(mcpCallTimeout)
 	defer cancel()
 	res, err := s.session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
 	if err != nil {
@@ -281,9 +331,18 @@ func (s *mcpServer) callTool(tool string, args map[string]any) string {
 }
 
 func (s *mcpServer) stop() {
-	if s.session != nil {
-		_ = s.session.Close()
+	if s == nil {
+		return
 	}
+	s.stopOnce.Do(func() {
+		if s.session != nil {
+			_ = s.session.Close()
+		}
+		terminateMCPCommand(s.cmd)
+		if s.untrack != nil {
+			s.untrack()
+		}
+	})
 }
 
 // toSchemaMap normalizes the SDK's InputSchema (typed as any; often a

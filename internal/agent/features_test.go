@@ -313,8 +313,8 @@ func TestSpawnUnknownRoleErrors(t *testing.T) {
 }
 
 func TestUpdateTodos(t *testing.T) {
-	oldTodos := todos
-	defer func() { todos = oldTodos }()
+	oldTodos := currentTodos()
+	defer setTodos(oldTodos)
 	sb := &Sandbox{Root: t.TempDir()}
 	out := sb.Execute("update_todos", map[string]any{"todos": []any{
 		map[string]any{"text": "read the files", "done": true},
@@ -323,8 +323,8 @@ func TestUpdateTodos(t *testing.T) {
 	if !strings.Contains(out, "1/2 done") {
 		t.Fatalf("got %q", out)
 	}
-	if len(todos) != 2 || !todos[0].Done || todos[1].Done {
-		t.Fatalf("state wrong: %+v", todos)
+	if got := currentTodos(); len(got) != 2 || !got[0].Done || got[1].Done {
+		t.Fatalf("state wrong: %+v", got)
 	}
 	// Works in plan mode (planning is its job).
 	planMode = true

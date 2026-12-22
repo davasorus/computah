@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -121,6 +122,81 @@ func TestDashSSEStreamDeliversEmittedEvent(t *testing.T) {
 	}
 }
 
+func TestDashSSEDisconnectUnderEventLoad(t *testing.T) {
+	dash.mu.Lock()
+	oldClients, oldRing := dash.clients, dash.ring
+	dash.clients = map[*dashClient]bool{}
+	dash.ring = nil
+	dash.mu.Unlock()
+	defer func() {
+		dash.mu.Lock()
+		dash.clients, dash.ring = oldClients, oldRing
+		dash.mu.Unlock()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/events", nil).WithContext(ctx)
+	w := &flushRecorder{header: make(http.Header), flush: make(chan struct{}, 1024)}
+	done := make(chan struct{})
+	go func() {
+		dashEventsHandler(w, req)
+		close(done)
+	}()
+
+	stopProducers := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; ; j++ {
+				select {
+				case <-stopProducers:
+					return
+				default:
+					dash.OnEvent(core.Event{Kind: core.EvLine, Text: "event", Meta: map[string]string{"producer": string(rune('0' + id)), "n": string(rune(j%26 + 'a'))}})
+				}
+			}
+		}(i)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSE handler did not return after client disconnect")
+	}
+	close(stopProducers)
+	waitCh := make(chan struct{})
+	go func() { wg.Wait(); close(waitCh) }()
+	select {
+	case <-waitCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSE producers blocked after disconnect")
+	}
+	dash.mu.Lock()
+	remaining := len(dash.clients)
+	dash.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("SSE client remained registered after disconnect: %d", remaining)
+	}
+}
+
+// flushRecorder is a minimal ResponseWriter for disconnect tests. It accepts
+// writes without a network connection and records flushes.
+type flushRecorder struct {
+	header http.Header
+	flush  chan struct{}
+}
+
+func (r *flushRecorder) Header() http.Header         { return r.header }
+func (r *flushRecorder) Write(p []byte) (int, error) { return len(p), nil }
+func (r *flushRecorder) WriteHeader(int)             {}
+func (r *flushRecorder) Flush() {
+	select {
+	case r.flush <- struct{}{}:
+	default:
+	}
+}
 func TestServeAddrResolution(t *testing.T) {
 	// The -serve normalization logic (mirrors main.go).
 	norm := func(s string) string {

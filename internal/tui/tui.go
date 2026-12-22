@@ -20,10 +20,7 @@ package tui
 
 import (
 	"fmt"
-	"os"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/davasorus/computah/internal/agent"
@@ -44,6 +41,16 @@ type turnErrMsg struct{ err string }
 type tickMsg struct{} // periodic rail refresh (todos/stats)
 type browserPromptMsg struct{ text string }
 
+type approvalRequestMsg struct {
+	id     string
+	prompt string
+	tool   string
+	resp   chan agent.ApprovalDecision
+}
+
+type shutdownDoneMsg struct{}
+type operationDoneMsg struct{ err string }
+
 func tickCmd() tea.Cmd {
 	return tea.Tick(time.Second, func(time.Time) tea.Msg { return tickMsg{} })
 }
@@ -59,6 +66,7 @@ type tuiModel struct {
 	thinking  string
 	statusReq int
 	busy      bool // a turn is running; input disabled
+	stopping  bool // runtime cancellation started; wait for owner
 
 	// submit callback: hands a prompt to the turn runner. Set by runTUI.
 	submit func(string)
@@ -71,12 +79,10 @@ type tuiModel struct {
 	onFile    func(string) // attach an @file
 	onCommand func(string) // handle a /command
 
-	// messagesMu protects the messages slice from concurrent access by
-	// the submit, onShell, and onFile closures (each runs in its own
-	// goroutine and appends to the same slice).
-	msgMu sync.Mutex
-	msgs  *[]core.Message
-	st    *agent.SessionStore
+	// approval is non-nil while a tool waits for a Bubble Tea decision.
+	approval *approvalRequestMsg
+	// owner serializes turns, shell, file, and command operations.
+	owner *tuiOwner
 }
 
 // styleForRole maps a canonical core.Role to the TUI's lipgloss style, so the
@@ -112,13 +118,13 @@ var (
 	stRailHd = lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Bold(true)
 )
 
-func newTUIModel(submit func(string), msgs *[]core.Message, st *agent.SessionStore) *tuiModel {
+func newTUIModel(submit func(string), _ *[]core.Message, _ *agent.SessionStore) *tuiModel {
 	ti := textinput.New()
 	ti.Placeholder = "message the agent…"
 	ti.Focus()
 	ti.Prompt = "❯ "
 	vp := viewport.New(80, 20)
-	return &tuiModel{input: ti, vp: vp, submit: submit, hist: newTUIHistory(), msgs: msgs, st: st}
+	return &tuiModel{input: ti, vp: vp, submit: submit, hist: newTUIHistory()}
 }
 
 func (m *tuiModel) Init() tea.Cmd { return tea.Batch(textinput.Blink, tickCmd()) }
@@ -146,9 +152,48 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.submit == nil {
 			break
 		}
+		if m.stopping {
+			switch msg.String() {
+			case "ctrl+c", "ctrl+d":
+				return m, tea.Quit
+			default:
+				return m, nil
+			}
+		}
+		if m.approval != nil {
+			var d agent.ApprovalDecision
+			switch msg.String() {
+			case "y":
+				d = agent.ApproveOnce
+			case "a":
+				d = agent.ApproveAlways
+			case "n", "esc":
+				d = agent.ApproveDeny
+			case "ctrl+c", "ctrl+d":
+				d = agent.ApproveDeny
+				m.resolveApproval(d)
+				m.stopping = true
+				agent.CancelRuntime()
+				return m, nil
+			default:
+				return m, nil
+			}
+			m.resolveApproval(d)
+			return m, nil
+		}
 		switch msg.String() {
 		case "ctrl+c", "ctrl+d":
-			return m, tea.Quit
+			// Ask the owner to cancel and persist. Bubble Tea quits only
+			// after the owner's operation has unwound.
+			m.stopping = true
+			agent.CancelRuntime()
+			if m.owner == nil {
+				return m, tea.Quit
+			}
+			return m, func() tea.Msg {
+				m.owner.shutdown()
+				return shutdownDoneMsg{}
+			}
 		case "up":
 			m.input.SetValue(m.hist.up(m.input.Value()))
 			m.input.CursorEnd()
@@ -202,19 +247,19 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// nothing
 			case agent.InputShell:
 				m.hist.add(raw)
-				if m.onShell != nil {
+				if m.onShell != nil && m.beginOperation("running shell…") {
 					m.appendLine(stDim.Render("  ! " + arg))
 					go m.onShell(arg)
 				}
 			case agent.InputFile:
 				m.hist.add(raw)
-				if m.onFile != nil {
+				if m.onFile != nil && m.beginOperation("attaching file…") {
 					m.appendLine(stDim.Render("  @ " + arg))
 					go m.onFile(arg)
 				}
 			case agent.InputCommand:
 				m.hist.add(raw)
-				if m.onCommand != nil {
+				if m.onCommand != nil && m.beginOperation("running command…") {
 					m.appendLine(stStatus.Render(arg))
 					go m.onCommand(arg)
 				}
@@ -228,6 +273,27 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case busMsg:
 		m.applyEvent(core.Event(msg))
+	case approvalRequestMsg:
+		m.approval = &msg
+		m.thinking = "approval required"
+		m.appendLine(stStatus.Render("approval: " + msg.tool + " — press y (once), a (always), n (deny)"))
+		if msg.prompt != "" {
+			m.appendLine(stDim.Render("  " + msg.prompt))
+		}
+	case operationDoneMsg:
+		m.busy = false
+		m.thinking = ""
+		if msg.err != "" {
+			m.appendLine(stErr.Render("error: " + msg.err))
+		}
+		if m.stopping {
+			m.stopOwner()
+			return m, tea.Quit
+		}
+	case shutdownDoneMsg:
+		m.busy = false
+		m.thinking = ""
+		return m, tea.Quit
 	case turnDoneMsg:
 		m.busy = false
 		m.thinking = ""
@@ -235,6 +301,10 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		m.thinking = ""
 		m.appendLine(stErr.Render("error: " + msg.err))
+		if m.stopping {
+			m.stopOwner()
+			return m, tea.Quit
+		}
 	case tickMsg:
 		// Pull current todos and stats into the model for the rail.
 		m.todos = append(m.todos[:0], agent.Todos()...)
@@ -394,9 +464,43 @@ func tuiColor(code, text string) string {
 
 func (m *tuiModel) appendLine(s string) { m.lines = append(m.lines, s); m.reflow() }
 
+func (m *tuiModel) stopOwner() {
+	if m.owner != nil {
+		m.owner.shutdown()
+	}
+}
+
+// resolveApproval delivers a Bubble Tea decision to the waiting tool call.
+// The response channel is buffered so a cancelled receiver cannot deadlock
+// the UI update loop.
+func (m *tuiModel) resolveApproval(d agent.ApprovalDecision) {
+	if m.approval == nil {
+		return
+	}
+	p := m.approval
+	m.approval = nil
+	m.thinking = "working…"
+	select {
+	case p.resp <- d:
+	default:
+	}
+}
+
+// beginOperation marks the model busy for a serialized owner operation. The
+// Enter handler already rejects input while busy; this also protects the
+// direct shell, file, and command paths from stale completion races.
+func (m *tuiModel) beginOperation(label string) bool {
+	if m.busy || m.stopping {
+		return false
+	}
+	m.busy = true
+	m.thinking = label
+	return true
+}
+
 // startPrompt echoes the user's message and launches the turn.
 func (m *tuiModel) startPrompt(text string) {
-	if strings.TrimSpace(text) == "" {
+	if strings.TrimSpace(text) == "" || m.stopping {
 		return
 	}
 	m.appendLine(stUser.Render("❯ " + text))
@@ -517,14 +621,10 @@ func (m *tuiModel) renderRail(w int) string {
 		BorderForeground(lipgloss.Color("8")).PaddingLeft(1).Render(b.String())
 }
 
-// runTUI is the -tui entry point: replaces the REPL loop. It wires the bus
-// into the tea program and runs turns in a goroutine.
+// RunTUI is the -tui entry point: it replaces the REPL loop. The owner is the
+// only writer of canonical messages; Bubble Tea owns terminal input and the
+// approval UI.
 func RunTUI(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, messages []core.Message) {
-	// bubbletea needs a real interactive terminal. Under a pipe, redirected
-	// stdin, or some WSL/PowerShell invocations, stdin isn't a TTY and
-	// bubbletea gets immediate EOF and quits cleanly — which looks like the
-	// TUI "flashing and exiting." Detect that up front and explain, rather
-	// than silently dropping back to the shell.
 	if !agent.UseTTY() {
 		fmt.Println("tui: no interactive terminal detected (stdin is not a TTY).")
 		fmt.Println("     bubbletea needs a real terminal; that's why the TUI flashed and exited.")
@@ -533,13 +633,17 @@ func RunTUI(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, me
 		fmt.Println("       • use -headless and drive entirely from the web dashboard")
 		return
 	}
+	_, stopRuntime := agent.EnsureRuntime()
+	defer stopRuntime()
 	agent.SilenceStdout(true) // the TUI owns the screen
+	defer agent.SilenceStdout(false)
+	defer agent.SetApprovalTerminal()
+	core.SetBrowserIntake(true)
+	defer core.SetBrowserIntake(false)
 
+	owner := newTUIOwner(baseURL, model, sb, st, messages)
 	var prog *tea.Program
-	// messages is passed by pointer so all closures share the same slice.
-	msgs := &messages
 
-	// forward every bus event into the tea loop
 	unsub := core.Bus.Subscribe(core.SubscriberFunc(func(e core.Event) {
 		if prog != nil {
 			prog.Send(busMsg(e))
@@ -547,71 +651,66 @@ func RunTUI(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, me
 	}))
 	defer unsub()
 
+	sendDone := func(err string) {
+		if prog != nil {
+			prog.Send(operationDoneMsg{err: err})
+		}
+	}
 	submit := func(text string) {
-		m := &tuiModel{msgs: msgs, st: st}
-		m.msgMu.Lock()
-		*m.msgs = append(*m.msgs, core.Message{Role: "user", Content: text})
-		m.msgMu.Unlock()
 		defer func() {
 			if r := recover(); r != nil {
-				prog.Send(turnErrMsg{err: "panic in turn"})
+				sendDone(fmt.Sprintf("panic in turn: %v", r))
 			}
 		}()
-		*m.msgs = agent.RunTurn(baseURL, model, sb, st, *m.msgs)
-		st.Append(*m.msgs)
-		prog.Send(turnDoneMsg{})
+		owner.runPrompt(text)
+		sendDone("")
 	}
 
-	m := newTUIModel(submit, msgs, st)
+	m := newTUIModel(submit, nil, st)
+	m.owner = owner
 	m.onShell = func(cmd string) {
-		out, code, err := agent.ExecShell(cmd, sb.Root, true)
-		detail := ""
-		if err != nil {
-			detail = err.Error()
-		}
-		core.EmitLine(agent.Tail(out, 4096))
-		m.msgMu.Lock()
-		*m.msgs = append(*m.msgs, core.Message{
-			Role:    "user",
-			Content: "[shell] $ " + cmd + " (exit " + strconv.Itoa(code) + detail + ")\n" + agent.Tail(out, 8192),
-		})
-		m.st.Append(*m.msgs)
-		m.msgMu.Unlock()
+		defer func() {
+			if r := recover(); r != nil {
+				sendDone(fmt.Sprintf("panic in shell: %v", r))
+			}
+		}()
+		owner.runShell(cmd)
+		sendDone("")
 	}
 	m.onFile = func(path string) {
-		abs, err := core.ConfinePath(sb.Root, path)
-		if err != nil {
-			core.EmitError("  @ " + err.Error())
-			return
-		}
-		data, err := os.ReadFile(abs)
-		if err != nil {
-			core.EmitError("  @ cannot read " + path + ": " + err.Error())
-			return
-		}
-		m.msgMu.Lock()
-		*m.msgs = append(*m.msgs, core.Message{
-			Role:    "user",
-			Content: "[attached " + path + "]\n" + string(data),
-		})
-		m.st.Append(*m.msgs)
-		m.msgMu.Unlock()
-		core.EmitLine("  @ attached " + path + " (" + strconv.Itoa(len(data)) + " bytes)")
+		defer func() {
+			if r := recover(); r != nil {
+				sendDone(fmt.Sprintf("panic in file attach: %v", r))
+			}
+		}()
+		owner.attachFile(path)
+		sendDone("")
 	}
 	m.onCommand = func(cmd string) {
-		if out, handled := agent.RunInfoCommand(cmd, baseURL, model, *m.msgs, st); handled {
-			core.EmitLine(strings.TrimRight(out, "\n"))
-			return
-		}
-		core.EmitStatus("  " + cmd + " — stateful commands (/plan, /commit, /reload, …) run in the REPL for now")
+		defer func() {
+			if r := recover(); r != nil {
+				sendDone(fmt.Sprintf("panic in command: %v", r))
+			}
+		}()
+		owner.runInfoCommand(cmd)
+		sendDone("")
 	}
-	// periodic rail refresh (todos/stats) via a ticker command
-	prog = tea.NewProgram(m, tea.WithAltScreen())
 
-	// Forward browser (dashboard) submissions into the tea loop. Without
-	// this, prompts submitted from -serve-write land in the queue and never
-	// process while the TUI is running (the TUI doesn't call the REPL's
-	// drainBrowserSubmission). This goroutine bridges the queue → tea loop.
+	prog = tea.NewProgram(m, tea.WithAltScreen())
+	agent.SetApprovalTUI(func(id, prompt, tool string) agent.ApprovalDecision {
+		resp := make(chan agent.ApprovalDecision, 1)
+		prog.Send(approvalRequestMsg{id: id, prompt: prompt, tool: tool, resp: resp})
+		select {
+		case d := <-resp:
+			return d
+		case <-agent.RuntimeDone():
+			return agent.ApproveDeny
+		}
+	})
+
+	// Forward browser (dashboard) submissions into the tea loop. The TUI is
+	// the only consumer while it owns the terminal; intake stops before the
+	// queue watcher exits.
 	stopWatch := make(chan struct{})
 	go func() {
 		for {
@@ -619,16 +718,14 @@ func RunTUI(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, me
 			case <-stopWatch:
 				return
 			case text := <-core.BrowserSubmissions:
-				if prog != nil {
-					prog.Send(browserPromptMsg{text: text})
-				}
+				prog.Send(browserPromptMsg{text: text})
 			}
 		}
 	}()
-	defer close(stopWatch)
 	if _, err := prog.Run(); err != nil {
-		agent.SilenceStdout(false)
 		core.EmitError("tui: " + err.Error())
 	}
-	agent.SilenceStdout(false)
+	agent.CancelRuntime()
+	close(stopWatch)
+	owner.shutdown()
 }
