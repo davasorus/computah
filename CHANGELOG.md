@@ -40,7 +40,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Release proposals no longer use full commit SHAs in generated notes and no
   longer misclassify commits that mention a release type in their subject.
 - Unsafe prefix rules no longer auto-approve `rg --pre`, `rg --hostname-bin`,
-  `tree -o`, or `file` options that load magic files.
+  `tree -o`, or `file` options that load magic files. Checks reject unique
+  long-option abbreviations and clustered short flags such as `file -Cm` and
+  `tree --out`.
 - Repository command tools require explicit trust. Manifest changes revoke
   that trust.
 

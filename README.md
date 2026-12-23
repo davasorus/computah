@@ -136,6 +136,29 @@ tool name to `read_only_tools` to allow it in plan mode. Add the tool name to
 `auto_approve_tools` to run it without a prompt. The two lists are independent:
 a read-only tool still needs `auto_approve_tools` to skip the prompt.
 
+### Approval rules
+
+Computah stores approved commands in `~/.agent/allow.txt`. Each rule matches one
+exact command by default. Add a trailing `*` for a prefix rule.
+
+```text
+go test ./...        exact command
+go test *            prefix rule
+```
+
+Prefix rules apply only to read-only command families. Computah checks the
+trailing options again for each candidate command. For example, an `rg *` rule
+does not approve `rg --pre`.
+
+Use `/allow` to show the active rules. Use `/allow <command>` to add an exact
+rule. Use `/allow <prefix>*` to add a prefix rule. Use `/allow revoke <number>`
+to remove a rule.
+
+Rules that you create with interactive approval apply only to the approved
+working directory. Rules that you add with `/allow` also use the current
+working directory. Edit `allow.txt` to make a global rule. Changes apply
+immediately.
+
 ### Hooks
 
 `hooks` maps a lifecycle point to a shell command. Hook values use environment

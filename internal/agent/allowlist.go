@@ -225,6 +225,40 @@ func allowRuleSafe(rule allowRule) bool {
 	}
 }
 
+// longOptionAbbrev reports whether arg is a getopt/clap-style abbreviation of
+// the long option name: a prefix of at least min characters, optionally
+// followed by "=value". Exact matches always count.
+func longOptionAbbrev(arg, name string, min int) bool {
+	if !strings.HasPrefix(arg, "--") {
+		return false
+	}
+	body := strings.TrimPrefix(arg, "--")
+	if i := strings.IndexByte(body, '='); i >= 0 {
+		body = body[:i]
+	}
+	if len(body) < min || len(body) > len(name) {
+		return false
+	}
+	return strings.HasPrefix(name, body)
+}
+
+// shortOptionClusterHas reports whether arg is a single-dash option cluster
+// that contains one of flags. It catches "-Cm" and "-mfoo" forms that an
+// exact-option check misses.
+func shortOptionClusterHas(arg string, flags ...byte) bool {
+	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(arg); i++ {
+		for _, flag := range flags {
+			if arg[i] == flag {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // safeReadOnlyCommand reports whether command remains non-mutating when run
 // unattended. It applies to commands that are only read-only for some argv.
 func safeReadOnlyCommand(command string) bool {
@@ -235,24 +269,29 @@ func safeReadOnlyCommand(command string) bool {
 	switch words[0] {
 	case "rg":
 		for _, arg := range words[1:] {
+			// clap infers long options, so unique abbreviations such as
+			// --hostname-b also select the dangerous option. "--pre"
+			// has shorter ambiguous abbreviations, which clap rejects.
 			if arg == "--pre" || strings.HasPrefix(arg, "--pre=") ||
-				arg == "--hostname-bin" || strings.HasPrefix(arg, "--hostname-bin=") {
+				longOptionAbbrev(arg, "hostname-bin", 2) {
 				return false
 			}
 		}
 		return true
 	case "tree":
 		for _, arg := range words[1:] {
-			if arg == "-o" || arg == "--output" || strings.HasPrefix(arg, "--output=") ||
-				(strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.Contains(arg[1:], "o")) {
+			if shortOptionClusterHas(arg, 'o') || longOptionAbbrev(arg, "output", 1) {
 				return false
 			}
 		}
 		return true
 	case "file":
 		for _, arg := range words[1:] {
-			if arg == "-C" || arg == "-c" || arg == "--compile" || arg == "-m" ||
-				arg == "--magic-file" || strings.HasPrefix(arg, "--magic-file=") {
+			// -m and -C write compiled magic when combined. -c only
+			// prints debug data, but keep the old conservative block.
+			if shortOptionClusterHas(arg, 'm', 'c', 'C') ||
+				longOptionAbbrev(arg, "magic-file", 1) ||
+				longOptionAbbrev(arg, "compile", 2) {
 				return false
 			}
 		}
