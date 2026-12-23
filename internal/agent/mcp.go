@@ -38,8 +38,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/davasorus/computah/internal/core"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/davasorus/computah/internal/core"
 )
 
 type MCPServerConfig struct {

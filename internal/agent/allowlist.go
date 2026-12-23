@@ -178,15 +178,6 @@ func userAllowRules() []allowRule {
 	return parseAllowRules(string(data))
 }
 
-func userAllowRuleStrings() []string {
-	rules := userAllowRules()
-	out := make([]string, 0, len(rules))
-	for _, rule := range rules {
-		out = append(out, rule.String())
-	}
-	return out
-}
-
 func writeAllowRules(rules []allowRule) string {
 	path := allowFile()
 	if path == "" {
@@ -220,7 +211,7 @@ func allowRuleSafe(rule allowRule) bool {
 		"id", "ls", "printf", "pwd", "rg", "stat", "tail", "tree", "uname",
 		"wc", "which", "whoami":
 		// Tree "-o" writes a file, so reject it even in a prefix rule.
-		return !(fields[0] == "tree" && strings.Contains(rule.Value, "-o"))
+		return fields[0] != "tree" || !strings.Contains(rule.Value, "-o")
 	default:
 		return false
 	}
@@ -284,8 +275,4 @@ func userAllowMatchIn(cmd, dir string) (allowRule, bool) {
 		}
 	}
 	return allowRule{}, false
-}
-
-func userAllowMatch(cmd string) (allowRule, bool) {
-	return userAllowMatchIn(cmd, curRoot)
 }

@@ -300,13 +300,6 @@ var autoApprovedExact = []string{
 	"ls", "pwd", "tree", "df", "du",
 }
 
-// allowFile is the user-extensible allowlist: one structured rule per line,
-// re-read on every approval check so edits apply immediately. A line is an
-// exact command by default; a trailing "*" makes it a prefix rule.
-func userAllowPrefixes() []string {
-	return userAllowRuleStrings()
-}
-
 // autoApproved reports whether cmd may run without confirmation. Any shell
 // chaining or substitution disqualifies it — "git status && rm -rf /" must
 // not ride the allowlist.
