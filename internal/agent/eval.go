@@ -94,7 +94,7 @@ func runEval(root, path string, runs int) int {
 	// measured against a HEAD that didn't compile (broken baseline).
 	if !forceEval {
 		if inGitRepo(root) {
-			if status, _ := gitRun(root, "status", "--porcelain"); strings.TrimSpace(status) != "" {
+			if status, _ := gitRead(root, "status", "--porcelain"); strings.TrimSpace(status) != "" {
 				core.EmitError("eval: REFUSED — the working tree has uncommitted changes, and eval setups reset tracked files.\n  Commit or stash your work, or run evals in a worktree:\n    git worktree add -b eval-scratch ../" + filepath.Base(root) + "-eval HEAD\n  Override (dangerous): -force-eval")
 				return 1
 			}

@@ -467,6 +467,11 @@ func (m *tuiModel) applyEvent(e core.Event) {
 	if m.lines == nil {
 		m.lines = []string{}
 	}
+	// Model output, tool results, errors, and status text are untrusted
+	// terminal input. Strip escape sequences before rendering; Bubble Tea
+	// owns the screen and must not be driven by repository or model bytes.
+	e.Text = core.StripEscapes(e.Text)
+	e.Tool = core.StripEscapes(e.Tool)
 	switch e.Kind {
 	case core.EvAssistant:
 		// Coalesce consecutive assistant lines into the tail.
@@ -551,7 +556,7 @@ func (m *tuiModel) applyOverwrite(e core.Event) {
 		}
 		return
 	}
-	rendered := e.Text
+	rendered := core.StripEscapes(e.Text)
 	if e.Color != "" {
 		rendered = tuiColor(e.Color, rendered)
 	} else {

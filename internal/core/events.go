@@ -128,8 +128,12 @@ func EmitLineC(color, text string) {
 // that must NOT be re-rendered as markdown or word-wrapped. The TUI prints it
 // verbatim in-viewport instead of letting raw fmt.Print corrupt the
 // bubbletea alt-screen.
+//
+// Diff lines contain file content, which may include terminal escapes. Keep
+// computah's SGR styling but strip cursor/OSC/DCS sequences before the event
+// reaches any frontend.
 func EmitDiff(text string) {
-	Bus.Emit(Event{Kind: EvLine, Text: text, Meta: map[string]string{"raw": "1"}})
+	Bus.Emit(Event{Kind: EvLine, Text: TermSafe(text), Meta: map[string]string{"raw": "1"}})
 }
 func EmitStatus(text string) { Bus.Emit(Event{Kind: EvStatus, Text: text}) }
 
@@ -159,14 +163,16 @@ func EmitBusy(working bool) {
 func EmitUser(text string)      { Bus.Emit(Event{Kind: EvUser, Text: text}) }
 func EmitAssistant(text string) { Bus.Emit(Event{Kind: EvAssistant, Text: text}) }
 
+// toolCalls and results are untrusted model/repository text. Terminal and
+// TUI subscribers must never interpret embedded escape sequences.
 func EmitToolCall(tool, argsPreview string) {
-	Bus.Emit(Event{Kind: EvToolCall, Tool: tool, Text: argsPreview})
+	Bus.Emit(Event{Kind: EvToolCall, Tool: StripEscapes(tool), Text: StripEscapes(argsPreview)})
 }
 func EmitToolCallInline(tool, argsPreview string) {
-	Bus.Emit(Event{Kind: EvToolCall, Tool: tool, Text: argsPreview, Meta: map[string]string{"inline": "1"}})
+	Bus.Emit(Event{Kind: EvToolCall, Tool: StripEscapes(tool), Text: StripEscapes(argsPreview), Meta: map[string]string{"inline": "1"}})
 }
 func EmitToolDone(tool, summary string) {
-	Bus.Emit(Event{Kind: EvToolDone, Tool: tool, Text: summary})
+	Bus.Emit(Event{Kind: EvToolDone, Tool: StripEscapes(tool), Text: StripEscapes(summary)})
 }
 func EmitStats(text string, meta map[string]string) {
 	Bus.Emit(Event{Kind: EvStats, Text: text, Meta: meta})

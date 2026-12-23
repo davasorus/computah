@@ -31,13 +31,12 @@ const (
 )
 
 // runGit executes a read-only git command in the sandbox root and returns its
-// combined output. It uses a direct argv vector (agent.ExecArgv) — NOT a
-// shell — so a git ref or path containing shell metacharacters (;, |, `,
-// $(), &) is passed to git verbatim and cannot inject a command. `--no-pager`
-// prevents git from trying to invoke a pager in a non-interactive context.
+// combined output. It uses the engine's hardened Git reader: direct argv (not
+// a shell), isolated config, and repository-selected diff/filter/fsmonitor
+// helpers disabled. Git reads are only read-only when those helpers cannot
+// execute.
 func runGit(s *agent.Sandbox, args ...string) (string, int, error) {
-	full := append([]string{"--no-pager"}, args...)
-	return agent.ExecArgv(s.Root, "git", full...)
+	return agent.ExecGitRead(s.Root, args...)
 }
 
 func toolGitLog(s *agent.Sandbox, a agent.ToolArgs) string {
