@@ -201,6 +201,52 @@ func TestDisplayWidthANSI(t *testing.T) {
 	}
 }
 
+func TestDisplayWidthCountsCJKAndEmojiCells(t *testing.T) {
+	cases := map[string]int{
+		"hello":             5,
+		"你好":                4,
+		"🙂":                 2,
+		"é":                1,
+		"\033[31m你好\033[0m": 4,
+	}
+	for input, want := range cases {
+		if got := displayWidth(input); got != want {
+			t.Fatalf("displayWidth(%q) = %d, want %d", input, got, want)
+		}
+	}
+}
+
+func TestWrapANSINeverSplitsWideGraphemes(t *testing.T) {
+	for _, input := range []string{
+		"你好世界你好世界",
+		"🙂🙂🙂🙂🙂",
+		"ab🙂cd🙂ef",
+	} {
+		out := WrapANSI(input, 4)
+		for _, line := range strings.Split(out, "\n") {
+			if visibleLen(line) > 4 {
+				t.Fatalf("WrapANSI(%q, 4) line %q has width %d", input, line, visibleLen(line))
+			}
+		}
+		if strings.ReplaceAll(out, "\n", "") != input {
+			t.Fatalf("WrapANSI(%q, 4) changed graphemes: %q", input, out)
+		}
+	}
+}
+
+func TestRenderTableANSIUsesCellWidths(t *testing.T) {
+	table := mdTable{
+		header: []string{"Name", "Description"},
+		rows:   [][]string{{"你好", "🙂🙂🙂🙂"}},
+	}
+	out := renderTableANSI(table, func(s string) string { return s }, func(s string) string { return s }, 20)
+	for _, line := range strings.Split(out, "\n") {
+		if got := displayWidth(line); got > 20 {
+			t.Fatalf("table line exceeds 20 cells: %q (%d)", line, got)
+		}
+	}
+}
+
 func TestWrapANSIWrapsToWidth(t *testing.T) {
 	long := "the quick brown fox jumps over the lazy dog and keeps on running past the edge"
 	out := WrapANSI(long, 20)

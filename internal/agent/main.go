@@ -241,7 +241,7 @@ type Config struct {
 	MaxTokens         int                        `json:"max_tokens,omitempty"`            // per-generation cap (default 8192)
 	MaxTurnIters      int                        `json:"max_turn_iters,omitempty"`        // hard per-turn tool-call budget (default 40)
 	Protected         []string                   `json:"protected,omitempty"`             // extra write-protected glob patterns (e.g. ".env", "secrets/*")
-	ContextV2         bool                       `json:"context_v2,omitempty"`            // distilled per-turn wire context (see context.go) — experimental
+	ContextV2         *bool                      `json:"context_v2,omitempty"`            // distilled per-turn wire context; nil = on, false = opt out
 	BudgetMinutes     int                        `json:"budget_minutes,omitempty"`        // warn when a session exceeds this wall-clock (0 = off)
 	BudgetKTokens     int                        `json:"budget_ktokens,omitempty"`        // warn when generated+reasoning tokens exceed this many thousand (0 = off)
 	VerifyCommand     string                     `json:"verify_command,omitempty"`        // e.g. "go build ./... && go test ./..."
@@ -499,7 +499,9 @@ func Run(opts Options) int {
 		maxTurnIters = cfg.MaxTurnIters
 	}
 	protectedPatterns = append(protectedPatterns, cfg.Protected...)
-	contextV2 = cfg.ContextV2
+	// The default is distilled per-turn context. A nil pointer means the
+	// config omitted the key; explicit false is the persistent opt-out.
+	contextV2 = cfg.ContextV2 == nil || *cfg.ContextV2
 	budgetMinutes = cfg.BudgetMinutes
 	budgetKTokens = cfg.BudgetKTokens
 	verifyCommand = cfg.VerifyCommand
@@ -680,26 +682,33 @@ func Run(opts Options) int {
 
 	ctrl := NewSessionController(baseURL, model, sb, st, messages)
 	messages = ctrl.Snapshot()
+	inputCtx, stopInput := context.WithCancel(context.Background())
+	defer stopInput()
 	for {
 		core.EmitStatusC(cDim, statusLine(model, messages, root))
-		// Drain any browser (dashboard) submission first — non-blocking — so
-		// a prompt sent while idle is picked up without a terminal Enter.
-		// Otherwise block on terminal input as normal. (Sequential by design:
-		// an earlier goroutine version raced the status-line print and
-		// offset the prompt cursor. For a fully web-driven workflow with no
-		// terminal, use -headless.)
-		var input string
-		var ok bool
-		if q := core.DrainBrowserSubmission(); q != "" {
-			input, ok = q, true
-			core.EmitStatusC(cDim, "  (from dashboard) "+q)
-		} else {
-			input, ok = readInput()
-		}
+		// waitForInput owns the complete broker wait. A queued dashboard
+		// prompt wakes an idle terminal read and is returned immediately;
+		// typed input and terminal pastes use the same submission shape.
+		submission, ok := waitForInput(inputCtx)
 		if !ok {
 			break
 		}
+		input := submission.Text
 		if input == "" {
+			continue
+		}
+		if submission.Source == InputFromBrowser {
+			core.EmitStatusC(cDim, "  (from dashboard) "+input)
+		}
+		// Non-keyboard submissions are literal prompts. Their leading bytes
+		// must never select shell, file, slash-command, or custom-command
+		// behavior. This also applies to a deliberate multi-line paste.
+		if submission.Source != InputFromKeyboard {
+			result := ctrl.SubmitInput(input, submission.Source)
+			messages = ctrl.Snapshot()
+			if result.Err != nil && !errors.Is(result.Err, context.Canceled) {
+				core.EmitError(result.Err.Error())
+			}
 			continue
 		}
 		// The shared dispatcher handles read-only commands and the stateful

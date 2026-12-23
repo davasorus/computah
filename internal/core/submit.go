@@ -61,11 +61,28 @@ func EnqueueBrowserSubmission(text string) bool {
 	}
 	select {
 	case BrowserSubmissions <- text:
+		notifyBrowserSubmission()
 		return true
 	default:
 		return false
 	}
 }
+
+// browserWake is a level-triggered notification. A receiver may coalesce
+// multiple queued submissions into one wake-up; the queue remains the source
+// of truth.
+var browserWake = make(chan struct{}, 1)
+
+func notifyBrowserSubmission() {
+	select {
+	case browserWake <- struct{}{}:
+	default:
+	}
+}
+
+// BrowserSubmissionWake returns the signal used by an idle frontend to wait
+// for work without polling or closing the submission channel.
+func BrowserSubmissionWake() <-chan struct{} { return browserWake }
 
 // DrainBrowserSubmission returns a queued browser prompt if one is waiting,
 // or "" immediately if none. Non-blocking.

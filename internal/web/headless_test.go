@@ -17,14 +17,6 @@ import (
 // command is handled via the shared dispatcher and its output emitted to the
 // core.Bus — without needing a live model turn.
 func TestHeadlessInfoCommandRoutes(t *testing.T) {
-	var lines []string
-	unsub := core.Bus.Subscribe(core.SubscriberFunc(func(e core.Event) {
-		if e.Kind == core.EvLine || e.Kind == core.EvStatus {
-			lines = append(lines, e.Text)
-		}
-	}))
-	defer unsub()
-
 	kind, arg := agent.ClassifyInput("/tools")
 	if kind != agent.InputCommand {
 		t.Fatalf("/tools should classify as command, got %d", kind)
@@ -33,7 +25,6 @@ func TestHeadlessInfoCommandRoutes(t *testing.T) {
 	if !handled || !strings.Contains(out, "available tools") {
 		t.Fatalf("/tools should be handled with tool list, got handled=%v out=%q", handled, out)
 	}
-	_ = lines
 }
 
 // TestHeadlessQueueConsumption verifies the browser queue is FIFO and the

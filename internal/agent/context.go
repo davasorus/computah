@@ -1,6 +1,7 @@
-// Context construction v2 — relevance over recency, opt-in.
+// Context construction v2 — relevance over recency. On by default; false
+// in config or /ctx v1 selects the full-transcript path.
 //
-// v1 (the default) sends the whole transcript, append-only, and trims with
+// v1 sends the whole transcript, append-only, and trims with
 // pruning/shrinking/compaction. Its virtue is KV-cache prefix reuse: within
 // and across turns the server reprocesses only new suffixes (~25s measured
 // for a cold 13k prompt, near-zero warm). Its vice is accumulation: a long
@@ -30,11 +31,10 @@
 // not per-iteration).
 package agent
 
-import (
-	"strings"
-)
+import "strings"
 
 // contextV2 toggles distilled wire context (config "context_v2", /ctx).
+// It defaults on; an explicit config false or /ctx v1 selects full context.
 var contextV2 bool
 
 // distillBudget caps the recent-dialogue window's estimated tokens
@@ -85,6 +85,23 @@ func dialogueMessages(messages []Message) []Message {
 	return dialogue
 }
 
+// trailingHarnessMessages returns the synthetic control instructions at the
+// end of the canonical transcript. A verify failure or approved plan is the
+// current instruction even though it is harness-authored; it must be the last
+// wire message so the model acts on it. Historical harness messages remain
+// excluded by dialogueMessages.
+func trailingHarnessMessages(messages []Message) []Message {
+	i := len(messages)
+	for i > 0 {
+		m := messages[i-1]
+		if m.Role != "user" || m.Origin != OriginHarness {
+			break
+		}
+		i--
+	}
+	return messages[i:]
+}
+
 // distill builds the v2 wire context from the canonical transcript.
 // messages[0] must be the system prompt; the last message must be the new
 // user instruction.
@@ -104,21 +121,28 @@ func distill(messages []Message, sb *Sandbox) []Message {
 	// No tool results, no tool-calling assistant messages, no synthetic
 	// harness prompts — by construction the wire cannot contain half of a
 	// call/result pair or mistake harness feedback for user intent.
-	dialogue := dialogueMessages(messages[1:])
-	if len(dialogue) == 0 {
+	body := messages[1:]
+	trail := trailingHarnessMessages(body)
+	dialogue := dialogueMessages(body[:len(body)-len(trail)])
+	if len(dialogue) == 0 && len(trail) == 0 {
 		// Degenerate (shouldn't happen: the new user msg qualifies) — fall
 		// back to v1 semantics rather than send a task-free context.
 		return messages
 	}
 	// The session's original goal survives even when the window slides past
 	// it — small models drift without it (same reasoning as the turn anchor).
-	goal := dialogue[0]
-	window := dialogue
-	for len(window) > contextV2Window || (len(window) > 1 && estimateTokens(window) > distillBudget) {
-		window = window[1:]
+	if len(dialogue) > 0 {
+		goal := dialogue[0]
+		window := dialogue
+		for len(window) > contextV2Window || (len(window) > 1 && estimateTokens(window) > distillBudget) {
+			window = window[1:]
+		}
+		if window[0].Content != goal.Content {
+			wire = append(wire, harnessUserMessage(promptSessionGoalPrefix+clip(goal.Content, 400)))
+		}
+		wire = append(wire, window...)
 	}
-	if window[0].Content != goal.Content {
-		wire = append(wire, harnessUserMessage(promptSessionGoalPrefix+clip(goal.Content, 400)))
-	}
-	return append(wire, window...)
+	// A trailing harness message is the live control instruction for this
+	// request (verify feedback, plan approval). It must remain last.
+	return append(wire, trail...)
 }
