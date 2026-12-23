@@ -6,11 +6,17 @@ on:
 
 permissions:
   contents: write
-  packages: write
 
 jobs:
   goreleaser:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      packages: write
+      checks: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -19,6 +25,27 @@ jobs:
         with:
           go-version-file: "go.mod"
           cache: true
+
+      - name: Resolve and verify release commit
+        id: commit
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          git fetch --no-tags origin live
+          git merge-base --is-ancestor "$sha" FETCH_HEAD || {
+            echo "tag commit $sha is not on live" >&2
+            exit 1
+          }
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for CI and CodeQL on the release commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/require-checks.sh "${{ steps.commit.outputs.sha }}"
+
+      - name: Install Syft (SBOM generation)
+        uses: anchore/sbom-action/download-syft@v0.24.4
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
       - name: Set up Docker Buildx
@@ -32,7 +59,12 @@ jobs:
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
-          version: latest
+          version: v2.20.7
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Attest release artifacts
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-checksums: dist/checksums.txt

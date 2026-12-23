@@ -11,10 +11,10 @@ name: prepare-release
 # -> major, anything else -> no bump. If there is nothing release-worthy,
 # the workflow exits quietly (see the `propose` job).
 #
-# Before the tag is created, the `gate` job requires manual approval via the
-# `release` GitHub Environment. This mirrors gitmate's build pipeline gate,
-# applied here to the (much cheaper) tagging step: nothing is pushed until a
-# human reviews the proposed version and approves.
+# Before the tag is created, the `verify-checks` job confirms that CI and
+# CodeQL passed on the exact commit that will receive the tag. The `gate`
+# job then requires manual approval via the `release` GitHub Environment.
+# Nothing is pushed until both steps succeed.
 #
 # svu only DECIDES the version here. Once the tag is pushed, the repo's
 # `release` workflow (GoReleaser) builds artifacts and writes GitHub Release
@@ -46,9 +46,11 @@ jobs:
   # ---- PROPOSE: compute the next tag. Creates nothing. ----
   propose:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       skip: ${{ steps.next.outputs.skip }}
       tag: ${{ steps.next.outputs.tag }}
+      sha: ${{ steps.next.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -63,13 +65,14 @@ jobs:
 
       - name: install svu
         if: ${{ inputs.version == '' }}
-        # go.mod requires Go 1.27.5, which supports current svu releases.
-        run: go install github.com/caarlos0/svu/v3@latest
+        # Pin the release tool. Dependabot updates this version deliberately.
+        run: go install github.com/caarlos0/svu/v3@v3.4.4
 
       - name: compute next version
         id: next
         run: |
           set -euo pipefail
+          sha="$(git rev-parse HEAD)"
           if [[ -n "${{ inputs.version }}" ]]; then
             v="${{ inputs.version }}"
             [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not semver: $v" >&2; exit 1; }
@@ -89,25 +92,46 @@ jobs:
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "### Proposed release: ${tag}" >> "$GITHUB_STEP_SUMMARY"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "### Proposed release: ${tag} at ${sha}" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---- VERIFY: the exact release commit must pass CI and CodeQL first. ----
+  verify-checks:
+    needs: propose
+    if: ${{ needs.propose.outputs.skip == 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.propose.outputs.sha }}
+
+      - name: wait for CI and CodeQL on the release commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/require-checks.sh "${{ needs.propose.outputs.sha }}"
 
   # ---- GATE: a human reviews the proposal above and approves. Nothing tagged yet. ----
   gate:
-    needs: propose
+    needs: [propose, verify-checks]
     if: ${{ needs.propose.outputs.skip == 'false' }}
     runs-on: ubuntu-latest
     environment: release # required reviewer here -> pauses for approval
     steps:
-      - run: echo "Approved. Proceeding to tag ${{ needs.propose.outputs.tag }}."
+      - run: echo "Approved. Proceeding to tag ${{ needs.propose.outputs.tag }} at ${{ needs.propose.outputs.sha }}."
 
-  # ---- TAG: only after approval. Pushing the tag triggers the `release` workflow. ----
+  # ---- TAG: only after verification and approval. Pushing the tag triggers the `release` workflow. ----
   tag:
     needs: [propose, gate]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: live
+          ref: ${{ needs.propose.outputs.sha }}
           fetch-depth: 0
           token: ${{ secrets.RELEASE_PAT }}
 
@@ -119,4 +143,4 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag -a "$tag" -m "Release ${tag}"
           git push origin "$tag"
-          echo "### Released ${tag}" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Released ${tag} at ${{ needs.propose.outputs.sha }}" >> "$GITHUB_STEP_SUMMARY"
