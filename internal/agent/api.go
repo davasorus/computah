@@ -138,6 +138,16 @@ var errStreamMalformed = errors.New("malformed SSE stream")
 
 const maxMalformedSSEFrames = 3
 
+// Tool-call deltas are attacker/server-controlled integers and strings. Bound
+// both dimensions so a broken or hostile stream fails cleanly instead of
+// panicking on a negative index or exhausting memory with a huge one.
+const (
+	maxSSEToolCalls       = 64
+	maxSSEToolCallArgs    = 256 << 10 // bytes per call
+	maxSSEToolCallArgsAll = 1 << 20   // bytes across the whole response
+	maxSSEEventBytes      = 8 << 20   // one SSE event, including all data: lines
+)
+
 // ---------- Tool definitions ----------
 
 func toolDef(name, desc string, props map[string]any, required []string) map[string]any {
@@ -338,112 +348,230 @@ type reasoningStats struct {
 }
 
 func parseSSE(r io.Reader, onToken func(string)) (Message, string, reasoningStats, error) {
-	type deltaToolCall struct {
-		Index    int    `json:"index"`
-		ID       string `json:"id"`
-		Type     string `json:"type"`
-		Function struct {
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
-		} `json:"function"`
-	}
-	type chunk struct {
-		Choices []struct {
-			Delta struct {
-				Content          string          `json:"content"`
-				ReasoningContent string          `json:"reasoning_content"`
-				Reasoning        string          `json:"reasoning"`
-				ToolCalls        []deltaToolCall `json:"tool_calls"`
-			} `json:"delta"`
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-
 	msg := Message{Role: "assistant"}
 	var calls []ToolCall
 	var think reasoningStats
 	finish := ""
 	malformed := 0
+	toolArgBytes := 0
+	var dataLines []string
+	dataBytes := 0
+	done := false
 
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 1024*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
+	// flush dispatches one complete SSE event. SSE events can contain
+	// multiple data: lines; the spec joins them with newlines. Comment
+	// lines (starting with ':') are ignored by the caller.
+	flush := func() error {
+		if len(dataLines) == 0 {
+			return nil
 		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "[DONE]" {
-			break
+		payload := strings.Join(dataLines, "\n")
+		dataLines = dataLines[:0]
+		dataBytes = 0
+		if strings.TrimSpace(payload) == "[DONE]" {
+			done = true
+			return nil
 		}
-		var c chunk
+		var c sseChunk
 		if err := json.Unmarshal([]byte(payload), &c); err != nil {
 			malformed++
 			if malformed >= maxMalformedSSEFrames {
-				return msg, finish, think, fmt.Errorf("%w: %d malformed data frames", errStreamMalformed, malformed)
+				return fmt.Errorf("%w: %d malformed data frames", errStreamMalformed, malformed)
 			}
-			continue // tolerate isolated bad frames / unknown frames
+			return nil // tolerate isolated bad frames / unknown frames
 		}
 		malformed = 0
-		if c.Error != nil {
-			return msg, finish, think, fmt.Errorf("%w: %s", errStreamModel, c.Error.Message)
-		}
-		if len(c.Choices) == 0 {
+		return applySSEChunk(&c, &msg, &calls, &think, &finish, &toolArgBytes, onToken)
+	}
+
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 1024*1024), 4*1024*1024)
+	for !done && sc.Scan() {
+		line := strings.TrimSuffix(sc.Text(), "\r")
+		if line == "" {
+			if err := flush(); err != nil {
+				return msg, finish, think, err
+			}
 			continue
 		}
-		ch := c.Choices[0]
-		if ch.Delta.Content != "" || ch.Delta.ReasoningContent != "" || ch.Delta.Reasoning != "" || len(ch.Delta.ToolCalls) > 0 {
-			if onFirstByte != nil {
-				onFirstByte()
-				onFirstByte = nil // once per parse
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		field, value := line, ""
+		if i := strings.IndexByte(line, ':'); i >= 0 {
+			field, value = line[:i], line[i+1:]
+			value = strings.TrimPrefix(value, " ")
+		}
+		if field != "data" {
+			continue
+		}
+		// Some OpenAI-compatible servers omit the blank line between events.
+		// Dispatch a complete chunk immediately so tokens keep streaming and a
+		// bad line before it cannot take it down too.
+		standalone := isStandaloneSSEData(value)
+		if standalone {
+			if err := flush(); err != nil {
+				return msg, finish, think, err
+			}
+			if done {
+				break
 			}
 		}
-		if rc := ch.Delta.ReasoningContent + ch.Delta.Reasoning; rc != "" {
-			think.chars += len(rc)
-			think.tail += rc
-			if len(think.tail) > 400 {
-				think.tail = think.tail[len(think.tail)-400:]
-			}
-			if onReasoning != nil {
-				onReasoning(think.chars)
+		dataBytes += len(value) + 1 // + newline restored by Join
+		if dataBytes > maxSSEEventBytes {
+			return msg, finish, think, fmt.Errorf("%w: data event exceeds %d bytes", errStreamMalformed, maxSSEEventBytes)
+		}
+		dataLines = append(dataLines, value)
+		if standalone {
+			if err := flush(); err != nil {
+				return msg, finish, think, err
 			}
 		}
-		if ch.Delta.Content != "" {
-			msg.Content += ch.Delta.Content
-			if onToken != nil {
-				onToken(ch.Delta.Content)
-			}
+	}
+	if !done {
+		// The SSE spec dispatches a final event even without a trailing
+		// blank line. Dropping it would lose the last chunk on a truncated
+		// keep-alive connection.
+		if err := flush(); err != nil {
+			return msg, finish, think, err
 		}
-		for _, d := range ch.Delta.ToolCalls {
-			for len(calls) <= d.Index {
-				calls = append(calls, ToolCall{Type: "function"})
-			}
-			tc := &calls[d.Index]
-			if d.ID != "" {
-				tc.ID = d.ID
-			}
-			if d.Type != "" {
-				tc.Type = d.Type
-			}
-			if d.Function.Name != "" {
-				tc.Function.Name += d.Function.Name
-			}
-			tc.Function.Arguments += d.Function.Arguments
-			if onToolProgress != nil {
-				onToolProgress(tc.Function.Name, len(tc.Function.Arguments))
-			}
+	}
+	if err := sc.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return msg, finish, think, fmt.Errorf("%w: line exceeds %d bytes", errStreamMalformed, 4*1024*1024)
 		}
-		if ch.FinishReason != "" {
-			finish = ch.FinishReason
-		}
+		return msg, finish, think, err
 	}
 	if len(calls) > 0 {
 		msg.ToolCalls = calls
 	}
-	return msg, finish, think, sc.Err()
+	return msg, finish, think, nil
+}
+
+type sseDeltaToolCall struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type sseChunk struct {
+	Choices []struct {
+		Delta struct {
+			Content          string             `json:"content"`
+			ReasoningContent string             `json:"reasoning_content"`
+			Reasoning        string             `json:"reasoning"`
+			ToolCalls        []sseDeltaToolCall `json:"tool_calls"`
+		} `json:"delta"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// isStandaloneSSEData reports whether one data: line is a whole event by
+// itself. A fragment of a multi-line event has neither choices nor error.
+func isStandaloneSSEData(value string) bool {
+	if strings.TrimSpace(value) == "[DONE]" {
+		return true
+	}
+	var c sseChunk
+	return json.Unmarshal([]byte(value), &c) == nil && (c.Choices != nil || c.Error != nil)
+}
+
+// mergeSSEName appends streamed name fragments. Servers differ: some send
+// one fragment, some send cumulative prefixes, and some repeat the full
+// name on every delta. Handle all three without duplicating the name.
+func mergeSSEName(dst, frag string) string {
+	if frag == "" {
+		return dst
+	}
+	if dst == "" || strings.HasPrefix(frag, dst) && len(frag) > len(dst) {
+		return frag
+	}
+	if frag == dst {
+		return dst
+	}
+	return dst + frag
+}
+
+// applySSEChunk merges one decoded event into the response. Tool-call
+// indexes are validated before use: a negative index used to panic outside
+// the tool recovery boundary, and a large index grew the slice without bound.
+func applySSEChunk(c *sseChunk, msg *Message, calls *[]ToolCall, think *reasoningStats, finish *string, toolArgBytes *int, onToken func(string)) error {
+	if c.Error != nil {
+		return fmt.Errorf("%w: %s", errStreamModel, c.Error.Message)
+	}
+	if len(c.Choices) == 0 {
+		return nil
+	}
+	// We request one completion, so the first choice is the response. Do
+	// not merge choices: their indexes belong to separate completions.
+	ch := c.Choices[0]
+	if ch.Delta.Content != "" || ch.Delta.ReasoningContent != "" || ch.Delta.Reasoning != "" || len(ch.Delta.ToolCalls) > 0 {
+		if onFirstByte != nil {
+			onFirstByte()
+			onFirstByte = nil // once per parse
+		}
+	}
+	if rc := ch.Delta.ReasoningContent + ch.Delta.Reasoning; rc != "" {
+		think.chars += len(rc)
+		think.tail += rc
+		if len(think.tail) > 400 {
+			think.tail = think.tail[len(think.tail)-400:]
+		}
+		if onReasoning != nil {
+			onReasoning(think.chars)
+		}
+	}
+	if ch.Delta.Content != "" {
+		msg.Content += ch.Delta.Content
+		if onToken != nil {
+			onToken(ch.Delta.Content)
+		}
+	}
+	for _, d := range ch.Delta.ToolCalls {
+		if d.Index < 0 || d.Index >= maxSSEToolCalls {
+			return fmt.Errorf("%w: tool-call index %d outside 0..%d", errStreamMalformed, d.Index, maxSSEToolCalls-1)
+		}
+		for len(*calls) <= d.Index {
+			*calls = append(*calls, ToolCall{Type: "function"})
+		}
+		tc := &(*calls)[d.Index]
+		if d.ID != "" {
+			tc.ID = d.ID
+		}
+		if d.Type != "" {
+			tc.Type = d.Type
+		}
+		if d.Function.Name != "" {
+			tc.Function.Name = mergeSSEName(tc.Function.Name, d.Function.Name)
+			if len(tc.Function.Name) > 1024 {
+				return fmt.Errorf("%w: tool-call name exceeds %d bytes", errStreamMalformed, 1024)
+			}
+		}
+		if len(d.Function.Arguments) > 0 {
+			if len(tc.Function.Arguments)+len(d.Function.Arguments) > maxSSEToolCallArgs {
+				return fmt.Errorf("%w: tool call %d arguments exceed %d bytes", errStreamMalformed, d.Index, maxSSEToolCallArgs)
+			}
+			*toolArgBytes += len(d.Function.Arguments)
+			if *toolArgBytes > maxSSEToolCallArgsAll {
+				return fmt.Errorf("%w: total tool-call arguments exceed %d bytes", errStreamMalformed, maxSSEToolCallArgsAll)
+			}
+			tc.Function.Arguments += d.Function.Arguments
+		}
+		if onToolProgress != nil {
+			onToolProgress(tc.Function.Name, len(tc.Function.Arguments))
+		}
+	}
+	if ch.FinishReason != "" {
+		*finish = ch.FinishReason
+	}
+	return nil
 }
 
 // firstModel asks GET /v1/models and returns the first chat-capable model,
