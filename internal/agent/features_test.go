@@ -462,16 +462,17 @@ func TestEvalTranscriptsExcludedFromResume(t *testing.T) {
 }
 
 func TestIsIdempotentCall(t *testing.T) {
-	// Hermetic HOME with a broad user allowlist entry — the real-machine
-	// configuration that broke this test's first version: "go " allowlisted
-	// makes "go run . migrate" auto-APPROVED, but it must never be
-	// auto-IDEMPOTENT.
+	// Hermetic HOME with a user prefix for a read-only command. User rules
+	// affect prompting only; they must never make a command idempotent.
 	home := t.TempDir()
 	setTestHome(t, home)
 	os.MkdirAll(filepath.Join(home, ".agent"), 0o755)
-	os.WriteFile(filepath.Join(home, ".agent", "allow.txt"), []byte("go \n"), 0o644)
-	if !autoApproved("go run . migrate") {
-		t.Fatal("user prefix must still auto-approve (prompting convenience)")
+	os.WriteFile(filepath.Join(home, ".agent", "allow.txt"), []byte("rg *\n"), 0o644)
+	if !autoApproved("rg pattern") {
+		t.Fatal("safe user prefix must still auto-approve")
+	}
+	if autoApproved("go run . migrate") {
+		t.Fatal("a legacy broad prefix must not survive")
 	}
 	mk := func(name, args string) ToolCall {
 		var c ToolCall

@@ -74,6 +74,20 @@ type toolTrustFile struct {
 	Repositories []trustedToolRepo `json:"repositories"`
 }
 
+// Command-tool policy. Manifests may declare read_only for compatibility,
+// but only explicit user config grants read-only or prompt-free execution.
+var (
+	commandToolReadOnlyNames    []string
+	commandToolAutoApproveNames []string
+)
+
+// autoApprovedCommandTools holds explicit prompt-free command tool names.
+var autoApprovedCommandTools = map[string]bool{}
+
+func commandToolPolicy(name string) (bool, bool) {
+	return toolNameListed(commandToolReadOnlyNames, name), toolNameListed(commandToolAutoApproveNames, name)
+}
+
 var toolTrustMu sync.Mutex
 
 // commandToolDirFingerprint binds the trust decision to the exact repository
@@ -242,12 +256,13 @@ func TrustCommandTools(root string) (int, error) {
 // canonical repository path and the exact manifest bytes.
 func loadCommandTools(root string) {
 	type toolDir struct {
-		path    string
-		trusted bool
+		path     string
+		trusted  bool
+		personal bool
 	}
 	dirs := []toolDir{}
 	if home, err := os.UserHomeDir(); err == nil {
-		dirs = append(dirs, toolDir{path: filepath.Join(home, ".agent", "tools"), trusted: true})
+		dirs = append(dirs, toolDir{path: filepath.Join(home, ".agent", "tools"), trusted: true, personal: true})
 	}
 	repoDir := filepath.Join(root, ".agent", "tools")
 	dirs = append(dirs, toolDir{path: repoDir, trusted: commandToolsTrusted(root)})
@@ -291,8 +306,15 @@ func loadCommandTools(root string) {
 				continue
 			}
 			registerTools(makeCommandTool(m, root))
-			if m.ReadOnly && dir.trusted && dir.path != repoDir {
+			readOnly, autoApprove := commandToolPolicy(m.Name)
+			if readOnly {
 				readOnlyTools[m.Name] = true
+			}
+			if autoApprove {
+				autoApprovedCommandTools[m.Name] = true
+			}
+			if m.ReadOnly && !readOnly {
+				core.EmitStatus("command tool " + core.LogSafe(m.Name) + " requires approval; add it to config read_only_tools to classify it as read-only")
 			}
 			if !loaded[m.Name] {
 				names = append(names, m.Name)
@@ -366,14 +388,14 @@ func runCommandTool(s *Sandbox, m cmdToolManifest, root string, timeout time.Dur
 
 	// Non-read-only command tools need approval, same gate as run_command.
 	display := strings.Join(argv, " ")
-	if !m.ReadOnly {
+	if !autoApprovedCommandTools[m.Name] && !assumeYes {
 		core.EmitStatus("  ⚙ " + core.LogSafe(m.Name) + ": " + core.LogSafe(display))
 		notifyApproval("run command tool: " + m.Name)
 		if approvals.request("    run this command tool? [y/N] ", m.Name) == approveDeny {
 			return "User declined to run the command tool " + m.Name + "."
 		}
 	} else {
-		core.EmitStatus("  ⚙ " + core.LogSafe(m.Name) + " (read-only)")
+		core.EmitStatus("  ⚙ " + core.LogSafe(m.Name) + " (approved)")
 	}
 
 	// Provide args as JSON on stdin as well, for scripts that prefer it.

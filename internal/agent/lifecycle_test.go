@@ -526,6 +526,8 @@ func TestCommandToolProcessTreeTermination(t *testing.T) {
 		Command:     spawnHelperProcess(pidFile),
 		ReadOnly:    true,
 	}
+	autoApprovedCommandTools[manifest.Name] = true
+	defer delete(autoApprovedCommandTools, manifest.Name)
 	out := runCommandTool(&Sandbox{Root: dir}, manifest, dir, 150*time.Millisecond, map[string]any{})
 	if !strings.Contains(out, "timed out") {
 		t.Fatalf("command tool did not time out: %q", out)

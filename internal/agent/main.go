@@ -248,6 +248,8 @@ type Config struct {
 	AuxModel          string                     `json:"aux_model,omitempty"`             // smaller model for compaction/titles/commit messages
 	PlanModel         string                     `json:"plan_model,omitempty"`            // stronger model for /plan turns; falls back to the main model when unset
 	FastModel         string                     `json:"fast_model,omitempty"`            // cheaper/faster model for trivial follow-up turns (empty = always use the main model)
+	ReadOnlyTools     []string                   `json:"read_only_tools,omitempty"`       // command tool names explicitly classified as read-only
+	AutoApproveTools  []string                   `json:"auto_approve_tools,omitempty"`    // command tool names approved without a prompt
 	PriceInPerM       float64                    `json:"price_in_per_m,omitempty"`        // USD per 1M input (prompt) tokens — enables session cost in /stats (0 = off, e.g. local)
 	PriceOutPerM      float64                    `json:"price_out_per_m,omitempty"`       // USD per 1M output (generated+reasoning) tokens
 	EmbedModel        string                     `json:"embed_model,omitempty"`           // embedding model id — enables semantic code_search
@@ -579,13 +581,15 @@ func Run(opts Options) int {
 	if wd, err := os.Getwd(); err == nil {
 		agentSourceDir = wd // where /reload rebuilds from
 	}
-	sessionStart = time.Now()                                     // session budget clock
-	completerRoot, curRoot = root, root                           // completion and hooks resolve against the workdir
-	loadCustomCommands(root)                                      // /<name> templates from .agent/commands/
-	loadAgentRoles(root)                                          // spawn_task roles from .agent/agents/
-	auxModel = cfg.AuxModel                                       // housekeeping model (compact/titles/commits)
-	planModel = cfg.PlanModel                                     // stronger model for plan-mode turns (empty = use main model)
-	fastModel = cfg.FastModel                                     // cheaper model for trivial follow-up turns (empty = use main model)
+	sessionStart = time.Now()           // session budget clock
+	completerRoot, curRoot = root, root // completion and hooks resolve against the workdir
+	loadCustomCommands(root)            // /<name> templates from .agent/commands/
+	loadAgentRoles(root)                // spawn_task roles from .agent/agents/
+	auxModel = cfg.AuxModel             // housekeeping model (compact/titles/commits)
+	planModel = cfg.PlanModel           // stronger model for plan-mode turns (empty = use main model)
+	fastModel = cfg.FastModel           // cheaper model for trivial follow-up turns (empty = use main model)
+	commandToolReadOnlyNames = append([]string(nil), cfg.ReadOnlyTools...)
+	commandToolAutoApproveNames = append([]string(nil), cfg.AutoApproveTools...)
 	priceInPerM, priceOutPerM = cfg.PriceInPerM, cfg.PriceOutPerM // cost estimation in /stats (0 = local/free, no cost shown)
 	core.EmbedModel = cfg.EmbedModel                              // embedding model for code_search
 	runToolRegistrations()                                        // decision/structured/embed tools, wired via cmd
@@ -1075,8 +1079,8 @@ func handleUndo(sb *Sandbox, arg string) {
 }
 
 // handleAllow implements /allow: with no argument it lists the effective
-// allowlist; with an argument it appends that prefix to ~/.agent/allow.txt,
-// which takes effect on the very next command check.
+// allowlist; with an entry it appends that rule; "revoke N" removes the
+// numbered user rule. Exact rules are the default; append "*" for a prefix.
 func handleAllow(arg string) {
 	if arg == "" {
 		core.EmitStatus("auto-approved (built-in prefixes):")
@@ -1087,22 +1091,45 @@ func handleAllow(arg string) {
 		for _, e := range autoApprovedExact {
 			core.EmitStatus("  " + e)
 		}
-		user := userAllowPrefixes()
+		user := userAllowRules()
 		if len(user) == 0 {
-			core.EmitStatus(fmt.Sprintf("user prefixes: (none — add with /allow <prefix>, or edit %s)", allowFile()))
+			core.EmitStatus(fmt.Sprintf("user rules: (none — add with /allow <exact command> or /allow <prefix>*, or edit %s)", allowFile()))
 			return
 		}
-		core.EmitStatus(fmt.Sprintf("user prefixes (%s):", allowFile()))
-		for _, p := range user {
-			core.EmitStatus("  " + core.LogSafe(p))
+		core.EmitStatus(fmt.Sprintf("user rules (%s):", allowFile()))
+		for i, rule := range user {
+			core.EmitStatus(fmt.Sprintf("  %d. %s", i+1, core.LogSafe(rule.describe())))
 		}
+		core.EmitStatus("revoke with /allow revoke <number>")
 		return
 	}
-	if msg := appendAllow(arg); msg != "" {
+	if strings.HasPrefix(arg, "revoke ") {
+		n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(arg, "revoke ")))
+		if err != nil || n < 1 {
+			core.EmitError("usage: /allow revoke <rule number>")
+			return
+		}
+		rule, msg := revokeAllowRule(n)
+		if msg != "" {
+			core.EmitError("error: " + msg)
+			return
+		}
+		core.EmitStatus("revoked allow rule " + core.LogSafe(rule.describe()))
+		return
+	}
+	rule, err := parseAllowRule(arg)
+	if err != nil {
+		core.EmitError("error: " + err.Error())
+		return
+	}
+	if rule.Scope == "" {
+		rule.Scope = canonicalScope(curRoot)
+	}
+	if msg := appendAllowRule(rule); msg != "" {
 		core.EmitError("error: " + msg)
 		return
 	}
-	core.EmitStatus(fmt.Sprintf("added to allowlist: %q (effective immediately; edit %s to remove)", core.LogSafe(arg), allowFile()))
+	core.EmitStatus("added allow rule " + core.LogSafe(rule.describe()) + " (effective immediately)")
 }
 
 // Tail returns the last n bytes of s (for showing the end of long output,
