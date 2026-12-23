@@ -13,9 +13,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/davasorus/computah/internal/core"
 	"github.com/muesli/cancelreader"
 	"golang.org/x/term"
+
+	"github.com/davasorus/computah/internal/core"
 )
 
 // ---------- Input ownership ----------

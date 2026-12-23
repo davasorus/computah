@@ -621,11 +621,6 @@ func (m *tuiModel) beginOperation(label string) bool {
 	return true
 }
 
-// startPrompt echoes the user's message and launches the turn.
-func (m *tuiModel) startPrompt(text string) {
-	m.startPromptFrom(text, agent.InputFromKeyboard)
-}
-
 // startPromptFrom preserves the origin of browser input so leading command
 // prefixes in browser text stay literal.
 func (m *tuiModel) startPromptFrom(text string, source agent.InputSource) {
