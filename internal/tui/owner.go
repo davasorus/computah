@@ -29,7 +29,14 @@ func (o *tuiOwner) persist() {
 }
 
 func (o *tuiOwner) runPrompt(text string) {
-	o.ctrl.RunPrompt(text)
+	o.runPromptFrom(text, agent.InputFromKeyboard)
+}
+
+func (o *tuiOwner) runPromptFrom(text string, source agent.InputSource) {
+	result := o.ctrl.SubmitInput(text, source)
+	if !result.Handled {
+		core.EmitStatus("  " + text + " — this input was not handled")
+	}
 }
 
 func (o *tuiOwner) runShell(command string) {

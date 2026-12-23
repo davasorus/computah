@@ -12,6 +12,7 @@ package md
 import (
 	"strings"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/davasorus/computah/internal/core"
 )
 
@@ -100,18 +101,29 @@ func (t mdTable) colWidths(strip func(string) string) []int {
 	return w
 }
 
-// displayWidth is a rune count (good enough for the ASCII/Latin content the
-// agent emits; not full grapheme-aware but avoids a dependency).
+// displayWidth returns the terminal-cell width of s: CJK and emoji count as
+// two cells and ANSI escape sequences as zero. It measures grapheme clusters
+// so multi-rune emoji and combining marks occupy the width a terminal uses.
 func displayWidth(s string) int {
-	return len([]rune(s))
+	return ansi.StringWidth(s)
 }
 
-// WrapANSI word-wraps s to a maximum visible width, treating ANSI escape
-// sequences as zero-width so colored text wraps at the right column. Wrapping
-// happens at spaces where possible; an over-long single word is hard-broken.
-// Box-drawing (table) lines are returned unchanged — they're pre-fit. Leading
-// indentation is preserved on continuation lines so wrapped list items and
-// prose stay visually aligned.
+// truncateCells cuts s to at most width terminal cells. Wide characters are
+// never split. When truncated, tail replaces the last cells.
+func truncateCells(s string, width int, tail string) string {
+	if width <= 0 {
+		return ""
+	}
+	return ansi.Truncate(s, width, tail)
+}
+
+// WrapANSI word-wraps s to a maximum terminal-cell width. ANSI escape
+// sequences are zero-width so colored text wraps at the right column. CJK and
+// emoji count as two cells and are never split. Wrapping happens at spaces
+// where possible; an over-long single word is hard-broken on grapheme
+// boundaries. Box-drawing (table) lines are returned unchanged — they're
+// pre-fit. Leading indentation is preserved on continuation lines so wrapped
+// list items and prose stay visually aligned.
 func WrapANSI(s string, max int) string {
 	if max <= 0 {
 		return s
@@ -119,7 +131,7 @@ func WrapANSI(s string, max int) string {
 	if strings.ContainsAny(s, "│┌┐└┘├┤┬┴┼") {
 		return s // pre-fit table line
 	}
-	if visibleLen(s) <= max {
+	if displayWidth(s) <= max {
 		return s
 	}
 	// Preserve leading whitespace as the continuation indent.
@@ -131,44 +143,71 @@ func WrapANSI(s string, max int) string {
 			break
 		}
 	}
-	if visibleLen(indent) >= max { // pathological; give up wrapping
+	indentW := displayWidth(indent)
+	if indentW >= max { // pathological; give up wrapping
 		return s
 	}
 
 	var out strings.Builder
 	col := 0
-	firstLineOfPara := true
 	emitNewline := func() {
 		out.WriteByte('\n')
 		out.WriteString(indent)
-		col = visibleLen(indent)
-		firstLineOfPara = false
+		col = indentW
 	}
 
 	// Tokenize into words while carrying ANSI codes with their following text.
-	words := splitWordsANSI(s)
-	for _, wd := range words {
-		wl := visibleLen(wd.text)
-		if col+wl > max && col > visibleLen(indent) {
-			emitNewline()
-			// skip a leading space that caused the break
-			if wd.text == " " {
-				continue
-			}
-		}
-		if wl > max { // a single word longer than the line — hard break it
-			for _, r := range wd.text {
-				if col >= max {
-					emitNewline()
-				}
-				out.WriteRune(r)
-				col++
-			}
+	for _, wd := range splitWordsANSI(s) {
+		if wd.text == "" { // ANSI-only token: emit without advancing
+			out.WriteString(wd.ansi)
 			continue
 		}
-		out.WriteString(wd.ansi + wd.text)
-		col += wl
-		_ = firstLineOfPara
+		wl := displayWidth(wd.text)
+		if wd.text == " " {
+			// Spaces at a wrap point are dropped; elsewhere they occupy one
+			// cell. ANSI attached to the space still belongs on this line.
+			if col+wl > max && col > indentW {
+				emitNewline()
+				continue
+			}
+			out.WriteString(wd.ansi)
+			out.WriteString(wd.text)
+			col += wl
+			continue
+		}
+		if col+wl > max && col > indentW {
+			emitNewline()
+		}
+		if wl <= max-col {
+			out.WriteString(wd.ansi)
+			out.WriteString(wd.text)
+			col += wl
+			continue
+		}
+		// The word is wider than a line (or the space left after the
+		// indent): hard-break it on grapheme boundaries so no line exceeds
+		// max cells and no wide rune is split.
+		out.WriteString(wd.ansi)
+		rest := wd.text
+		for rest != "" {
+			cluster, cw := ansi.FirstGraphemeCluster(rest, ansi.GraphemeWidth)
+			if cluster == "" {
+				break
+			}
+			if cw > 0 && col+cw > max {
+				if col <= indentW && cw > max-indentW {
+					// A single grapheme wider than the content area
+					// (for example a CJK rune in a one-cell column):
+					// skip it rather than violate the width.
+					rest = rest[len(cluster):]
+					continue
+				}
+				emitNewline()
+			}
+			out.WriteString(cluster)
+			col += cw
+			rest = rest[len(cluster):]
+		}
 	}
 	return out.String()
 }
@@ -233,37 +272,10 @@ func splitWordsANSI(s string) []wordTok {
 	return toks
 }
 
-// visibleLen counts runes that aren't part of an ANSI escape sequence.
-// Handles all CSI sequences (ESC [ ... command byte 0x40–0x7E), not just
-// SGR (ESC [ ... m), so malformed or cursor-control codes don't break width
-// calculation. The ESC [ introducer itself is skipped; the sequence ends at
-// the command byte (0x40–0x7E) that is NOT '['.
+// visibleLen counts terminal cells, ignoring ANSI escape sequences. CJK and
+// emoji count as two cells; the name is kept for the wrapping code.
 func visibleLen(s string) int {
-	n, inEsc, gotCSI := 0, false, false
-	for _, r := range s {
-		if r == '\033' {
-			inEsc = true
-			gotCSI = false
-			continue
-		}
-		if inEsc {
-			// CSI starts at '['. Skip parameter bytes (0x30–0x3F) and
-			// intermediate bytes until we hit the final command byte
-			// (0x40–0x7E) which is NOT '['.
-			if !gotCSI {
-				if r == '[' {
-					gotCSI = true
-				}
-				continue
-			}
-			if r >= 0x40 && r <= 0x7E {
-				inEsc = false
-			}
-			continue
-		}
-		n++
-	}
-	return n
+	return displayWidth(s)
 }
 
 // renderTableANSI renders a table with box-drawing borders for the terminal.
@@ -276,19 +288,20 @@ func renderTableANSI(t mdTable, inlineFn, stripFn func(string) string, maxWidth 
 	w := t.colWidths(stripFn)
 	w = fitColumns(w, maxWidth)
 	n := len(w)
-	// truncate a stripped value to a column width with an ellipsis
+	// fit truncates a stripped value to width terminal cells with an
+	// ellipsis when it would overflow. Wide characters stay whole.
 	fit := func(raw string, width int) (shown, styled string) {
 		s := stripFn(raw)
 		if displayWidth(s) <= width {
 			return s, styleWithin(raw, inlineFn)
 		}
-		// truncate on the stripped text; drop styling when we cut (keeping
+		// Truncate on the stripped text; drop styling when we cut (keeping
 		// balanced ANSI across a cut is error-prone — plain is safe).
-		r := []rune(s)
 		if width <= 1 {
-			return string(r[:width]), string(r[:width])
+			cut := truncateCells(s, width, "")
+			return cut, cut
 		}
-		cut := string(r[:width-1]) + "…"
+		cut := truncateCells(s, width, "…")
 		return cut, cut
 	}
 	pad := func(cells []string, header bool) string {
@@ -391,14 +404,7 @@ func renderTablePlain(t mdTable, stripFn func(string) string, maxWidth int) stri
 	}
 	n := len(w)
 	trunc := func(s string, width int) string {
-		if displayWidth(s) <= width {
-			return s
-		}
-		r := []rune(s)
-		if width <= 1 {
-			return string(r[:width])
-		}
-		return string(r[:width-1]) + "…"
+		return truncateCells(s, width, "…")
 	}
 	row := func(cells []string) string {
 		var parts []string

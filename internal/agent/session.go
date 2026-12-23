@@ -41,6 +41,15 @@ var autoCompactTokens = func() int {
 	return 100_000
 }()
 
+// formatTokenEstimate keeps short contexts out of a misleading "0k" bucket
+// while retaining a compact status display for large ones.
+func formatTokenEstimate(tokens int) string {
+	if tokens < 1000 {
+		return strconv.Itoa(tokens)
+	}
+	return fmt.Sprintf("%.1fk", float64(tokens)/1000)
+}
+
 // estimateTokens is a cheap heuristic: ~4 chars per token across all message
 // content and tool-call arguments. Not exact, but the auto-compact threshold
 // only needs an order-of-magnitude signal, and this avoids a tokenizer dep.

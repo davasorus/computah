@@ -8,10 +8,9 @@
 // is the only input source, which makes this the simplest and most robust of
 // the three front-end paths.
 //
-// Input parity with the REPL: a submitted line is classified the same way
-// (!shell / @file / /command / prompt) so the dashboard user gets the same
-// affordances. SessionController executes all of them and owns the canonical
-// transcript, checkpoint, verify loop, lifecycle hooks, and persistence.
+// Browser submissions are literal prompts, not shell, file, or slash-command
+// authorization. SessionController owns the canonical transcript, checkpoint,
+// verify loop, lifecycle hooks, and persistence.
 package web
 
 import (
@@ -75,11 +74,10 @@ func RunHeadless(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStor
 		case <-core.BrowserIntakeDone():
 			return
 		case text := <-core.BrowserSubmissions:
-			text = strings.TrimSpace(text)
-			if text == "" {
+			if strings.TrimSpace(text) == "" {
 				continue
 			}
-			result := ctrl.Submit(text)
+			result := ctrl.SubmitInput(text, agent.InputFromBrowser)
 			if !result.Handled {
 				core.EmitStatus("  " + text + " — this command is not available in headless mode")
 				continue

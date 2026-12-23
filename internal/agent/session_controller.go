@@ -139,11 +139,19 @@ func (c *SessionController) Checkpoint(prompt string) {
 	takeCheckpoint(c.sb.Root, prompt)
 }
 
-// Submit classifies one input line and executes the matching operation.
+// Submit executes a keyboard-sourced input line. Use SubmitInput when the
+// frontend can distinguish a paste or browser payload from typed input.
 // Prompt turns receive the full lifecycle. Shell, file, and info operations
 // use the same canonical message list and persistence path.
 func (c *SessionController) Submit(input string) TurnResult {
-	kind, arg := ClassifyInput(input)
+	return c.SubmitInput(input, InputFromKeyboard)
+}
+
+// SubmitInput routes one input with its actual origin. Terminal keyboard
+// submissions may invoke shell/file/commands; pasted and browser submissions
+// are literal prompts.
+func (c *SessionController) SubmitInput(input string, source InputSource) TurnResult {
+	kind, arg := ClassifySubmission(input, source)
 	switch kind {
 	case InputBlank:
 		return TurnResult{Handled: true}
@@ -154,18 +162,22 @@ func (c *SessionController) Submit(input string) TurnResult {
 	case InputCommand:
 		return c.RunCommand(arg)
 	default:
-		return c.RunPrompt(arg)
+		return c.runPromptFrom(arg, source)
 	}
 }
 
 // RunPrompt executes a full model turn with the shared lifecycle.
 func (c *SessionController) RunPrompt(text string) TurnResult {
+	return c.runPromptFrom(text, InputFromKeyboard)
+}
+
+func (c *SessionController) runPromptFrom(text string, source InputSource) TurnResult {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	if c.isStopped() {
 		return TurnResult{Handled: true, Err: context.Canceled}
 	}
-	return c.runPromptLocked(text, text)
+	return c.runPromptLocked(text, text, source)
 }
 
 // RunTurn is the controller-owned alias used by adapter code.
@@ -218,11 +230,18 @@ func (c *SessionController) runPostTurnHook() {
 	}
 }
 
-func (c *SessionController) runPromptLocked(text, checkpointPrompt string) TurnResult {
+// runPromptLocked executes one prompt turn. Keyboard prompts may expand
+// @file references; pasted and browser submissions are literal text and
+// must never read files or otherwise change meaning based on their prefix.
+func (c *SessionController) runPromptLocked(text, checkpointPrompt string, source InputSource) TurnResult {
 	if c.isStopped() {
 		return TurnResult{Handled: true, Err: context.Canceled}
 	}
-	expanded, attached := expandFileRefs(text, c.sb.Root)
+	expanded := text
+	var attached []string
+	if source == InputFromKeyboard {
+		expanded, attached = expandFileRefs(text, c.sb.Root)
+	}
 	if len(attached) > 0 {
 		core.EmitStatusC(cDim, "  (attached: "+strings.Join(attached, ", ")+")")
 	}
@@ -237,22 +256,9 @@ func (c *SessionController) runPromptLocked(text, checkpointPrompt string) TurnR
 	core.EmitUser(expanded)
 
 	messages := c.Snapshot()
-	var turnErr error
-	if contextV2 {
-		// The model sees a distilled wire context; the canonical transcript
-		// keeps full fidelity for sessions and resume.
-		wire := distill(messages, c.sb)
-		core.EmitStatusC(cDim, fmt.Sprintf("  (context v2: sending ~%dk distilled from ~%dk)",
-			estimateTokens(wire)/1000, estimateTokens(messages)/1000))
-		base := len(wire)
-		out, err := c.runTurnResult(model, wire, &SessionStore{})
-		turnErr = err
-		messages = append(messages, out[base:]...)
-	} else {
-		messages, turnErr = c.runTurnResult(model, messages, c.st)
-		c.Replace(messages)
-		c.Persist() // autosave every turn — crashes lose nothing
-	}
+	messages, turnErr := c.runTurnResult(model, messages, c.st)
+	c.Replace(messages)
+	c.Persist() // autosave every turn — crashes lose nothing
 	if turnErr == nil {
 		messages, turnErr = c.runVerifyResult(model, messages, c.st, modifiedBefore)
 	}
@@ -400,7 +406,7 @@ func (c *SessionController) RunCommand(command string) TurnResult {
 		}
 		return c.runPlanLocked(task)
 	case "/init":
-		return c.runPromptLocked(initPrompt, initPrompt)
+		return c.runPromptLocked(initPrompt, initPrompt, InputFromKeyboard)
 	case "/copy":
 		handleCopy(c.Snapshot())
 		return TurnResult{Handled: true, Messages: c.Snapshot()}
@@ -428,7 +434,7 @@ func (c *SessionController) RunCommand(command string) TurnResult {
 		case "":
 			mode := "v1 (full transcript, cache-friendly)"
 			if contextV2 {
-				mode = "v2 (distilled per turn — experimental)"
+				mode = "v2 (distilled per turn, default)"
 			}
 			core.EmitStatus("context mode: " + mode + " — /ctx v1 | /ctx v2")
 		case "v2":

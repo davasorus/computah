@@ -2,6 +2,8 @@ package agent
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -11,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/davasorus/computah/internal/core"
+	"github.com/muesli/cancelreader"
 	"golang.org/x/term"
 )
 
@@ -33,6 +37,58 @@ import (
 // route to whichever path is active. Nothing else touches stdin.
 
 var lines = make(chan string, 8)
+
+// ttyReadMu serializes complete terminal operations (a line, a multi-line
+// block, or a confirmation). A browser wake interrupts only an idle prompt;
+// it must never consume a confirmation answer.
+var ttyReadMu sync.Mutex
+
+// activeTTYRead cancels the in-flight terminal read. Cancellation happens
+// before the caller emits output so raw mode cannot leak into the turn.
+var activeTTYRead struct {
+	sync.Mutex
+	cancel  func()
+	pending bool
+}
+
+func setActiveTTYReadCancel(fn func()) {
+	activeTTYRead.Lock()
+	activeTTYRead.cancel = fn
+	pending := activeTTYRead.pending
+	activeTTYRead.pending = false
+	activeTTYRead.Unlock()
+	// A browser submission can arrive between the queue drain and the
+	// terminal read. Honor it instead of losing the wake-up.
+	if pending {
+		fn()
+	}
+}
+
+func clearActiveTTYReadCancel() {
+	activeTTYRead.Lock()
+	activeTTYRead.cancel = nil
+	activeTTYRead.pending = false
+	activeTTYRead.Unlock()
+}
+
+func cancelActiveTTYRead() {
+	activeTTYRead.Lock()
+	fn := activeTTYRead.cancel
+	if fn == nil {
+		activeTTYRead.pending = true
+	}
+	activeTTYRead.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// InputSubmission is one complete frontend submission. Source lets the
+// controller distinguish typed commands from literal pasted/browser text.
+type InputSubmission struct {
+	Text   string
+	Source InputSource
+}
 
 // ttyIn/ttyOut are swappable so pty tests can drive the REAL terminal code
 // path; forceTTY lets those tests opt in even though the test process's
@@ -113,10 +169,13 @@ type termRW struct {
 // a partial trailing ESC / ESC O is held back until the next read completes
 // it.
 type keyWatchReader struct {
-	r        io.Reader
-	sawCtrlC bool
-	out      []byte // translated bytes ready to deliver
-	hold     []byte // possible partial escape sequence awaiting more bytes
+	r         io.Reader
+	cancel    cancelreader.CancelReader
+	sawCtrlC  bool
+	sawPaste  bool
+	pasteTail []byte // trailing bytes that may begin a split paste marker
+	out       []byte // translated bytes ready to deliver
+	hold      []byte // possible partial escape sequence awaiting more bytes
 }
 
 func (k *keyWatchReader) Read(p []byte) (int, error) {
@@ -142,6 +201,28 @@ func (k *keyWatchReader) Read(p []byte) (int, error) {
 }
 
 func (k *keyWatchReader) ingest(b []byte) {
+	// Observe paste markers before the line editor consumes them. They may be
+	// split across reads, so retain a tail as long as the longest marker.
+	probe := append(append([]byte{}, k.pasteTail...), b...)
+	joined := string(probe)
+	if strings.Contains(joined, pasteStart) || strings.Contains(joined, pasteEnd) {
+		k.sawPaste = true
+	}
+	keep := len(pasteStart)
+	if len(pasteEnd) > keep {
+		keep = len(pasteEnd)
+	}
+	keep--
+	if len(probe) > keep {
+		k.pasteTail = append(k.pasteTail[:0], probe[len(probe)-keep:]...)
+	} else {
+		k.pasteTail = append(k.pasteTail[:0], probe...)
+	}
+	// A NUL is an unambiguous paste-only marker too (some terminals and
+	// PTYs deliver one even when the CSI 200~ wrapper isn't available).
+	if strings.IndexByte(joined, 0) >= 0 {
+		k.sawPaste = true
+	}
 	b = append(k.hold, b...)
 	k.hold = nil
 	for i := 0; i < len(b); i++ {
@@ -323,17 +404,19 @@ func commonPrefix(ss []string) string {
 }
 
 // ttyReadLine reads one line through the shared line editor: raw mode on,
-// prompt, read, raw mode off. Bracketed paste is enabled for the read; the
-// editor submits each pasted line separately (flagged ErrPasteIndicator),
-// so a multi-line paste is assembled here into ONE message. A paste ending
-// in a newline leaves the editor waiting — press Enter to send, which also
-// gives you a moment to see what was pasted. Ctrl+C clears and reprompts;
-// Ctrl+D returns ok=false (quit).
-//
-// Known edge: typing text and pasting on the SAME line before Enter makes
-// the editor treat the first line as typed — the message splits. Paste at a
-// fresh prompt.
+// prompt, read, raw mode off. A multi-line paste is assembled into one line.
+// Ctrl+C clears and reprompts; Ctrl+D returns ok=false.
 func ttyReadLine(prompt string) (string, bool) {
+	ttyReadMu.Lock()
+	defer ttyReadMu.Unlock()
+	line, _, ok, canceled := ttyReadSubmission(prompt)
+	if canceled {
+		return "", false
+	}
+	return line, ok
+}
+
+func ttyReadSubmission(prompt string) (string, InputSource, bool, bool) {
 	uiMu.Lock()
 	defer uiMu.Unlock()
 	fd := int(ttyIn.Fd())
@@ -342,11 +425,15 @@ func ttyReadLine(prompt string) (string, bool) {
 		// Not actually a terminal after all — degrade to the channel path.
 		fmt.Print(prompt)
 		l, ok := <-lines
-		return strings.TrimSpace(l), ok
+		return l, InputFromKeyboard, ok, false
 	}
 	defer func() { _ = term.Restore(fd, oldState) }()
 	if uiTerm == nil {
 		uiWatch = &keyWatchReader{r: ttyIn}
+		if cr, crErr := cancelreader.NewReader(ttyIn); crErr == nil {
+			uiWatch.r = cr
+			uiWatch.cancel = cr
+		}
 		uiTerm = term.NewTerminal(termRW{uiWatch, ttyOut}, "")
 		uiTerm.History = newFileHistory()          // up-arrow reaches previous sessions
 		uiTerm.AutoCompleteCallback = completeLine // Tab: /commands and paths
@@ -360,6 +447,13 @@ func ttyReadLine(prompt string) (string, bool) {
 	_, _ = fmt.Fprint(ttyOut, "\x1b[?1l")
 
 	uiWatch.sawCtrlC = false
+	uiWatch.sawPaste = false
+	uiWatch.pasteTail = nil
+	if uiWatch.cancel != nil {
+		cr := uiWatch.cancel
+		setActiveTTYReadCancel(func() { cr.Cancel() })
+		defer clearActiveTTYReadCancel()
+	}
 	line, err := uiTerm.ReadLine()
 	if err == term.ErrPasteIndicator {
 		// Multi-line paste: keep reading while lines are flagged; the final
@@ -376,17 +470,29 @@ func ttyReadLine(prompt string) (string, bool) {
 			}
 			break // unflagged final line, or EOF mid-paste
 		}
-		return strings.TrimSpace(b.String()), true
+		return b.String(), InputFromPaste, true, false
 	}
 	if err != nil {
-		return "", false // io.EOF: Ctrl+D
+		if uiWatch.cancel != nil && errors.Is(err, cancelreader.ErrCanceled) {
+			// The reader stays canceled after Cancel(). Recreate the editor
+			// state on the next prompt; history is persisted to disk.
+			_ = uiWatch.cancel.Close()
+			uiTerm = nil
+			uiWatch = nil
+			return "", InputFromKeyboard, false, true
+		}
+		return "", InputFromKeyboard, false, false // io.EOF: Ctrl+D
+	}
+	source := InputFromKeyboard
+	if uiWatch.sawPaste {
+		source = InputFromPaste
 	}
 	if uiWatch.sawCtrlC {
 		lastCtrlC = true
-		return "", true // Ctrl+C: line was killed, submit empty — reprompt
+		return "", InputFromKeyboard, true, false // Ctrl+C: line was killed, submit empty — reprompt
 	}
 	lastCtrlC = false
-	return strings.TrimSpace(line), true
+	return line, source, true, false
 }
 
 // lastCtrlC is set by ttyReadLine when the returned (empty) line was the
@@ -509,89 +615,158 @@ const (
 	pasteEnd   = "\x1b[201~"
 )
 
-// readInput reads one user message. TTY path: the line editor handles
-// history, editing, and bracketed paste (multi-line pastes arrive as one
-// message). Channel path (pipes): a single line, a marker-wrapped paste, or
-// a `"""` block. In both, the `"""` opener is lenient — content on the same
-// line becomes the block's first line.
-func readInput() (string, bool) {
+// readInput reads one user message from the active frontend. TTY uses the
+// line editor; non-TTY reads the scanner channel. Paste payloads and
+// multiline blocks keep their bytes and are never mistaken for commands.
+func readInput(ctx context.Context) (InputSubmission, bool) {
 	if useTTY() {
+		ttyReadMu.Lock()
+		defer ttyReadMu.Unlock()
 		var ctrlCAt time.Time
 		for {
-			line, ok := ttyReadLine("> ")
+			line, source, ok, canceled := ttyReadSubmission("> ")
+			if canceled {
+				if ctx.Err() != nil {
+					return InputSubmission{}, false
+				}
+				if q := core.DrainBrowserSubmission(); q != "" {
+					return InputSubmission{Text: q, Source: InputFromBrowser}, true
+				}
+				continue
+			}
+			if q := core.DrainBrowserSubmission(); q != "" {
+				return InputSubmission{Text: q, Source: InputFromBrowser}, true
+			}
 			if !ok {
-				return "", false
+				return InputSubmission{}, false
 			}
 			if lastCtrlC {
-				// Double Ctrl+C within 2s = quit; single = clear + hint.
 				if time.Since(ctrlCAt) < 2*time.Second {
-					return "", false
+					return InputSubmission{}, false
 				}
 				ctrlCAt = time.Now()
 				fmt.Println(tint(cDim, "(Ctrl+C again to quit — or Ctrl+D)"))
 				continue
 			}
 			if line == "" {
-				return "", true
+				return InputSubmission{}, true
 			}
-			if !strings.HasPrefix(line, `"""`) {
-				return line, true
+			if source == InputFromPaste || !strings.HasPrefix(line, `"""`) {
+				return InputSubmission{Text: line, Source: source}, true
 			}
-			var b strings.Builder
+			var parts []string
 			if len(line) > 3 {
-				b.WriteString(strings.TrimSpace(line[3:]) + "\n")
+				parts = append(parts, strings.TrimPrefix(line[3:], " "))
 			}
 			fmt.Println(`(multi-line mode — end with """ on its own line; tip: pasting works directly at the > prompt)`)
 			for {
-				l, lok := ttyReadLine("… ")
-				if !lok || l == `"""` {
+				l, _, lineOK, lineCanceled := ttyReadSubmission("… ")
+				if lineCanceled {
+					return InputSubmission{}, false
+				}
+				if !lineOK || l == `"""` {
 					break
 				}
-				b.WriteString(l + "\n")
+				parts = append(parts, l)
 			}
-			return strings.TrimSpace(b.String()), true
+			return InputSubmission{Text: strings.Join(parts, "\n"), Source: InputFromMultiline}, true
 		}
 	}
 
+	// Non-TTY has no line editor to interrupt, so the browser queue can be
+	// selected directly alongside scanner input.
 	fmt.Print("> ")
-	line, ok := <-lines
-	if !ok {
-		return "", false
+	select {
+	case <-ctx.Done():
+		return InputSubmission{}, false
+	case q := <-core.BrowserSubmissions:
+		return InputSubmission{Text: q, Source: InputFromBrowser}, true
+	case line, ok := <-lines:
+		if !ok {
+			return InputSubmission{}, false
+		}
+		return readChannelSubmission(line)
 	}
-	// Bracketed paste: collect until the end marker, however many lines.
+}
+
+// readChannelSubmission handles one already-scanned non-TTY line, including
+// bracketed-paste markers and a `"""` block.
+func readChannelSubmission(line string) (InputSubmission, bool) {
 	if i := strings.Index(line, pasteStart); i != -1 {
 		var b strings.Builder
-		b.WriteString(line[:i]) // anything typed before the paste
+		b.WriteString(line[:i])
 		rest := line[i+len(pasteStart):]
 		for {
 			if j := strings.Index(rest, pasteEnd); j != -1 {
 				b.WriteString(rest[:j])
-				b.WriteString(rest[j+len(pasteEnd):]) // anything typed after
-				return strings.TrimSpace(b.String()), true
+				b.WriteString(rest[j+len(pasteEnd):])
+				return InputSubmission{Text: b.String(), Source: InputFromPaste}, true
 			}
 			b.WriteString(rest + "\n")
-			l, lok := <-lines
-			if !lok {
-				return strings.TrimSpace(b.String()), true
+			l, ok := <-lines
+			if !ok {
+				return InputSubmission{Text: b.String(), Source: InputFromPaste}, true
 			}
 			rest = l
 		}
 	}
 	trimmed := strings.TrimSpace(line)
 	if !strings.HasPrefix(trimmed, `"""`) {
-		return trimmed, true
+		return InputSubmission{Text: line, Source: InputFromKeyboard}, true
 	}
-	var b strings.Builder
+	var parts []string
 	if len(trimmed) > 3 {
-		// Lenient opener: `""" some text` starts the block WITH that text.
-		b.WriteString(strings.TrimSpace(trimmed[3:]) + "\n")
+		parts = append(parts, strings.TrimPrefix(trimmed[3:], " "))
 	}
 	fmt.Println(`(multi-line mode — end with """ on its own line)`)
 	for l := range lines {
 		if strings.TrimSpace(l) == `"""` {
-			return strings.TrimSpace(b.String()), true
+			return InputSubmission{Text: strings.Join(parts, "\n"), Source: InputFromMultiline}, true
 		}
-		b.WriteString(l + "\n")
+		parts = append(parts, l)
 	}
-	return strings.TrimSpace(b.String()), true // EOF also ends the block
+	return InputSubmission{Text: strings.Join(parts, "\n"), Source: InputFromMultiline}, true
+}
+
+// waitForInput reads an idle REPL submission. A browser submission wakes the
+// blocked TTY read first, then the broker returns that queued prompt.
+func waitForInput(ctx context.Context) (InputSubmission, bool) {
+	// A prior cancellation may have observed no active reader. Clear that
+	// stale marker so it cannot cancel this fresh prompt.
+	clearActiveTTYReadCancel()
+	if ctx.Err() != nil {
+		return InputSubmission{}, false
+	}
+	// Drain a stale wake left by a previous queue drain. Ordering matters:
+	// check the queue both before and after draining so a producer racing
+	// either step cannot lose its notification.
+	if q := core.DrainBrowserSubmission(); q != "" {
+		return InputSubmission{Text: q, Source: InputFromBrowser}, true
+	}
+	select {
+	case <-core.BrowserSubmissionWake():
+	default:
+	}
+	if q := core.DrainBrowserSubmission(); q != "" {
+		return InputSubmission{Text: q, Source: InputFromBrowser}, true
+	}
+
+	// One listener covers the entire read attempt, including every retry
+	// after a canceled prompt. It exits when this function returns.
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				cancelActiveTTYRead()
+				return
+			case <-core.BrowserSubmissionWake():
+				cancelActiveTTYRead()
+			}
+		}
+	}()
+	return readInput(ctx)
 }

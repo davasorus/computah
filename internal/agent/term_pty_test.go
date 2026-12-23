@@ -23,6 +23,29 @@ type lineResult struct {
 // fn, handing fn the master side to type into.
 func withPTY(t *testing.T, fn func(typeInto func(string), read func(prompt string) lineResult)) {
 	t.Helper()
+	withPTYSession(t, func(typeInto func(string)) {
+		read := func(prompt string) lineResult {
+			ch := make(chan lineResult, 1)
+			go func() {
+				s, ok := ttyReadLine(prompt)
+				ch <- lineResult{s, ok}
+			}()
+			select {
+			case r := <-ch:
+				return r
+			case <-time.After(5 * time.Second):
+				t.Fatal("ttyReadLine hung — input never delivered through the pty")
+				return lineResult{}
+			}
+		}
+		fn(typeInto, read)
+	})
+}
+
+// withPTYSession sets up the real terminal path for broker-level tests that
+// call waitForInput directly rather than ttyReadLine.
+func withPTYSession(t *testing.T, fn func(typeInto func(string))) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("pseudo-terminals are not supported on Windows")
 	}
@@ -34,8 +57,19 @@ func withPTY(t *testing.T, fn func(typeInto func(string), read func(prompt strin
 	defer tts.Close()
 
 	oldIn, oldOut, oldForce, oldTerm, oldWatch := ttyIn, ttyOut, forceTTY, uiTerm, uiWatch
+	oldPending := activeTTYRead.pending
 	ttyIn, ttyOut, forceTTY, uiTerm, uiWatch = tts, tts, true, nil, nil
-	defer func() { ttyIn, ttyOut, forceTTY, uiTerm, uiWatch = oldIn, oldOut, oldForce, oldTerm, oldWatch }()
+	activeTTYRead.Lock()
+	activeTTYRead.cancel = nil
+	activeTTYRead.pending = false
+	activeTTYRead.Unlock()
+	defer func() {
+		ttyIn, ttyOut, forceTTY, uiTerm, uiWatch = oldIn, oldOut, oldForce, oldTerm, oldWatch
+		activeTTYRead.Lock()
+		activeTTYRead.cancel = nil
+		activeTTYRead.pending = oldPending
+		activeTTYRead.Unlock()
+	}()
 
 	// Drain the master side so the editor's echo writes never block.
 	go func() {
@@ -52,21 +86,7 @@ func withPTY(t *testing.T, fn func(typeInto func(string), read func(prompt strin
 			t.Errorf("pty write: %v", err)
 		}
 	}
-	read := func(prompt string) lineResult {
-		ch := make(chan lineResult, 1)
-		go func() {
-			s, ok := ttyReadLine(prompt)
-			ch <- lineResult{s, ok}
-		}()
-		select {
-		case r := <-ch:
-			return r
-		case <-time.After(5 * time.Second):
-			t.Fatal("ttyReadLine hung — input never delivered through the pty")
-			return lineResult{}
-		}
-	}
-	fn(typeInto, read)
+	fn(typeInto)
 }
 
 func TestPTYPlainLine(t *testing.T) {

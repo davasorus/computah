@@ -145,6 +145,30 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 }
 
 func runTurnResult(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) ([]Message, error) {
+	if contextV2 {
+		// The model sees a rebuilt wire context, but callers always receive
+		// the canonical transcript back: the wire prefix is replaced with
+		// the original messages and only newly produced messages are
+		// appended. Plan and verify turns use this same boundary.
+		wire := distill(messages, sb)
+		core.EmitStatusC(cDim, fmt.Sprintf("  (context v2: sending %s tokens distilled from %s)",
+			formatTokenEstimate(estimateTokens(wire)), formatTokenEstimate(estimateTokens(messages))))
+		out, err := runTurnLoop(baseURL, model, sb, &SessionStore{}, wire)
+		base := len(wire)
+		if base > len(out) {
+			base = len(out)
+		}
+		// Keep the caller's transcript backing array untouched. Appending
+		// the new suffix to a fresh slice also makes the returned canonical
+		// transcript independent of the wire prefix.
+		canonical := make([]Message, len(messages), len(messages)+len(out)-base)
+		copy(canonical, messages)
+		return append(canonical, out[base:]...), err
+	}
+	return runTurnLoop(baseURL, model, sb, st, messages)
+}
+
+func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) ([]Message, error) {
 	emitBusy(true)
 	defer emitBusy(false)
 	lastCall := ""      // signature of the previous single tool call, to break retry loops

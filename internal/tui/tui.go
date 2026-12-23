@@ -28,7 +28,7 @@ import (
 	"github.com/davasorus/computah/internal/core"
 	"github.com/davasorus/computah/internal/md"
 
-	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -63,7 +63,7 @@ func tickCmd() tea.Cmd {
 // tuiModel is the bubbletea model.
 type tuiModel struct {
 	vp        viewport.Model
-	input     textinput.Model
+	input     textarea.Model
 	width     int
 	height    int
 	lines     []string // rendered conversation lines (the transcript)
@@ -77,12 +77,22 @@ type tuiModel struct {
 	submit func(string)
 
 	// rich input state
-	hist      *tuiHistory
-	mlBuf     []string // multi-line accumulation (active when mlOn)
-	mlOn      bool
-	onShell   func(string) // run a !shell command
-	onFile    func(string) // attach an @file
-	onCommand func(string) // handle a /command
+	hist  *tuiHistory
+	mlBuf []string // multi-line accumulation (active when mlOn)
+	mlOn  bool
+	// pasted is set when any part of the current composer value came from
+	// a terminal paste. It makes the whole submission a literal prompt.
+	// pasteRaw/pasteSnapshot preserve the exact bytes while the textarea
+	// sanitizes tabs for display; the raw value is used if it is unedited.
+	pasted        bool
+	pasteRaw      string
+	pasteSnapshot string
+	// browserQueued holds dashboard submissions that arrive while a turn
+	// is active. It is drained when the owner becomes idle.
+	browserQueued []string
+	onShell       func(string) // run a !shell command
+	onFile        func(string) // attach an @file
+	onCommand     func(string) // handle a /command
 
 	// approval is non-nil while a tool waits for a Bubble Tea decision.
 	approval *approvalRequestMsg
@@ -136,28 +146,34 @@ var (
 )
 
 func newTUIModel(submit func(string), _ *[]core.Message, _ *agent.SessionStore) *tuiModel {
-	ti := textinput.New()
-	ti.Placeholder = "message the agent…"
-	ti.Focus()
-	ti.Prompt = "❯ "
+	tia := textarea.New()
+	tia.Placeholder = "message the agent…"
+	tia.Prompt = "❯ "
+	tia.ShowLineNumbers = false
+	tia.EndOfBufferCharacter = 0
+	tia.SetHeight(1)
+	tia.MaxHeight = 8
+	tia.Focus()
 	vp := viewport.New(80, 20)
 	return &tuiModel{
-		input: ti, vp: vp, submit: submit, hist: newTUIHistory(),
+		input: tia, vp: vp, submit: submit, hist: newTUIHistory(),
 		blockCache: map[int]string{}, blockSig: map[int]string{},
 	}
 }
 
-func (m *tuiModel) Init() tea.Cmd { return tea.Batch(textinput.Blink, tickCmd()) }
+func (m *tuiModel) Init() tea.Cmd { return tea.Batch(textarea.Blink, tickCmd()) }
 
 func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
+	pasteRaw := ""
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		// First resize commits immediately so the initial frame is right.
 		// Subsequent resize events are debounced: a terminal drag emits a
 		// burst of sizes, and reflowing the full transcript for each one is
-		// wasted work and visible flicker.
+		// wasted work and visible flicker. New geometry is still applied
+		// immediately so a View between events cannot use stale dimensions.
 		if !m.sized {
 			m.sized = true
 			m.applySize()
@@ -165,6 +181,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.resizeGen++
 		m.resizePending = true
+		m.applySize()
 		gen := m.resizeGen
 		return m, tea.Tick(60*time.Millisecond, func(time.Time) tea.Msg { return resizeMsg{gen: gen} })
 	case resizeMsg:
@@ -188,6 +205,11 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if m.approval != nil {
+			// A pasted "y" is data, never approval. Ignore paste while a
+			// decision is pending.
+			if msg.Paste {
+				return m, nil
+			}
 			var d agent.ApprovalDecision
 			switch msg.String() {
 			case "y":
@@ -207,6 +229,15 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.resolveApproval(d)
 			return m, nil
+		}
+		// Bracketed paste arrives as one KeyMsg with Paste=true. Let the
+		// textarea insert the complete payload, including newlines. Do not
+		// interpret it as keybindings or a command.
+		if msg.Paste {
+			m.pasted = true
+			m.hist.resetRecall()
+			pasteRaw = string(msg.Runes)
+			break
 		}
 		switch msg.String() {
 		case "ctrl+c", "ctrl+d":
@@ -230,46 +261,65 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.input.CursorEnd()
 			return m, nil
 		case "tab":
-			line, pos, ok := tuiComplete(m.input.Value(), m.input.Position())
+			line, pos, ok := tuiComplete(m.input.Value(), m.input.LineInfo().ColumnOffset)
 			if ok {
 				m.input.SetValue(line)
 				m.input.SetCursor(pos)
 			}
+			m.applySize()
+			return m, nil
+		case "shift+enter":
+			// Explicit composer newline. Enter submits; shift+enter keeps
+			// writing in the same message.
+			m.input.InsertString("\n")
+			m.applySize()
 			return m, nil
 		case "enter":
 			if m.busy {
 				break
 			}
-			raw := m.input.Value()
+			raw := m.composerValue()
 			m.hist.resetRecall()
 
 			// Multi-line: a """ line toggles the buffer.
-			if isMultilineToggle(raw) {
+			if !m.pasted && isMultilineToggle(raw) {
 				if m.mlOn {
 					// close: submit the accumulated block as a prompt
 					text := strings.Join(m.mlBuf, "\n")
 					m.mlBuf, m.mlOn = nil, false
 					m.input.Reset()
 					m.input.Placeholder = "message the agent…"
+					m.resetPasteState()
+					m.applySize()
 					if strings.TrimSpace(text) != "" {
-						m.startPrompt(text)
+						m.startPromptFrom(text, agent.InputFromMultiline)
 					}
 				} else {
 					m.mlOn = true
 					m.input.Reset()
 					m.input.Placeholder = `multi-line — """ again to send`
+					m.resetPasteState()
+					m.applySize()
 				}
 				return m, nil
 			}
 			if m.mlOn {
 				m.mlBuf = append(m.mlBuf, raw)
 				m.input.Reset()
+				m.resetPasteState()
 				m.applySize()
 				return m, nil
 			}
 
+			source := agent.InputFromKeyboard
 			kind, arg := agent.ClassifyInput(raw)
+			if m.pasted {
+				source = agent.InputFromPaste
+				kind, arg = agent.ClassifySubmission(raw, source)
+			}
 			m.input.Reset()
+			m.resetPasteState()
+			m.applySize()
 			switch kind {
 			case agent.InputBlank:
 				// nothing
@@ -293,11 +343,12 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			case agent.InputPrompt:
 				m.hist.add(raw)
-				m.startPrompt(arg)
+				m.startPromptFrom(arg, source)
 			}
 			return m, nil
 		default:
 			m.hist.resetRecall() // any other edit ends recall
+			m.applySize()
 		}
 	case busMsg:
 		m.applyEvent(core.Event(msg))
@@ -318,6 +369,8 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.stopOwner()
 			return m, tea.Quit
 		}
+		m.drainBrowserQueue()
+		return m, nil
 	case shutdownDoneMsg:
 		m.busy = false
 		m.thinking = ""
@@ -325,6 +378,8 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case turnDoneMsg:
 		m.busy = false
 		m.thinking = ""
+		m.drainBrowserQueue()
+		return m, nil
 	case turnErrMsg:
 		m.busy = false
 		m.thinking = ""
@@ -333,21 +388,49 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.stopOwner()
 			return m, tea.Quit
 		}
+		m.drainBrowserQueue()
+		return m, nil
 	case tickMsg:
 		// Pull current todos and stats into the model for the rail.
 		m.todos = append(m.todos[:0], agent.Todos()...)
 		m.statusReq = agent.Stats().Requests
 		return m, tickCmd()
 	case browserPromptMsg:
-		if !m.busy && strings.TrimSpace(msg.text) != "" {
-			m.appendLine(stDim.Render("  (from dashboard)"))
-			m.startPrompt(msg.text)
+		if strings.TrimSpace(msg.text) == "" {
+			return m, nil
 		}
+		if m.busy {
+			m.browserQueued = append(m.browserQueued, msg.text)
+			m.appendLine(stDim.Render("  (dashboard prompt queued)"))
+			return m, nil
+		}
+		m.appendLine(stDim.Render("  (from dashboard)"))
+		m.startBrowserPrompt(msg.text)
 		return m, nil
 	}
+	wasInput := m.input.Value()
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
 	cmds = append(cmds, cmd)
+	// External paste commands and pasted key messages may both update the
+	// textarea without taking the Paste branch above.
+	if pasteRaw != "" {
+		// The textarea sanitizes tabs and other control characters. Preserve
+		// the exact payload only when the paste creates the entire composer
+		// value. If text was already present, the visible value is the safe
+		// source of truth; replacing it with only the pasted bytes would
+		// discard the user's existing text.
+		if wasInput == "" {
+			m.pasteRaw = pasteRaw
+			m.pasteSnapshot = m.input.Value()
+		} else {
+			m.pasteRaw = ""
+			m.pasteSnapshot = ""
+		}
+	}
+	if m.input.Value() != wasInput && m.pasted {
+		m.applySize()
+	}
 	// Only forward explicit scroll keys to the viewport. Feeding it every
 	// key (as before) let the viewport treat space/arrows/etc. as scroll
 	// commands WHILE TYPING, jerking the transcript around. Typing keys go
@@ -364,6 +447,18 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, cmd)
 	}
 	return m, tea.Batch(cmds...)
+}
+
+// drainBrowserQueue starts the next dashboard prompt after the owner becomes
+// idle. The caller starts it synchronously, so no command is needed.
+func (m *tuiModel) drainBrowserQueue() {
+	if len(m.browserQueued) == 0 || m.stopping {
+		return
+	}
+	next := m.browserQueued[0]
+	m.browserQueued = m.browserQueued[1:]
+	m.appendLine(stDim.Render("  (from dashboard, queued)"))
+	m.startBrowserPrompt(next)
 }
 
 // applyEvent turns a bus event into transcript lines / state.
@@ -528,13 +623,42 @@ func (m *tuiModel) beginOperation(label string) bool {
 
 // startPrompt echoes the user's message and launches the turn.
 func (m *tuiModel) startPrompt(text string) {
+	m.startPromptFrom(text, agent.InputFromKeyboard)
+}
+
+// startPromptFrom preserves the origin of browser input so leading command
+// prefixes in browser text stay literal.
+func (m *tuiModel) startPromptFrom(text string, source agent.InputSource) {
 	if strings.TrimSpace(text) == "" || m.stopping {
 		return
 	}
 	m.appendLine(stUser.Render("❯ " + text))
 	m.busy = true
 	m.thinking = "thinking…"
+	if m.owner != nil {
+		go m.owner.runPromptFrom(text, source)
+		return
+	}
 	go m.submit(text)
+}
+
+func (m *tuiModel) startBrowserPrompt(text string) {
+	m.startPromptFrom(text, agent.InputFromBrowser)
+}
+
+// composerValue returns the exact pasted payload when the composer still
+// contains that paste unmodified. Otherwise it returns the textarea value.
+func (m *tuiModel) composerValue() string {
+	if m.pasted && m.pasteRaw != "" && m.input.Value() == m.pasteSnapshot {
+		return m.pasteRaw
+	}
+	return m.input.Value()
+}
+
+func (m *tuiModel) resetPasteState() {
+	m.pasted = false
+	m.pasteRaw = ""
+	m.pasteSnapshot = ""
 }
 
 // applySize computes the viewport and input dimensions for the current
@@ -548,7 +672,21 @@ func (m *tuiModel) applySize() {
 	if h < 1 {
 		h = 1
 	}
+	// The textarea accounts for its own prompt. At extreme widths, drop the
+	// prompt so the composer cannot force a minimum width greater than the
+	// terminal.
+	prompt := "❯ "
+	if w < lipgloss.Width(prompt)+1 {
+		prompt = ""
+	}
+	m.input.Prompt = prompt
+	m.input.SetWidth(w)
 	inputRows := m.inputHeight()
+	// Reserve at least one row for input, but never let the composer consume
+	// the whole frame on a short terminal. The textarea scrolls internally
+	// when its content exceeds this height.
+	inputRows = min(inputRows, max(1, h-1))
+	m.input.SetHeight(inputRows)
 	topRows, statusRows := m.chromeRows(inputRows)
 	railW := 0
 	if w >= 80 {
@@ -558,33 +696,38 @@ func (m *tuiModel) applySize() {
 	if railW > 0 {
 		// border left + padding left, matching renderRail.
 		mainW -= railW + 2
-		if mainW < 10 {
-			mainW = 10
+		if mainW < 1 {
+			mainW = 1
 		}
 	}
+	vpHeight := h - topRows - statusRows - inputRows
+	if vpHeight < 0 {
+		vpHeight = 0
+	}
+	// Typing within the same wrapped composer row changes only the textarea.
+	// Do not re-render the transcript unless its width or height changes.
+	layoutChanged := m.vp.Width != mainW || m.vp.Height != vpHeight
 	m.vp.Width = mainW
-	m.vp.Height = h - topRows - statusRows - inputRows
-	if m.vp.Height < 0 {
-		m.vp.Height = 0
+	m.vp.Height = vpHeight
+	if layoutChanged {
+		m.reflow()
 	}
-	m.input.Width = w - lipgloss.Width(m.input.Prompt) - 1
-	if m.input.Width < 1 {
-		m.input.Width = 1
-	}
-	m.reflow()
 }
 
-// inputHeight reserves one row for a single-line composer, more for an active
-// multiline buffer, and accounts for wrapped input.
+// inputHeight counts logical lines after wrapping in the textarea. The
+// textarea owns the final render, including its own prompt and wrapping.
 func (m *tuiModel) inputHeight() int {
-	rows := 1
+	rows := m.input.LineCount()
+	if m.input.Width() > 0 {
+		rows = 0
+		for _, line := range strings.Split(m.input.Value(), "\n") {
+			rows += max(1, (lipgloss.Width(line)+m.input.Width()-1)/m.input.Width())
+		}
+	}
 	if m.mlOn {
 		rows = len(m.mlBuf) + 1
 	}
-	if m.input.Value() != "" && m.input.Width > 0 {
-		rows = max(rows, (lipgloss.Width(m.input.Value())+m.input.Width-1)/m.input.Width)
-	}
-	return min(max(rows, 1), 8)
+	return min(max(rows, 1), m.input.MaxHeight)
 }
 
 // chromeRows reports the fixed rows above and below the transcript. The input
@@ -606,8 +749,8 @@ func (m *tuiModel) chromeRows(inputRows int) (top, status int) {
 // re-render the assistant block that changed instead of the whole transcript.
 func (m *tuiModel) reflow() {
 	w := m.vp.Width
-	if w < 10 {
-		w = 10
+	if w < 1 {
+		w = 1
 	}
 	var b strings.Builder
 	for i, l := range m.lines {
@@ -682,7 +825,7 @@ func (m *tuiModel) View() string {
 		th = "working…"
 	}
 	barText := ansi.Truncate(" agent · tui   "+th, m.width, "…")
-	topRows, statusRows := m.chromeRows(m.inputHeight())
+	topRows, statusRows := m.chromeRows(m.input.Height())
 	bar := stBar.Width(m.width).Render(barText)
 
 	// main + rail
@@ -708,6 +851,11 @@ func (m *tuiModel) View() string {
 	if m.vp.Height > 0 {
 		rows = append(rows, body)
 	}
+	inRows := m.input.Height()
+	if inRows < 1 {
+		inRows = 1
+	}
+	in = lipgloss.NewStyle().Height(inRows).MaxHeight(inRows).Render(in)
 	if statusRows > 0 {
 		rows = append(rows, in, status)
 	} else {
@@ -732,9 +880,7 @@ func (m *tuiModel) renderRail(w int) string {
 				box = "[x]"
 			}
 			line := box + " " + t.Text
-			if len(line) > w-1 {
-				line = line[:w-1]
-			}
+			line = ansi.Truncate(line, max(1, w-1), "…")
 			b.WriteString(stRail.Render(line) + "\n")
 		}
 	}

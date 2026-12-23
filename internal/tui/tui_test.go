@@ -221,11 +221,30 @@ func TestTUIBrowserPromptStartsTurn(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("first browser prompt did not start a turn")
 	}
-	// A browser prompt while busy is ignored (no crash, no double-run).
+	// A browser prompt while busy is queued and starts after the active turn.
 	updated2, _ := nm.Update(browserPromptMsg{text: "second while busy"})
 	nm2 := updated2.(*tuiModel)
 	if !nm2.busy {
 		t.Fatal("should still be busy")
+	}
+	if len(nm2.browserQueued) != 1 || nm2.browserQueued[0] != "second while busy" {
+		t.Fatalf("busy browser prompt should be queued, got %v", nm2.browserQueued)
+	}
+	updated3, _ := nm2.Update(turnDoneMsg{})
+	nm3 := updated3.(*tuiModel)
+	select {
+	case got := <-submitted:
+		if got != "second while busy" {
+			t.Fatalf("queued submit got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued browser prompt did not start after the turn completed")
+	}
+	if !nm3.busy {
+		t.Fatal("queued browser prompt should start a new turn")
+	}
+	if len(nm3.browserQueued) != 0 {
+		t.Fatalf("queue should be empty after draining, got %v", nm3.browserQueued)
 	}
 }
 
