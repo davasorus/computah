@@ -9,7 +9,9 @@
 //
 //	go test ./...        exact command
 //	go test *            prefix "go test "
-//	@go run ./cmd/app    legacy exact rule (explicit migration marker)
+//	@make build          exact command beginning with a literal "@"
+//	@#note               exact command beginning with a literal "#"
+//	@echo done*          exact command ending with a literal "*"
 //
 // Blank lines, "#" comments, duplicate rules, and invalid rules are ignored.
 // Writes use an atomic replace so a concurrent reader never sees a partial
@@ -43,11 +45,25 @@ func (r allowRule) String() string {
 	body := r.Value
 	if r.Kind == allowKindPrefix {
 		body += "*"
+	} else if exactNeedsLiteralMarker(body) {
+		// Keep exact values that look like rule syntax stable when the
+		// line is read back.
+		body = "@" + body
 	}
 	if r.Scope != "" {
 		body += "\t" + r.Scope
 	}
 	return body
+}
+
+// exactNeedsLiteralMarker reports whether an exact value needs the "@"
+// literal marker to round-trip through the line format. A leading "@" would
+// be consumed as that marker, a leading "#" starts a comment, and a
+// trailing "*" becomes a prefix marker.
+func exactNeedsLiteralMarker(value string) bool {
+	return strings.HasPrefix(value, "@") ||
+		strings.HasPrefix(value, "#") ||
+		strings.HasSuffix(value, "*")
 }
 
 // describe returns the durable rule text shown in approval prompts.
@@ -67,9 +83,12 @@ func normalizeCommand(s string) string {
 }
 
 // parseAllowRule parses one allowlist entry. A trailing "*" creates a prefix
-// rule; "@" marks an already-explicit command; everything else is exact.
+// rule; everything else is exact. A leading "@" marks a literal exact value
+// so rule-like text (a trailing "*", a leading "@" or "#") round-trips.
 // Prefix rules must be provably safe at parse time so a hand-edited file can
-// not bypass the /allow restriction on broad command prefixes.
+// not bypass the /allow restriction on broad command prefixes. Exact rules
+// may contain shell syntax: an exact rule authorizes only the complete
+// command the user approved.
 func parseAllowRule(line string) (allowRule, error) {
 	line = strings.TrimSpace(line)
 	if line == "" || strings.HasPrefix(line, "#") {
@@ -80,27 +99,32 @@ func parseAllowRule(line string) (allowRule, error) {
 		line = strings.TrimSpace(parts[0])
 		scope = strings.TrimSpace(parts[1])
 	}
-	explicit := strings.HasPrefix(line, "@")
-	line = strings.TrimSpace(strings.TrimPrefix(line, "@"))
+	if strings.HasPrefix(line, "@") {
+		value := normalizeCommand(strings.TrimSpace(line[1:]))
+		if value == "" {
+			return allowRule{}, fmt.Errorf("empty rule")
+		}
+		return allowRule{Kind: allowKindExact, Value: value, Scope: scope}, nil
+	}
 	prefix := strings.HasSuffix(line, "*")
 	line = strings.TrimSpace(strings.TrimSuffix(line, "*"))
 	line = normalizeCommand(line)
 	if line == "" {
 		return allowRule{}, fmt.Errorf("empty rule")
 	}
+	if !prefix {
+		// Exact rules are literal command strings. They cannot authorize a
+		// different command, so shell operators and globs are safe here.
+		return allowRule{Kind: allowKindExact, Value: line, Scope: scope}, nil
+	}
+	if len(line) < 2 {
+		return allowRule{}, fmt.Errorf("prefix is too short")
+	}
 	if strings.ContainsAny(line, ";|`<>\n$(&") || strings.Contains(line, "*") {
 		return allowRule{}, fmt.Errorf("rule contains shell metacharacters")
 	}
-	if prefix && len(line) < 2 {
-		return allowRule{}, fmt.Errorf("prefix is too short")
-	}
-	kind := allowKindExact
-	if prefix {
-		kind = allowKindPrefix
-	}
-	_ = explicit // accepted for compatibility; exact is the default.
-	rule := allowRule{Kind: kind, Value: line, Scope: scope}
-	if prefix && !allowRuleSafe(rule) {
+	rule := allowRule{Kind: allowKindPrefix, Value: line, Scope: scope}
+	if !allowRuleSafe(rule) {
 		return allowRule{}, fmt.Errorf("prefix rule is not on the safe command list")
 	}
 	return rule, nil
@@ -287,14 +311,19 @@ func appendAllowRule(rule allowRule) string {
 }
 
 // appendExactAllow stores a rule for one exact normalized command and the
-// working directory it was approved in.
+// working directory it was approved in. It does not parse /allow syntax:
+// the complete command string is literal, including shell operators, globs,
+// a trailing "*", or a leading "@".
 func appendExactAllow(cmd, dir string) string {
-	rule, err := parseAllowRule(normalizeCommand(cmd))
-	if err != nil {
-		return "cannot add allow rule: " + err.Error()
+	value := normalizeCommand(cmd)
+	if value == "" {
+		return "cannot add allow rule: empty command"
 	}
-	rule.Kind = allowKindExact
-	rule.Scope = canonicalScope(dir)
+	rule := allowRule{
+		Kind:  allowKindExact,
+		Value: value,
+		Scope: canonicalScope(dir),
+	}
 	return appendAllowRule(rule)
 }
 
@@ -330,4 +359,23 @@ func userAllowMatchIn(cmd, dir string) (allowRule, bool) {
 		}
 	}
 	return allowRule{}, false
+}
+
+// userAllowAutoApproveIn applies a saved user rule to a command. An exact
+// rule is the complete command the user approved, so shell syntax in it is
+// intentional and must not disqualify the match. A prefix rule only names a
+// command family, so shell chaining, substitution, and redirection still
+// disqualify the candidate as a defense-in-depth check.
+func userAllowAutoApproveIn(cmd, dir string) (allowRule, bool) {
+	rule, ok := userAllowMatchIn(cmd, dir)
+	if !ok {
+		return allowRule{}, false
+	}
+	if rule.Kind == allowKindExact {
+		return rule, true
+	}
+	if strings.ContainsAny(cmd, ";|`<>\n$(&") {
+		return allowRule{}, false
+	}
+	return rule, true
 }

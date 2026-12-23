@@ -321,13 +321,7 @@ func autoApprovedIn(cmd, dir string) bool {
 	if builtinAutoApproved(cmd) {
 		return true
 	}
-	// Structural disqualifiers apply to user rules too: shell expansion
-	// ($IFS/${}/$()), subshells, chaining, redirection, and backgrounding all
-	// disqualify a command from riding the allowlist silently.
-	if strings.ContainsAny(cmd, ";|`<>\n$(&") {
-		return false
-	}
-	_, ok := userAllowMatchIn(cmd, dir)
+	_, ok := userAllowAutoApproveIn(cmd, dir)
 	return ok
 }
 
@@ -1246,7 +1240,7 @@ func (s *Sandbox) toolRunCommand(a toolArgs) string {
 	// Read-only commands on the allowlist run without the prompt.
 	if builtinAutoApproved(cmdStr) {
 		emitLineC(cDim, fmt.Sprintf("  $ %s (auto-approved: read-only)", core.LogSafe(cmdStr)))
-	} else if rule, ok := userAllowMatchIn(cmdStr, s.Root); ok {
+	} else if rule, ok := userAllowAutoApproveIn(cmdStr, s.Root); ok {
 		emitLineC(cDim, fmt.Sprintf("  $ %s (auto-approved: allow rule %s)", core.LogSafe(cmdStr), core.LogSafe(rule.String())))
 	} else if assumeYes {
 		emitLineC(cDim, fmt.Sprintf("  $ %s (auto-approved: -yes)", core.LogSafe(cmdStr)))
