@@ -3,13 +3,14 @@ name: prepare-release
 # STANDARD release-tagging workflow (shared shape across davasorus repos:
 # computah, engram, gitmate). Runs automatically on every push to `live`,
 # and can also run manually (Actions tab -> prepare-release -> Run workflow)
-# to force a specific version.
+# to preview a release or force a specific version.
 #
 # In automatic mode, svu (github.com/caarlos0/svu) inspects Conventional
 # Commits since the last tag to decide whether a release is warranted and,
 # if so, the next version: feat -> minor, fix -> patch, "!"/BREAKING CHANGE
-# -> major, anything else -> no bump. If there is nothing release-worthy,
-# the workflow exits quietly (see the `propose` job).
+# -> major, anything else -> no bump. The job summary records the reason for
+# both bumps and no-op runs so a missing or incorrect commit prefix is easy
+# to diagnose.
 #
 # Before the tag is created, the `verify-checks` job confirms that CI and
 # CodeQL passed on the exact commit that will receive the tag. The `gate`
@@ -34,6 +35,11 @@ on:
       version:
         description: "Version override, no leading v (e.g. 0.2.0). Leave blank to auto-compute from Conventional Commits."
         required: false
+      dry_run:
+        description: "Report the proposed version without verification, approval, or tagging."
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -51,6 +57,8 @@ jobs:
       skip: ${{ steps.next.outputs.skip }}
       tag: ${{ steps.next.outputs.tag }}
       sha: ${{ steps.next.outputs.sha }}
+      bump: ${{ steps.next.outputs.bump }}
+      reason: ${{ steps.next.outputs.reason }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -70,30 +78,90 @@ jobs:
 
       - name: compute next version
         id: next
+        env:
+          VERSION_OVERRIDE: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
-          if [[ -n "${{ inputs.version }}" ]]; then
-            v="${{ inputs.version }}"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+          if [[ -n "$VERSION_OVERRIDE" ]]; then
+            v="$VERSION_OVERRIDE"
             [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not semver: $v" >&2; exit 1; }
             tag="v${v}"
-          else
-            current="$(svu current)"
-            tag="$(svu next)"
-            if [[ "$tag" == "$current" ]]; then
-              echo "no release-worthy commits since ${current} — nothing to do"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
+            if git rev-parse "$tag" >/dev/null 2>&1; then
+              echo "tag $tag already exists" >&2
+              exit 1
             fi
+            current="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || echo none)"
+            bump=manual
+            reason="manual version override: ${current} -> ${tag}"
+            skip=false
+            if [[ "$DRY_RUN" == "true" ]]; then
+              skip=true
+              reason="${reason}; dry run"
+            fi
+            {
+              echo "skip=${skip}"
+              echo "tag=${tag}"
+              echo "bump=${bump}"
+              echo "reason=${reason}"
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "### Release proposal: ${tag} (${bump})"
+              echo ""
+              echo "- Commit: ${sha}"
+              echo "- Current: ${current}"
+              echo "- Reason: ${reason}"
+              if [[ "$DRY_RUN" == "true" ]]; then
+                echo "- Mode: dry run; no tag created"
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
-          if git rev-parse "$tag" >/dev/null 2>&1; then
-            echo "tag $tag already exists" >&2
-            exit 1
+
+          args=()
+          if [[ "$DRY_RUN" == "true" ]]; then
+            args+=(--dry-run)
           fi
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-          echo "### Proposed release: ${tag} at ${sha}" >> "$GITHUB_STEP_SUMMARY"
+          while IFS='=' read -r key value; do
+            printf -v "$key" '%s' "$value"
+          done < <(bash scripts/next-release.sh "${args[@]}")
+
+          if [[ "$skip" == "true" ]]; then
+            echo "::warning title=No release::${reason}"
+            {
+              echo "### No release proposal"
+              echo ""
+              echo "- Commit: ${sha}"
+              echo "- Current: ${current}"
+              echo "- Next: ${next}"
+              echo "- Reason: ${reason}"
+              if [[ "$dry_run" == "1" ]]; then
+                echo "- Mode: dry run; no tag created"
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=Proposed ${bump} release ${next}::${reason}"
+            {
+              echo "skip=false"
+              echo "tag=${next}"
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "### Proposed release: ${next} (${bump})"
+              echo ""
+              echo "- Commit: ${sha}"
+              echo "- Current: ${current}"
+              echo "- Reason: ${reason}"
+              if [[ "$dry_run" == "1" ]]; then
+                echo "- Mode: dry run; no tag created"
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "bump=${bump}" >> "$GITHUB_OUTPUT"
+          echo "reason=${reason}" >> "$GITHUB_OUTPUT"
 
   # ---- VERIFY: the exact release commit must pass CI and CodeQL first. ----
   verify-checks:
@@ -121,7 +189,11 @@ jobs:
     runs-on: ubuntu-latest
     environment: release # required reviewer here -> pauses for approval
     steps:
-      - run: echo "Approved. Proceeding to tag ${{ needs.propose.outputs.tag }} at ${{ needs.propose.outputs.sha }}."
+      - name: show approval context
+        run: |
+          echo "Proposed: ${{ needs.propose.outputs.tag }} (${{ needs.propose.outputs.bump }})"
+          echo "Reason: ${{ needs.propose.outputs.reason }}"
+          echo "Approved. Proceeding to tag ${{ needs.propose.outputs.tag }} at ${{ needs.propose.outputs.sha }}."
 
   # ---- TAG: only after verification and approval. Pushing the tag triggers the `release` workflow. ----
   tag:

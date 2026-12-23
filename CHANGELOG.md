@@ -13,12 +13,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   floors, and job timeouts.
 - Release verification that requires CI and CodeQL success on the exact
   release commit before the manual approval gate.
+- Release proposals report the bump type, the commits that caused it, and an
+  explicit no-release reason.
+- A `dry_run` input for `prepare-release` previews a release without approval
+  or tagging.
+- A PR-title check enforces Conventional Commit prefixes so squash merges
+  produce release-worthy commits.
 - SBOM archives and build provenance attestations for release artifacts.
 - `make doctor` target that reports stale worktrees and backup files.
 
 ### Changed
 - Pinned svu v3.4.4 and GoReleaser v2.20.7. Removed release-time `go mod tidy`.
 - Release binaries use `-trimpath`.
+- Release changelogs use short SHAs and anchored Conventional Commit group
+  patterns.
+
+### Fixed
+- Release proposals no longer use full commit SHAs in generated notes and no
+  longer misclassify commits that mention a release type in their subject.
 
 ## [0.7.0] - 2026-12-23
 
