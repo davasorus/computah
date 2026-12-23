@@ -18,7 +18,8 @@ jobs:
           TITLE: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
-          if [[ "$TITLE" =~ ^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([^)]+\))?!?:\ .+ ]]; then
+          pattern='^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([^)]+\))?!?: .+'
+          if [[ "$TITLE" =~ $pattern ]]; then
             echo "valid Conventional Commit title: $TITLE"
           else
             echo "::error title=Invalid pull request title::Use a Conventional Commit title: type(scope): description"
