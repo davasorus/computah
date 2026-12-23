@@ -56,7 +56,10 @@ func TestMCPHTTPTransport(t *testing.T) {
 	ts := httptest.NewServer(authWrap)
 	defer ts.Close()
 
-	s, n, err := startMCPServer("vault", MCPServerConfig{URL: ts.URL, Token: "tok", NoPrefix: true, Prefer: true})
+	s, n, err := startMCPServer("vault", MCPServerConfig{
+		URL: ts.URL, Token: "tok", NoPrefix: true, Prefer: true,
+		AutoApproveTools: []string{"vault_patch"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

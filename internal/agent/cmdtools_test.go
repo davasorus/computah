@@ -32,18 +32,17 @@ func TestCommandToolReadOnlyRuns(t *testing.T) {
 		ReadOnly:    true,
 	})
 	trustRepoTools(t, root)
+	commandToolReadOnlyNames = []string{"svc_status"}
+	commandToolAutoApproveNames = []string{"svc_status"}
 	loadCommandTools(root)
 
 	if _, ok := toolByName["svc_status"]; !ok {
 		t.Fatal("read-only command tool must register")
 	}
-	if readOnlyTools["svc_status"] {
-		t.Fatal("repository manifest must not self-grant read-only privilege")
+	if !readOnlyTools["svc_status"] {
+		t.Fatal("explicit read_only_tools config must classify the tool as read-only")
 	}
 	sb := &Sandbox{Root: root}
-	oldYes := assumeYes
-	assumeYes = true
-	t.Cleanup(func() { assumeYes = oldYes })
 	out := sb.Execute("svc_status", map[string]any{"service": "cad"})
 	if !strings.Contains(out, "cad") {
 		t.Fatalf("tool must pass --service through: %q", out)
@@ -66,6 +65,7 @@ func TestCommandToolStdinJSON(t *testing.T) {
 		ReadOnly:   true,
 	})
 	trustRepoTools(t, root)
+	commandToolAutoApproveNames = []string{"echo_json"}
 	loadCommandTools(root)
 	sb := &Sandbox{Root: root}
 	out := sb.Execute("echo_json", map[string]any{"x": "hello"})
@@ -89,11 +89,23 @@ func isolateToolRegistry(t *testing.T) {
 	for k, v := range readOnlyTools {
 		oldReadOnly[k] = v
 	}
+	oldAutoApproved := make(map[string]bool, len(autoApprovedCommandTools))
+	for k, v := range autoApprovedCommandTools {
+		oldAutoApproved[k] = v
+	}
+	oldReadOnlyNames := append([]string(nil), commandToolReadOnlyNames...)
+	oldAutoApproveNames := append([]string(nil), commandToolAutoApproveNames...)
+	commandToolReadOnlyNames = nil
+	commandToolAutoApproveNames = nil
+	autoApprovedCommandTools = map[string]bool{}
 	t.Cleanup(func() {
 		registry = oldRegistry
 		toolByName = oldByName
 		tools = oldTools
 		readOnlyTools = oldReadOnly
+		autoApprovedCommandTools = oldAutoApproved
+		commandToolReadOnlyNames = oldReadOnlyNames
+		commandToolAutoApproveNames = oldAutoApproveNames
 	})
 }
 

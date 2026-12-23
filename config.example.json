@@ -36,6 +36,10 @@
   "no_checkpoints": false,
   "verify_command": "go build ./... && go test ./...",
 
+  "// command tool policy": "manifest read_only is ignored; opt in by tool name",
+  "read_only_tools": [],
+  "auto_approve_tools": [],
+
   "// code search": "embedding model id enables the code_search tool (semantic search over this workdir's source)",
   "embed_model": "",
 
@@ -58,7 +62,9 @@
       "url": "http://localhost:8088/mcp/",
       "no_prefix": true,
       "prefer": true,
-      "prefer_hint": "Use engram for durable memory: recall past decisions, runbooks, and context, and record significant conclusions."
+      "prefer_hint": "Use engram for durable memory: recall past decisions, runbooks, and context, and record significant conclusions.",
+      "read_only_tools": ["mem_search", "mem_read", "mem_list", "mem_links"],
+      "auto_approve_tools": ["mem_search", "mem_read", "mem_list", "mem_links"]
     },
     "remote-example": {
       "url": "https://mcp.example.com/sse",

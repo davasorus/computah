@@ -300,55 +300,6 @@ var autoApprovedExact = []string{
 	"ls", "pwd", "tree", "df", "du",
 }
 
-// allowFile is the user-extensible allowlist: one command prefix per line,
-// '#' for comments. It is re-read on EVERY approval check, so edits from
-// another terminal (or via the /allow command) apply immediately, mid-session.
-func allowFile() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(home, ".agent", "allow.txt")
-}
-
-func userAllowPrefixes() []string {
-	path := allowFile()
-	if path == "" {
-		return nil
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" && !strings.HasPrefix(line, "#") {
-			out = append(out, line)
-		}
-	}
-	return out
-}
-
-// appendAllow adds a prefix to the user allowlist file; effective on the
-// very next approval check. Returns an error message or "".
-func appendAllow(prefix string) string {
-	path := allowFile()
-	if path == "" {
-		return "cannot locate home directory; allowlist file unavailable"
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err.Error()
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err.Error()
-	}
-	defer func() { _ = f.Close() }()
-	_, _ = fmt.Fprintln(f, prefix)
-	return ""
-}
-
 // autoApproved reports whether cmd may run without confirmation. Any shell
 // chaining or substitution disqualifies it — "git status && rm -rf /" must
 // not ride the allowlist.
@@ -360,21 +311,24 @@ func appendAllow(prefix string) string {
 // must use builtinAutoApproved: a user who allowlisted "go " has approved
 // "go run . migrate" for CONVENIENCE, not declared it free of side effects.
 func autoApproved(cmd string) bool {
+	return autoApprovedIn(cmd, curRoot)
+}
+
+// autoApprovedIn reports whether cmd runs without a prompt in dir. Built-in
+// read-only rules are not directory-scoped. User rules are exact by default;
+// a rule written with a trailing "*" authorizes only the stated prefix.
+func autoApprovedIn(cmd, dir string) bool {
 	if builtinAutoApproved(cmd) {
 		return true
 	}
-	// Structural disqualifiers apply to user prefixes too: shell expansion
+	// Structural disqualifiers apply to user rules too: shell expansion
 	// ($IFS/${}/$()), subshells, chaining, redirection, and backgrounding all
 	// disqualify a command from riding the allowlist silently.
 	if strings.ContainsAny(cmd, ";|`<>\n$(&") {
 		return false
 	}
-	for _, p := range userAllowPrefixes() {
-		if strings.HasPrefix(cmd, p) {
-			return true
-		}
-	}
-	return false
+	_, ok := userAllowMatchIn(cmd, dir)
+	return ok
 }
 
 // builtinAutoApproved is the read-only ruleset only — no user allowlist.
@@ -431,6 +385,12 @@ func builtinAutoApproved(cmd string) bool {
 			continue // git uses the option-aware check below
 		}
 		if cmd == p || strings.HasPrefix(cmd, p) {
+			// "file" and "tree" accept options that write output or
+			// compile data. Revalidate the complete candidate.
+			first := strings.Fields(cmd)[0]
+			if first == "file" || first == "tree" {
+				return safeReadOnlyCommand(cmd)
+			}
 			return true
 		}
 	}
@@ -1286,23 +1246,25 @@ func (s *Sandbox) toolRunCommand(a toolArgs) string {
 	// Read-only commands on the allowlist run without the prompt.
 	if builtinAutoApproved(cmdStr) {
 		emitLineC(cDim, fmt.Sprintf("  $ %s (auto-approved: read-only)", core.LogSafe(cmdStr)))
-	} else if autoApproved(cmdStr) {
-		emitLineC(cDim, fmt.Sprintf("  $ %s (auto-approved: on your allowlist)", core.LogSafe(cmdStr)))
+	} else if rule, ok := userAllowMatchIn(cmdStr, s.Root); ok {
+		emitLineC(cDim, fmt.Sprintf("  $ %s (auto-approved: allow rule %s)", core.LogSafe(cmdStr), core.LogSafe(rule.String())))
 	} else if assumeYes {
 		emitLineC(cDim, fmt.Sprintf("  $ %s (auto-approved: -yes)", core.LogSafe(cmdStr)))
 	} else {
 		tok := strings.Fields(cmdStr)[0]
+		exactRule := normalizeCommand(cmdStr)
 		emitLineC(cCyan, "  $ "+core.LogSafe(cmdStr))
 		notifyApproval("run: " + cmdStr)
-		prompt := fmt.Sprintf("    run this in %s? [y/N/a=always allow %q] ", s.Root, tok)
+		prompt := fmt.Sprintf("    run this in %s? [y/N/a=always allow the exact command %q in %s] ", s.Root, exactRule, s.Root)
 		switch approvals.request(prompt, tok) {
 		case approveOnce:
 			// approved for this run only
 		case approveAlways:
-			if msg := appendAllow(tok + " "); msg != "" {
+			if msg := appendExactAllow(cmdStr, s.Root); msg != "" {
 				emitLine("    (allowlist error: " + msg + " — running once anyway)")
 			} else {
-				emitLine(fmt.Sprintf("    (added %q to the allowlist — future %s commands run without asking)", tok+" ", tok))
+				rule := allowRule{Kind: allowKindExact, Value: exactRule, Scope: canonicalScope(s.Root)}
+				emitLine(fmt.Sprintf("    (added allow rule %s — use %s to list or revoke)", rule.describe(), "/allow"))
 			}
 		default:
 			emitLine("    (declined)")

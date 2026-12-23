@@ -39,6 +39,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/davasorus/computah/internal/core"
 )
 
 type MCPServerConfig struct {
@@ -53,6 +55,15 @@ type MCPServerConfig struct {
 	Insecure bool              `json:"insecure,omitempty"`  // skip TLS verify (self-signed loopback certs)
 	NoPrefix bool              `json:"no_prefix,omitempty"` // register tools under their own names
 	Prefer   bool              `json:"prefer,omitempty"`    // steer the model to this server in the system prompt
+	// Tool policy is explicit. Server-provided annotations are hints and are
+	// never trusted. ReadOnly classifies all tools as read-only and skips
+	// their prompts. AutoApprove skips prompts without granting read-only or
+	// plan-mode access.
+	ReadOnly         bool     `json:"read_only,omitempty"`
+	AutoApprove      bool     `json:"auto_approve,omitempty"`
+	ReadOnlyTools    []string `json:"read_only_tools,omitempty"`
+	AutoApproveTools []string `json:"auto_approve_tools,omitempty"`
+	DisabledTools    []string `json:"disabled_tools,omitempty"`
 	// PreferHint overrides the default (notes-server) steering text used when
 	// Prefer is set, so a non-notes server (e.g. a code sandbox) can describe
 	// how the model should use it. Empty = the default knowledge/notes wording.
@@ -166,6 +177,30 @@ func effectivePort(u *url.URL) string {
 		return "443"
 	}
 	return "80"
+}
+
+func toolNameListed(list []string, names ...string) bool {
+	for _, name := range names {
+		for _, candidate := range list {
+			if name == candidate {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mcpToolPolicy returns whether a server tool may be called, whether it is
+// explicitly classified read-only, and whether it was explicitly approved
+// without a prompt. Server annotations are deliberately not consulted:
+// they are untrusted hints.
+func mcpToolPolicy(cfg MCPServerConfig, remoteName, localName string) (bool, bool, bool) {
+	if toolNameListed(cfg.DisabledTools, remoteName, localName) {
+		return false, false, false
+	}
+	readOnly := cfg.ReadOnly || toolNameListed(cfg.ReadOnlyTools, remoteName, localName)
+	autoApprove := cfg.AutoApprove || toolNameListed(cfg.AutoApproveTools, remoteName, localName)
+	return true, readOnly, autoApprove
 }
 
 // startMCPServers launches every configured server, registers its tools, and
@@ -286,15 +321,33 @@ func startMCPServer(name string, cfg MCPServerConfig) (*mcpServer, int, error) {
 		if desc == "" {
 			desc = "MCP tool " + mcpTool + " from server " + name + "."
 		}
+		allowed, readOnly, autoApprove := mcpToolPolicy(cfg, mcpTool, local)
+		if !allowed {
+			continue
+		}
+		remoteName := mcpTool
+		localName := local
+		serverName := name
 		schema := toSchemaMap(t.InputSchema)
 		registerTools(Tool{
 			Name:      local,
 			Desc:      desc,
 			RawSchema: schema,
 			Handler: func(s *Sandbox, a toolArgs) string {
-				return srv.callTool(mcpTool, map[string]any(a))
+				if !autoApprove && !assumeYes {
+					detail := fmt.Sprintf("MCP tool %s from server %s", remoteName, serverName)
+					emitLineC(cCyan, "  ⚙ "+core.LogSafe(localName)+": "+core.LogSafe(detail))
+					notifyApproval("MCP tool: " + localName)
+					if approvals.request("    call this MCP tool? [y/N] ", localName) == approveDeny {
+						return "User declined to call the MCP tool " + localName + "."
+					}
+				}
+				return srv.callTool(remoteName, map[string]any(a))
 			},
 		})
+		if readOnly {
+			readOnlyTools[local] = true
+		}
 	}
 	return srv, len(res.Tools), nil
 }
