@@ -27,10 +27,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Release binaries use `-trimpath`.
 - Release changelogs use short SHAs and anchored Conventional Commit group
   patterns.
+- **Breaking:** MCP and command tools require approval unless config names
+  them in `auto_approve_tools`.
+- **Breaking:** `allow.txt` entries match one exact command by default. Add a
+  trailing `*` for a prefix rule. Rules created by interactive approval are
+  scoped to the approved working directory.
+- MCP server annotations and command-tool manifest `read_only` fields no
+  longer grant privileges. Use `read_only_tools` for plan-mode access and
+  `auto_approve_tools` to skip prompts.
 
 ### Fixed
 - Release proposals no longer use full commit SHAs in generated notes and no
   longer misclassify commits that mention a release type in their subject.
+- Unsafe prefix rules no longer auto-approve `rg --pre`, `rg --hostname-bin`,
+  `tree -o`, or `file` options that load magic files.
+- Repository command tools require explicit trust. Manifest changes revoke
+  that trust.
 
 ## [0.7.0] - 2026-12-23
 

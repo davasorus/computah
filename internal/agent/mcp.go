@@ -334,7 +334,7 @@ func startMCPServer(name string, cfg MCPServerConfig) (*mcpServer, int, error) {
 			Desc:      desc,
 			RawSchema: schema,
 			Handler: func(s *Sandbox, a toolArgs) string {
-				if !autoApprove && !readOnly && !assumeYes {
+				if !autoApprove && !assumeYes {
 					detail := fmt.Sprintf("MCP tool %s from server %s", remoteName, serverName)
 					emitLineC(cCyan, "  ⚙ "+core.LogSafe(localName)+": "+core.LogSafe(detail))
 					notifyApproval("MCP tool: " + localName)

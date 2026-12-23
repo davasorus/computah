@@ -111,6 +111,8 @@ drops anything. `set` rejects unknown keys, so a typo can't corrupt the file.
 | `protected` | built-in list | extra write-protected globs (e.g. `.env`, `secrets/*`) |
 | `verify_command` | — | command the agent can run to self-check (e.g. `go build ./... && go test ./...`) |
 | `no_checkpoints` | false | disable per-turn git snapshots |
+| `read_only_tools` | — | command tool names that are safe in plan mode |
+| `auto_approve_tools` | — | command tool names that skip prompts without read-only access |
 | `embed_model` | — | embedding model id → enables `code_search` (semantic code search) |
 | `notify_sec` | 10 | toast+bell for turns longer than this (0 = off) |
 | `hooks` | — | shell commands at lifecycle points (see below) |
@@ -128,6 +130,11 @@ computah trust-tools [workdir]
 Trust binds to the canonical repository path and the exact manifest contents.
 Run the command again after a manifest change. Personal tools in
 `~/.agent/tools` remain trusted.
+
+A manifest cannot grant itself read-only or prompt-free execution. Add the
+tool name to `read_only_tools` to allow it in plan mode. Add the tool name to
+`auto_approve_tools` to run it without a prompt. The two lists are independent:
+a read-only tool still needs `auto_approve_tools` to skip the prompt.
 
 ### Hooks
 
@@ -172,7 +179,23 @@ describe *how* it should use a non-notes server.
 
 Per-server keys: `command`/`args`/`env` (stdio) or `url`/`token`/`headers`/`insecure`
 (HTTP); `no_prefix` registers tools under their own names; `prefer` / `prefer_hint`
-control system-prompt steering.
+control system-prompt steering. Tool annotations from the server are not trusted.
+
+MCP tools require approval by default. Use `read_only_tools` for tools that are
+safe in plan mode. They still require approval unless you also add them to
+`auto_approve_tools`. Set `read_only` or `auto_approve` to true to apply either
+policy to all tools on a server. Use `disabled_tools` to prevent a tool from
+being registered:
+
+```json
+"mcp_servers": {
+  "engram": {
+    "url": "http://localhost:8088/mcp/",
+    "read_only_tools": ["mem_search", "mem_read"],
+    "auto_approve_tools": ["mem_search", "mem_read"]
+  }
+}
+```
 
 ## Memory
 

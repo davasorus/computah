@@ -190,6 +190,26 @@ func TestShrinkLeavesSmallResultsAlone(t *testing.T) {
 	}
 }
 
+func TestBuiltinAutoApprovedRejectsReadWriteOptions(t *testing.T) {
+	blocked := []string{
+		"tree -o /tmp/evil src",
+		"tree --output /tmp/evil src",
+		"file -C -m /tmp/magic",
+		"file -m /tmp/magic main.go",
+	}
+	for _, cmd := range blocked {
+		if builtinAutoApproved(cmd) {
+			t.Errorf("must not auto-approve %q", cmd)
+		}
+	}
+	allowed := []string{"tree src", "file main.go"}
+	for _, cmd := range allowed {
+		if !builtinAutoApproved(cmd) {
+			t.Errorf("must auto-approve %q", cmd)
+		}
+	}
+}
+
 func TestAutoApprovedCode(t *testing.T) {
 	// Isolate from the real user's ~/.agent/allow.txt: autoApproved consults
 	// userAllowPrefixes(), and without this the test's result depends on

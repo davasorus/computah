@@ -385,6 +385,12 @@ func builtinAutoApproved(cmd string) bool {
 			continue // git uses the option-aware check below
 		}
 		if cmd == p || strings.HasPrefix(cmd, p) {
+			// "file" and "tree" accept options that write output or
+			// compile data. Revalidate the complete candidate.
+			first := strings.Fields(cmd)[0]
+			if first == "file" || first == "tree" {
+				return safeReadOnlyCommand(cmd)
+			}
 			return true
 		}
 	}

@@ -120,7 +120,13 @@ func allowRuleMatches(rule allowRule, cmd, dir string) bool {
 	case allowKindExact:
 		return cmd == rule.Value
 	case allowKindPrefix:
-		return cmd == rule.Value || strings.HasPrefix(cmd, rule.Value+" ")
+		if cmd != rule.Value && !strings.HasPrefix(cmd, rule.Value+" ") {
+			return false
+		}
+		// The rule was safe when it was saved, but the candidate's
+		// trailing arguments also have to be safe. Otherwise "rg *"
+		// would auto-approve "rg --pre <program> pattern".
+		return safeReadOnlyCommand(cmd)
 	default:
 		return false
 	}
@@ -197,21 +203,70 @@ func writeAllowRules(rules []allowRule) string {
 	return ""
 }
 
-// allowRuleSafe reports whether a rule matches only commands whose
-// executable is on a conservative allowlist of non-mutating programs. The
-// caller has already rejected shell metacharacters. This is a floor, not a
-// sandbox: "git" is excluded because repository helpers can execute code.
+// allowRuleSafe reports whether a prefix rule names a conservative read-only
+// command family. Candidate arguments are checked again at match time because
+// an approved prefix must not make an unsafe trailing option auto-approvable.
 func allowRuleSafe(rule allowRule) bool {
-	fields := strings.Fields(rule.Value)
-	if len(fields) == 0 {
+	words, ok := splitShellWords(rule.Value)
+	if !ok || len(words) == 0 {
 		return false
 	}
-	switch fields[0] {
-	case "cat", "cut", "df", "diff", "du", "echo", "file", "grep", "head",
-		"id", "ls", "printf", "pwd", "rg", "stat", "tail", "tree", "uname",
-		"wc", "which", "whoami":
-		// Tree "-o" writes a file, so reject it even in a prefix rule.
-		return fields[0] != "tree" || !strings.Contains(rule.Value, "-o")
+	if len(words) > 1 && !safeReadOnlyCommand(rule.Value) {
+		return false
+	}
+	switch words[0] {
+	case "cat", "cut", "df", "du", "echo", "grep", "head", "id", "ls",
+		"printf", "pwd", "stat", "tail", "uname", "wc", "which", "whoami":
+		return true
+	case "file", "rg", "tree":
+		return true
+	default:
+		return false
+	}
+}
+
+// safeReadOnlyCommand reports whether command remains non-mutating when run
+// unattended. It applies to commands that are only read-only for some argv.
+func safeReadOnlyCommand(command string) bool {
+	words, ok := splitShellWords(command)
+	if !ok || len(words) == 0 {
+		return false
+	}
+	switch words[0] {
+	case "rg":
+		for _, arg := range words[1:] {
+			if arg == "--pre" || strings.HasPrefix(arg, "--pre=") ||
+				arg == "--hostname-bin" || strings.HasPrefix(arg, "--hostname-bin=") {
+				return false
+			}
+		}
+		return true
+	case "tree":
+		for _, arg := range words[1:] {
+			if arg == "-o" || arg == "--output" || strings.HasPrefix(arg, "--output=") ||
+				(strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.Contains(arg[1:], "o")) {
+				return false
+			}
+		}
+		return true
+	case "file":
+		for _, arg := range words[1:] {
+			if arg == "-C" || arg == "-c" || arg == "--compile" || arg == "-m" ||
+				arg == "--magic-file" || strings.HasPrefix(arg, "--magic-file=") {
+				return false
+			}
+		}
+		return true
+	case "which":
+		for _, arg := range words[1:] {
+			if arg == "-a" || arg == "--all" || arg == "--read-alias" || arg == "--read-functions" {
+				continue
+			}
+		}
+		return true
+	case "cat", "cut", "df", "du", "echo", "grep", "head", "id", "ls",
+		"printf", "pwd", "stat", "tail", "uname", "wc", "whoami":
+		return true
 	default:
 		return false
 	}

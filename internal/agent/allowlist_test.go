@@ -35,7 +35,11 @@ func TestAllowRuleDefaultsToExactAndScope(t *testing.T) {
 }
 
 func TestParseAllowRuleRejectsUnsafePrefixes(t *testing.T) {
-	blocked := []string{"go *", "git *", "tree * -o *", "*"}
+	blocked := []string{
+		"go *", "git *", "*",
+		"rg --pre *", "rg --hostname-bin *", "tree -o *",
+		"tree --output *", "file -C *", "file -m *",
+	}
 	for _, entry := range blocked {
 		if rule, err := parseAllowRule(entry); err == nil {
 			t.Errorf("parseAllowRule(%q) accepted %+v", entry, rule)
@@ -45,6 +49,48 @@ func TestParseAllowRuleRejectsUnsafePrefixes(t *testing.T) {
 	for _, entry := range allowed {
 		if _, err := parseAllowRule(entry); err != nil {
 			t.Errorf("parseAllowRule(%q): %v", entry, err)
+		}
+	}
+}
+
+func TestPrefixAllowRulesValidateTrailingOptions(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+	oldRoot := curRoot
+	curRoot = t.TempDir()
+	t.Cleanup(func() { curRoot = oldRoot })
+
+	dir := filepath.Join(home, ".agent")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rules := "rg *\ntree *\nfile *\n"
+	if err := os.WriteFile(filepath.Join(dir, "allow.txt"), []byte(rules), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		cmd  string
+		want bool
+	}{
+		{"rg pattern", true},
+		{"rg --hidden pattern", true},
+		{"rg --pre ./evil pattern", false},
+		{"rg --pre=./evil pattern", false},
+		{"rg --hostname-bin ./evil pattern", false},
+		{"tree src", true},
+		{"tree -a src", true},
+		{"tree -o /tmp/evil src", false},
+		{"tree --output /tmp/evil src", false},
+		{"tree --output=/tmp/evil src", false},
+		{"file main.go", true},
+		{"file -C -m /tmp/magic", false},
+		{"file -m /tmp/magic main.go", false},
+		{"file --compile -m /tmp/magic", false},
+	}
+	for _, tc := range cases {
+		if got := autoApprovedIn(tc.cmd, curRoot); got != tc.want {
+			t.Errorf("autoApprovedIn(%q) = %v, want %v", tc.cmd, got, tc.want)
 		}
 	}
 }
