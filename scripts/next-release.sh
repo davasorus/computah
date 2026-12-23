@@ -71,7 +71,9 @@ if [[ "$next" == "$current" ]]; then
 elif git rev-parse "$next" >/dev/null 2>&1; then
   echo "tag $next already exists" >&2
   exit 1
-elif [[ "$dry_run" -eq 1 ]]; then
+fi
+
+if [[ "$dry_run" -eq 1 ]]; then
   reason="${reason:+${reason}; }dry run"
 fi
 

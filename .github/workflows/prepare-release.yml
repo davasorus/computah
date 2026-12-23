@@ -59,6 +59,7 @@ jobs:
       sha: ${{ steps.next.outputs.sha }}
       bump: ${{ steps.next.outputs.bump }}
       reason: ${{ steps.next.outputs.reason }}
+      dry_run: ${{ steps.next.outputs.dry_run }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -98,8 +99,9 @@ jobs:
             bump=manual
             reason="manual version override: ${current} -> ${tag}"
             skip=false
+            dry_run=0
             if [[ "$DRY_RUN" == "true" ]]; then
-              skip=true
+              dry_run=1
               reason="${reason}; dry run"
             fi
             {
@@ -107,6 +109,7 @@ jobs:
               echo "tag=${tag}"
               echo "bump=${bump}"
               echo "reason=${reason}"
+              echo "dry_run=${dry_run}"
             } >> "$GITHUB_OUTPUT"
             {
               echo "### Release proposal: ${tag} (${bump})"
@@ -143,6 +146,7 @@ jobs:
               fi
             } >> "$GITHUB_STEP_SUMMARY"
             echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "dry_run=${dry_run}" >> "$GITHUB_OUTPUT"
           else
             echo "::notice title=Proposed ${bump} release ${next}::${reason}"
             {
@@ -159,6 +163,7 @@ jobs:
                 echo "- Mode: dry run; no tag created"
               fi
             } >> "$GITHUB_STEP_SUMMARY"
+            echo "dry_run=${dry_run}" >> "$GITHUB_OUTPUT"
           fi
           echo "bump=${bump}" >> "$GITHUB_OUTPUT"
           echo "reason=${reason}" >> "$GITHUB_OUTPUT"
@@ -166,7 +171,7 @@ jobs:
   # ---- VERIFY: the exact release commit must pass CI and CodeQL first. ----
   verify-checks:
     needs: propose
-    if: ${{ needs.propose.outputs.skip == 'false' }}
+    if: ${{ needs.propose.outputs.skip == 'false' && needs.propose.outputs.dry_run != '1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -185,7 +190,7 @@ jobs:
   # ---- GATE: a human reviews the proposal above and approves. Nothing tagged yet. ----
   gate:
     needs: [propose, verify-checks]
-    if: ${{ needs.propose.outputs.skip == 'false' }}
+    if: ${{ needs.propose.outputs.skip == 'false' && needs.propose.outputs.dry_run != '1' }}
     runs-on: ubuntu-latest
     environment: release # required reviewer here -> pauses for approval
     steps:
