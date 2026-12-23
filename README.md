@@ -230,5 +230,5 @@ dependency graph stays acyclic.
 
 ## Requirements
 
-- Go 1.26+
+- Go 1.27.5+
 - A local OpenAI-compatible server (LM Studio, etc.) reachable at `--url`
