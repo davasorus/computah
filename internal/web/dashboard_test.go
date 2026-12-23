@@ -79,44 +79,35 @@ func TestDashStateEndpoint(t *testing.T) {
 }
 
 func TestDashSSEStreamDeliversEmittedEvent(t *testing.T) {
-	// End-to-end: a core.Bus emit reaches the SSE HTTP response body.
-	// Fresh core.Bus + dashboard so we don't entangle the global subscribers.
+	// Exercise the production SSE handler, not a local copy. An event placed
+	// in the ring before the client connects must be delivered as the first
+	// SSE frame to the HTTP client.
 	localDash := &dashboard{clients: map[*dashClient]bool{}}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Mimic dashEventsHandler but against localDash.
-		flusher := w.(http.Flusher)
-		w.Header().Set("Content-Type", "text/event-stream")
-		c := localDash.addClient()
-		defer localDash.removeClient(c)
-		for {
-			select {
-			case <-r.Context().Done():
-				return
-			case e := <-c.ch:
-				data, _ := json.Marshal(map[string]any{"kind": e.Kind, "text": e.Text, "tool": e.Tool})
-				w.Write([]byte("event: " + string(e.Kind) + "\ndata: " + string(data) + "\n\n"))
-				flusher.Flush()
-				return // one event is enough for the test
-			}
-		}
-	}))
+	oldDash := dash
+	dash = localDash
+	t.Cleanup(func() { dash = oldDash })
+	localDash.OnEvent(core.Event{Kind: core.EvToolCall, Tool: "grep", Text: "pat"})
+
+	srv := httptest.NewServer(http.HandlerFunc(dashEventsHandler))
 	defer srv.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL, nil)
-	// Emit after a beat so the client is subscribed.
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		localDash.OnEvent(core.Event{Kind: core.EvToolCall, Tool: "grep", Text: "pat"})
-	}()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	req.Header.Set("Accept", "text/event-stream")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
 	defer resp.Body.Close()
+	if got := resp.Header.Get("Content-Type"); got != "text/event-stream" {
+		t.Fatalf("Content-Type = %q, want text/event-stream", got)
+	}
 	buf := make([]byte, 512)
-	n, _ := resp.Body.Read(buf)
+	n, err := resp.Body.Read(buf)
+	if err != nil {
+		t.Fatalf("read SSE frame: %v", err)
+	}
 	got := string(buf[:n])
 	if !strings.Contains(got, "event: tool_call") || !strings.Contains(got, "grep") {
 		t.Fatalf("SSE stream did not carry the emitted event: %q", got)

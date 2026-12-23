@@ -108,7 +108,7 @@ func (b *eventBus) Emit(e Event) {
 		e.Time = time.Now()
 	}
 	b.mu.RLock()
-	subs := b.subs
+	subs := append([]Subscriber(nil), b.subs...)
 	b.mu.RUnlock()
 	for _, s := range subs {
 		if s != nil {
