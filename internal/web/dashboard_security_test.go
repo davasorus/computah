@@ -37,10 +37,21 @@ func mutationRequest(t *testing.T, target, token string, body string) *http.Requ
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:54321"
-	req.Host = "computah.local"
+	req.Host = "127.0.0.1:7777"
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", "http://computah.local")
+	req.Header.Set("Origin", "http://127.0.0.1:7777")
 	req.Header.Set("X-CSRF-Token", generateCSRF())
+	if token != "" {
+		req.Header.Set("X-Dash-Token", token)
+	}
+	return req
+}
+
+func readRequest(t *testing.T, target, token string) *http.Request {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Host = "127.0.0.1:7777"
 	if token != "" {
 		req.Header.Set("X-Dash-Token", token)
 	}
@@ -64,15 +75,28 @@ func TestIsLoopback(t *testing.T) {
 	}
 }
 
-func TestDashboardLoopbackReadNeedsNoToken(t *testing.T) {
+func TestDashboardLoopbackReadRequiresToken(t *testing.T) {
 	withDashboardAuth(t, "secret-token", false)
 	h := dashboardHandler(testDashboardMux())
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.RemoteAddr = "127.0.0.1:12345"
+	req := readRequest(t, "/", "")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
-		t.Fatalf("loopback read = %d, want 200; body=%s", w.Code, w.Body.String())
+		t.Fatalf("loopback page without token = %d, want 200 token prompt; body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "Dashboard requires authentication") {
+		t.Fatal("unauthenticated page must show the token prompt")
+	}
+}
+
+func TestDashboardLoopbackReadAcceptsToken(t *testing.T) {
+	withDashboardAuth(t, "secret-token", false)
+	h := dashboardHandler(testDashboardMux())
+	req := readRequest(t, "/", "secret-token")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("loopback read with token = %d, want 200; body=%s", w.Code, w.Body.String())
 	}
 	if !strings.Contains(w.Body.String(), `name="dash-token" content="secret-token"`) {
 		t.Fatal("page must receive the per-session token for mutations")
@@ -82,22 +106,22 @@ func TestDashboardLoopbackReadNeedsNoToken(t *testing.T) {
 	}
 }
 
-func TestDashboardNonLoopbackReadRequiresToken(t *testing.T) {
+func TestDashboardAPIReadRequiresToken(t *testing.T) {
 	withDashboardAuth(t, "secret-token", false)
 	h := dashboardHandler(testDashboardMux())
-	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req := readRequest(t, "/api/state", "")
 	req.RemoteAddr = "192.168.1.20:12345"
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("non-loopback read without token = %d, want 401", w.Code)
+		t.Fatalf("API read without token = %d, want 401", w.Code)
 	}
 }
 
-func TestDashboardNonLoopbackAssetAcceptsToken(t *testing.T) {
+func TestDashboardAssetAcceptsToken(t *testing.T) {
 	withDashboardAuth(t, "secret-token", false)
 	h := dashboardHandler(testDashboardMux())
-	req := httptest.NewRequest(http.MethodGet, "/dashboard.js?token=secret-token", nil)
+	req := readRequest(t, "/dashboard.js", "secret-token")
 	req.RemoteAddr = "192.168.1.20:12345"
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
@@ -156,6 +180,56 @@ func TestDashboardMutationRejectsCrossOrigin(t *testing.T) {
 	}
 }
 
+func TestDashboardMutationRejectsForgedOrigin(t *testing.T) {
+	withDashboardAuth(t, "secret-token", true)
+	h := dashboardHandler(testDashboardMux())
+	req := mutationRequest(t, "/api/submit", "secret-token", `{"text":"hi"}`)
+	req.Header.Set("Origin", "http://127.0.0.1:7777.evil.example")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("forged origin = %d, want 403", w.Code)
+	}
+}
+
+func TestDashboardRejectsRebindingHost(t *testing.T) {
+	withDashboardAuth(t, "secret-token", false)
+	h := dashboardHandler(testDashboardMux())
+	req := readRequest(t, "/api/state", "secret-token")
+	req.Host = "attacker.example"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("rebinding Host = %d, want 403", w.Code)
+	}
+}
+
+func TestDashboardRejectsEmptyHost(t *testing.T) {
+	withDashboardAuth(t, "secret-token", false)
+	h := dashboardHandler(testDashboardMux())
+	req := readRequest(t, "/api/state", "secret-token")
+	req.Host = ""
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("empty Host = %d, want 403", w.Code)
+	}
+}
+
+func TestDashboardAcceptsLocalhostAndIPHosts(t *testing.T) {
+	withDashboardAuth(t, "secret-token", false)
+	h := dashboardHandler(testDashboardMux())
+	for _, host := range []string{"localhost:7777", "127.0.0.1:7777", "[::1]:7777", "192.168.1.5:7777"} {
+		req := readRequest(t, "/api/state", "secret-token")
+		req.Host = host
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("Host %q = %d, want 200", host, w.Code)
+		}
+	}
+}
+
 func TestDashboardMutationRejectsNonJSON(t *testing.T) {
 	withDashboardAuth(t, "secret-token", true)
 	h := dashboardHandler(testDashboardMux())
@@ -171,8 +245,7 @@ func TestDashboardMutationRejectsNonJSON(t *testing.T) {
 func TestDashboardMutationRejectsWrongMethod(t *testing.T) {
 	withDashboardAuth(t, "secret-token", true)
 	h := dashboardHandler(testDashboardMux())
-	req := httptest.NewRequest(http.MethodGet, "/api/submit", nil)
-	req.RemoteAddr = "127.0.0.1:12345"
+	req := readRequest(t, "/api/submit", "secret-token")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusMethodNotAllowed {
@@ -215,8 +288,7 @@ func TestDashboardMutationBodyIsBounded(t *testing.T) {
 func TestDashboardCSPForbidsInlineScript(t *testing.T) {
 	withDashboardAuth(t, "secret-token", false)
 	h := dashboardHandler(testDashboardMux())
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.RemoteAddr = "127.0.0.1:12345"
+	req := readRequest(t, "/", "")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	csp := w.Header().Get("Content-Security-Policy")

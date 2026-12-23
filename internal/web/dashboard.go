@@ -158,15 +158,12 @@ func isLoopback(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// checkToken verifies the dashboard token. A configured token is required for
-// every non-loopback client. Comparison is constant-time to avoid leaking the
-// token through timing. Returns an error string if auth fails.
-func checkToken(r *http.Request, required bool) string {
-	// Loopback clients may read without a token. Mutations always require one,
-	// including loopback requests: a malicious browser page can target localhost.
-	if !required && isLoopback(r.RemoteAddr) {
-		return ""
-	}
+// checkToken verifies the dashboard token. Every request requires it,
+// including loopback reads: a browser page on the same machine can issue
+// loopback requests, so the network location alone is not an authentication
+// boundary. Comparison is constant-time to avoid leaking the token through
+// timing. Returns an error string if auth fails.
+func checkToken(r *http.Request) string {
 	if dashToken == "" {
 		return "unauthorized"
 	}
@@ -180,22 +177,44 @@ func checkToken(r *http.Request, required bool) string {
 	return ""
 }
 
+// validRequestHost rejects DNS-rebinding requests. A hostile name can resolve
+// to 127.0.0.1, but browsers preserve that name in the Host header. Only an
+// explicit loopback name or an IP literal is accepted; arbitrary host names
+// are never valid for the dashboard.
+func validRequestHost(r *http.Request) bool {
+	host := r.Host
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else {
+		// Accept a bare IP or bracketed IPv6 literal without a port.
+		host = strings.TrimPrefix(host, "[")
+		host = strings.TrimSuffix(host, "]")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	return net.ParseIP(host) != nil
+}
+
 // validMutationOrigin rejects cross-site browser requests. Non-browser clients
-// (no Origin header) are allowed; browsers must send an origin whose host
-// matches the request Host.
+// (no Origin header) are allowed; their token and CSRF headers must still be
+// valid. Browsers must send an origin whose host matches the request Host.
 func validMutationOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true
 	}
 	u, err := url.Parse(origin)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
 		return false
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || !strings.EqualFold(u.Host, r.Host) {
+	if u.Scheme != "http" && u.Scheme != "https" {
 		return false
 	}
-	return true
+	return strings.EqualFold(u.Host, r.Host)
 }
 
 // checkCSRF verifies the CSRF token in the request header. Returns an error
@@ -229,6 +248,14 @@ func dashboardHandler(mux *http.ServeMux) http.Handler {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 
+		// Reject DNS-rebinding requests before any auth decision. A hostile
+		// hostname can resolve to loopback, but the browser still sends the
+		// attacker's hostname in Host.
+		if !validRequestHost(r) {
+			writeJSONError(w, http.StatusForbidden, "invalid host")
+			return
+		}
+
 		mutationPath := r.URL.Path == "/api/submit" || r.URL.Path == "/api/approve"
 		if mutationPath && r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
@@ -237,20 +264,10 @@ func dashboardHandler(mux *http.ServeMux) http.Handler {
 		}
 		mutation := mutationPath && r.Method == http.MethodPost
 
-		// Mutation endpoints always require the token, even on loopback.
-		if mutation {
-			if checkToken(r, true) != "" {
-				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-				return
-			}
-			if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(strings.ToLower(ct), "application/json") {
-				writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
-				return
-			}
-		}
-
-		// Read endpoints require the token only for non-loopback clients.
-		if checkToken(r, false) != "" {
+		// All dashboard requests require the token. Loopback is not an auth
+		// boundary: browser pages can target localhost, and Host/Origin checks
+		// alone cannot prove that a request came from the dashboard UI.
+		if checkToken(r) != "" {
 			if r.URL.Path == "/" {
 				// For the page itself, show a token prompt.
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -271,6 +288,10 @@ func dashboardHandler(mux *http.ServeMux) http.Handler {
 		}
 
 		if mutation {
+			if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(strings.ToLower(ct), "application/json") {
+				writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+				return
+			}
 			if !validMutationOrigin(r) {
 				writeJSONError(w, http.StatusForbidden, "cross-origin request rejected")
 				return
@@ -296,8 +317,9 @@ func StartDashboard(addr string) {
 	}
 
 	// Fail closed: a non-loopback listener requires an explicitly configured
-	// token. For loopback, generate a per-process token so mutations are still
-	// authenticated; the served page receives it automatically.
+	// token. For loopback, generate a per-process token so the dashboard is
+	// always authenticated; a local browser page cannot be trusted merely
+	// because it can reach loopback.
 	if !isLoopback(addr) && dashToken == "" {
 		core.EmitError("dashboard: refusing to bind non-loopback (" + addr + ") without -dash-token")
 		return
@@ -322,13 +344,11 @@ func StartDashboard(addr string) {
 	// Wrap the mux with auth and security headers.
 	//
 	// Policy:
-	//   - Read endpoints require the token only for non-loopback clients.
-	//   - Mutation endpoints (POST) require the token for EVERY client,
-	//     including loopback: a malicious page in the user's browser can issue
-	//     loopback requests. Loopback gets a per-process token from the served
-	//     page, so the browser can still submit while cross-site pages cannot.
-	//   - Every mutation also requires a valid CSRF token and a same-origin
-	//     Origin header, plus a bounded request body.
+	//   - Every request requires the dashboard token, including loopback reads.
+	//     A browser page on the same machine is not a trusted client.
+	//   - Host must be localhost or an IP literal, which blocks DNS rebinding.
+	//   - Mutations also require JSON, a valid CSRF token, a matching Origin
+	//     when the browser supplies one, and a bounded request body.
 	wrapped := dashboardHandler(mux)
 
 	srv := &http.Server{

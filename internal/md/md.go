@@ -139,7 +139,12 @@ func (m *Writer) handleLine(line string) {
 // list items don't overflow (the terminal would otherwise hard-wrap mid-word
 // or scroll horizontally). The bus gets the RAW line (the dashboard/TUI wrap
 // themselves). No-color mode stays byte-exact for pipes.
+//
+// Model output is untrusted terminal input. Strip any escape sequences the
+// model emitted before either rendering or storing it; otherwise a reply can
+// move the cursor, clear the screen, or write the clipboard with OSC 52.
 func (m *Writer) emitLine(line string) {
+	line = core.StripEscapes(line)
 	if m.useColor() {
 		_, _ = fmt.Fprintln(m.output(), WrapANSI(m.renderLine(line), core.TermWidth()))
 	} else {

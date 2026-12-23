@@ -444,32 +444,8 @@ func builtinAutoApproved(cmd string) bool {
 // worse, allow the diff write-option "git diff --output=<file>". Options after
 // "--" are paths, so they do not affect this check.
 func gitAutoApproved(cmd string) bool {
-	fields := strings.Fields(cmd)
-	if len(fields) < 2 || fields[0] != "git" {
-		return false
-	}
-	switch fields[1] {
-	case "status", "diff", "log", "show", "ls-files", "blame":
-	case "stash":
-		if len(fields) < 3 || fields[2] != "list" {
-			return false
-		}
-	default:
-		return false
-	}
-	for _, arg := range fields[2:] {
-		if arg == "--" {
-			break
-		}
-		switch {
-		case arg == "--output", strings.HasPrefix(arg, "--output="),
-			arg == "--ext-diff", arg == "--textconv":
-			// --output writes the diff/log to a file; the diff/textconv
-			// helpers can execute configured commands.
-			return false
-		}
-	}
-	return true
+	_, ok := parseGitReadArgv(cmd)
+	return ok
 }
 
 // ---------- Hooks ----------
@@ -1156,15 +1132,17 @@ func (s *Sandbox) toolTree(a toolArgs) string {
 
 func (s *Sandbox) toolFetchURL(a toolArgs) string {
 	raw := strings.TrimSpace(a.str("url"))
-	if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
-		return "ERROR: url must start with http:// or https://"
+	u, err := validateFetchURL(raw)
+	if err != nil {
+		return "ERROR: " + err.Error()
 	}
+	raw = u.String()
 	// Human in the loop: fetching hits the network, so always confirm
 	// (except in non-interactive -yes mode, where there's no one to ask).
 	if assumeYes {
-		emitLineC(cDim, "  🌐 "+raw+" (auto-approved: -yes)")
+		emitLineC(cDim, "  🌐 "+core.LogSafe(raw)+" (auto-approved: -yes)")
 	} else {
-		emitLineC(cCyan, "  🌐 "+raw)
+		emitLineC(cCyan, "  🌐 "+core.LogSafe(raw))
 		notifyApproval("fetch " + raw)
 		if approvals.request("    fetch this URL? [y/N] ", "fetch") == approveDeny {
 			emitLine("    (declined)")
@@ -1173,12 +1151,12 @@ func (s *Sandbox) toolFetchURL(a toolArgs) string {
 	}
 	ctx, cancel := operationContext(30 * time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", raw, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
 		return "ERROR: " + err.Error()
 	}
 	req.Header.Set("User-Agent", "agent-cli/1.0")
-	resp, err := httpClient.Do(req)
+	resp, err := fetchClient().Do(req)
 	if err != nil {
 		return "ERROR: " + err.Error()
 	}
@@ -1264,9 +1242,14 @@ func ExecShell(cmdStr, dir string, live bool) (string, int, error) {
 	const outputLimit = 100 * 1024
 	buf := newTailBuffer(outputLimit)
 	if live && outputIsTerminal() {
+		// Commands can be model-proposed and may run against hostile
+		// repositories. Stream through a filter that keeps SGR color but
+		// removes cursor movement, OSC clipboard writes, and other controls.
 		outputText("\033[2m") // whole stream dim; reset below
-		w := io.MultiWriter(buf, EngineWriter())
+		filtered := core.NewTermSafeWriter(EngineWriter())
+		w := io.MultiWriter(buf, filtered)
 		cmd.Stdout, cmd.Stderr = w, w
+		defer filtered.Flush()
 	} else if live {
 		w := io.MultiWriter(buf, EngineWriter())
 		cmd.Stdout, cmd.Stderr = w, w
@@ -1329,6 +1312,16 @@ func (s *Sandbox) toolRunCommand(a toolArgs) string {
 	if out, ok := runHook("pre_command", map[string]string{"cmd": cmdStr}); !ok {
 		emitLineC(cYellow, "  ✗ blocked by pre_command hook")
 		return "ERROR: blocked by the user's pre_command hook:\n" + tail(out, 2048)
+	}
+	if gitArgs, ok := parseGitReadArgv(cmdStr); ok {
+		// Git reads stay on the silent path only when repository-controlled
+		// executable helpers cannot run. Execute the original argv directly,
+		// bypassing shell functions, aliases, and Bash startup files.
+		result, exitCode, err := ExecGitRead(s.Root, gitArgs...)
+		if err != nil {
+			return fmt.Sprintf("ERROR: %v\n%s", err, result)
+		}
+		return fmt.Sprintf("exit code: %d\n%s", exitCode, result)
 	}
 	result, exitCode, err := execShell(cmdStr, s.Root, true)
 	if err != nil {

@@ -40,10 +40,18 @@ var (
 func gitRun(root string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-pager"}, args...)...)
 	cmd.Dir = root
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
+}
+
+// gitRead is the hardened path for checkpoint/eval read commands. Checkpoints
+// still use gitRun directly because they intentionally write the object
+// database and need the user's normal Git config (user.name/email, gpg).
+func gitRead(root string, args ...string) (string, error) {
+	out, _, err := ExecGitRead(root, args...)
+	return strings.TrimSpace(out), err
 }
 
 func inGitRepo(root string) bool {
@@ -158,12 +166,12 @@ func handleCommit(root string) {
 		core.EmitStatus("not a git repository")
 		return
 	}
-	status, _ := gitRun(root, "status", "--porcelain")
+	status, _ := gitRead(root, "status", "--porcelain")
 	if status == "" {
 		core.EmitStatus("working tree clean — nothing to commit")
 		return
 	}
-	diff, _ := gitRun(root, "diff", "HEAD")
+	diff, _ := gitRead(root, "diff", "HEAD")
 	if len(diff) > 20*1024 {
 		diff = diff[:20*1024] + "\n...[diff truncated for message generation]"
 	}

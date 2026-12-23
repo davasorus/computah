@@ -387,12 +387,8 @@ func SaveConfig(cfg Config) (backup string, err error) {
 // if the working directory isn't a git repo. Read-only; safe at startup.
 func gitContext(root string) string {
 	run := func(args ...string) (string, bool) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir = root
-		out, err := cmd.Output()
-		return strings.TrimSpace(string(out)), err == nil
+		out, _, err := ExecGitRead(root, args...)
+		return strings.TrimSpace(out), err == nil
 	}
 	if _, ok := run("rev-parse", "--is-inside-work-tree"); !ok {
 		return ""
@@ -810,12 +806,8 @@ func statusLine(model string, messages []Message, root string) string {
 	used := estimateTokens(messages)
 	s := fmt.Sprintf("%s · ~%dk/%dk · %s", model, used/1000, autoCompactTokens/1000, filepath.Base(root))
 	run := func(args ...string) (string, bool) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir = root
-		out, err := cmd.Output()
-		return strings.TrimSpace(string(out)), err == nil
+		out, _, err := ExecGitRead(root, args...)
+		return strings.TrimSpace(out), err == nil
 	}
 	if branch, ok := run("rev-parse", "--abbrev-ref", "HEAD"); ok {
 		dirty := ""

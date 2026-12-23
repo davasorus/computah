@@ -95,7 +95,9 @@ func (s *stdoutSubscriber) OnEvent(e Event) {
 		s.println(tint(core.ANSIForRole(core.RoleDim), core.LogSafe(e.Text)))
 	case EvLine:
 		if e.Meta["raw"] == "1" {
-			s.println(e.Text) // pre-formatted (diff) — print verbatim, not user input
+			// Diff text carries computah's SGR styling plus file content.
+			// Preserve styling but strip cursor/OSC/DCS sequences.
+			s.println(core.TermSafe(e.Text))
 		} else if e.Color != "" {
 			s.println(tint(e.Color, core.LogSafe(e.Text)))
 		} else {
