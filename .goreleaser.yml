@@ -71,33 +71,35 @@ docker_manifests:
 changelog:
   sort: asc
   use: github
+  abbrev: 7
+  format: "{{ .SHA }}: {{ .Message }} ({{ with .AuthorUsername }}@{{ . }}{{ else }}{{ .AuthorName }}{{ end }})"
   groups:
     - title: Breaking changes
-      regexp: '^.*?[a-z]+(\(.+\))?!:.+$'
+      regexp: '^[a-z]+(\([^)]*\))?!:.+$'
       order: 0
     - title: Features
-      regexp: '^.*?feat(\(.+\))?:.+$'
+      regexp: '^feat(\([^)]*\))?!?:.+$'
       order: 1
     - title: Bug fixes
-      regexp: '^.*?fix(\(.+\))?:.+$'
+      regexp: '^fix(\([^)]*\))?!?:.+$'
       order: 2
     - title: Performance
-      regexp: '^.*?perf(\(.+\))?:.+$'
+      regexp: '^perf(\([^)]*\))?!?:.+$'
       order: 3
     - title: Refactors
-      regexp: '^.*?refactor(\(.+\))?:.+$'
+      regexp: '^refactor(\([^)]*\))?!?:.+$'
       order: 4
     - title: Documentation
-      regexp: '^.*?docs(\(.+\))?:.+$'
+      regexp: '^docs(\([^)]*\))?!?:.+$'
       order: 5
     - title: Tests
-      regexp: '^.*?test(\(.+\))?:.+$'
+      regexp: '^test(\([^)]*\))?!?:.+$'
       order: 6
     - title: Build & CI
-      regexp: '^.*?(build|ci)(\(.+\))?:.+$'
+      regexp: '^(build|ci)(\([^)]*\))?!?:.+$'
       order: 7
     - title: Chores
-      regexp: '^.*?chore(\(.+\))?:.+$'
+      regexp: '^chore(\([^)]*\))?!?:.+$'
       order: 8
     - title: Other
       order: 999
