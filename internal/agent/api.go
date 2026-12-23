@@ -400,9 +400,7 @@ func parseSSE(r io.Reader, onToken func(string)) (Message, string, reasoningStat
 		field, value := line, ""
 		if i := strings.IndexByte(line, ':'); i >= 0 {
 			field, value = line[:i], line[i+1:]
-			if strings.HasPrefix(value, " ") {
-				value = value[1:]
-			}
+			value = strings.TrimPrefix(value, " ")
 		}
 		if field != "data" {
 			continue
