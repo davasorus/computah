@@ -91,7 +91,7 @@ func TestChatErrorClassification(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := httptest.NewServer(tc.handler)
 			defer ts.Close()
-			_, err := chat(context.Background(), ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}}, nil)
+			_, _, err := chat(context.Background(), ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}}, nil)
 			if err == nil {
 				t.Fatal("expected an error, got nil")
 			}
@@ -123,7 +123,7 @@ func TestChatErrorConnectionRefused(t *testing.T) {
 	addr := l.Addr().String()
 	_ = l.Close()
 
-	_, err = chat(context.Background(), "http://"+addr, "test-model", []Message{{Role: "user", Content: "hi"}}, nil)
+	_, _, err = chat(context.Background(), "http://"+addr, "test-model", []Message{{Role: "user", Content: "hi"}}, nil)
 	if err == nil {
 		t.Fatal("expected an error, got nil")
 	}
@@ -150,7 +150,7 @@ func TestChatErrorTimeout(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	_, err := chat(ctx, ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}}, nil)
+	_, _, err := chat(ctx, ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}}, nil)
 	if err == nil {
 		t.Fatal("expected an error, got nil")
 	}

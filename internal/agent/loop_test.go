@@ -21,7 +21,7 @@ func TestStreamChatFatalStopsAfterOneAttempt(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, intr, err := streamChat(ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}})
+	_, _, intr, err := streamChat(ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}})
 	if err == nil {
 		t.Fatal("expected an error")
 	}
@@ -44,7 +44,7 @@ func TestStreamChatRetryableTriesTwice(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, intr, err := streamChat(ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}})
+	_, _, intr, err := streamChat(ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}})
 	if err == nil {
 		t.Fatal("expected an error")
 	}
@@ -72,7 +72,7 @@ func TestStreamChatRespectsConfiguredRetryAttempts(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, _, err := streamChat(ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}})
+	_, _, _, err := streamChat(ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}})
 	if err == nil {
 		t.Fatal("expected an error")
 	}

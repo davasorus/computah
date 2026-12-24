@@ -184,7 +184,7 @@ func handleCommit(root string) {
 	// because this uses its own context; keep it simple and tool-free.
 	saved := planMode
 	planMode = true // advertise read-only (nothing callable matters for a pure-text ask)
-	reply, _, err := streamChat(curBaseURL, auxModelFor(), msgs)
+	reply, _, _, err := streamChat(curBaseURL, auxModelFor(), msgs)
 	planMode = saved
 	if err != nil {
 		core.EmitError("message generation failed: " + err.Error())

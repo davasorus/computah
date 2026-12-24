@@ -51,8 +51,12 @@ func parseInlineToolCalls(content string) []ToolCall {
 var interrupt = make(chan os.Signal, 1)
 
 // interruptibleChat runs chat() with a context that Ctrl+C cancels. Returns
-// (message, interrupted, err).
-func interruptibleChat(baseURL, model string, messages []Message, onToken func(string)) (Message, bool, error) {
+// (message, finish reason, interrupted, err).
+func interruptibleChat(baseURL, model string, messages []Message, onToken func(string)) (Message, string, bool, error) {
+	return interruptibleChatWithCallbacks(baseURL, model, messages, onToken, streamCallbacks{})
+}
+
+func interruptibleChatWithCallbacks(baseURL, model string, messages []Message, onToken func(string), cb streamCallbacks) (Message, string, bool, error) {
 	// Drain any stale Ctrl+C pressed at the prompt or during a command —
 	// otherwise it would instantly cancel this fresh request.
 	select {
@@ -70,21 +74,22 @@ func interruptibleChat(baseURL, model string, messages []Message, onToken func(s
 		case <-done:
 		}
 	}()
-	reply, err := chat(ctx, baseURL, model, messages, onToken)
+	reply, finish, err := chatWithCallbacks(ctx, baseURL, model, messages, onToken, cb)
 	if ctx.Err() == context.Canceled {
 		// Keep whatever streamed: the model's partial reply is often its
 		// CONCLUSION — interrupts land right when the user has seen enough,
 		// which is typically the moment the model finally decided.
-		return reply, true, nil
+		return reply, finish, true, nil
 	}
-	return reply, false, err
+	return reply, finish, false, err
 }
 
 // streamChat wraps interruptibleChat with the spinner: an animated status
 // line runs until the first token (or the tool calls) arrive, then vanishes.
-func streamChat(baseURL, model string, messages []Message) (Message, bool, error) {
+func streamChat(baseURL, model string, messages []Message) (Message, string, bool, error) {
 	maxAttempts := chatRetryAttempts
 	var reply Message
+	var finish string
 	var intr bool
 	var err error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -95,19 +100,20 @@ func streamChat(baseURL, model string, messages []Message) (Message, bool, error
 		sp := startSpinner(thinkingLabels[rand.Intn(len(thinkingLabels))])
 		// Surface tool-call generation on the spinner: without this, a long
 		// (or runaway) call is silent — no tokens print, nothing moves.
-		onToolProgress = func(name string, chars int) {
-			sp.SetLabel(fmt.Sprintf("writing %s call (~%d tokens)", name, chars/4))
+		cb := streamCallbacks{
+			onToolProgress: func(name string, chars int) {
+				sp.SetLabel(fmt.Sprintf("writing %s call (~%d tokens)", name, chars/4))
+			},
+			onReasoning: func(chars int) {
+				sp.SetLabel(fmt.Sprintf("thinking (~%d tokens)", chars/4))
+				emitThinking(fmt.Sprintf("thinking (~%d tokens)", chars/4))
+			},
 		}
-		onReasoning = func(chars int) {
-			sp.SetLabel(fmt.Sprintf("thinking (~%d tokens)", chars/4))
-			emitThinking(fmt.Sprintf("thinking (~%d tokens)", chars/4))
-		}
-		reply, intr, err = interruptibleChat(baseURL, model, messages, func(tok string) {
+		reply, finish, intr, err = interruptibleChatWithCallbacks(baseURL, model, messages, func(tok string) {
 			streamed = true
 			sp.Stop()
 			mdw.Write(tok)
-		})
-		onToolProgress, onReasoning = nil, nil
+		}, cb)
 		sp.Stop()
 		mdw.Flush()
 		// Retry only when: it failed, wasn't a user interrupt, nothing was
@@ -129,7 +135,7 @@ func streamChat(baseURL, model string, messages []Message) (Message, bool, error
 		}
 		break
 	}
-	return reply, intr, err
+	return reply, finish, intr, err
 }
 
 // runTurn is the agent loop: send the conversation, stream the reply,
@@ -210,7 +216,7 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 		if iters > maxTurnIters {
 			core.EmitError(fmt.Sprintf("  (turn budget: %d tool calls — stopping)", maxTurnIters))
 			messages = append(messages, harnessUserMessage(promptTurnBudgetReached()))
-			final, intr, err := streamChat(baseURL, model, messages)
+			final, _, intr, err := streamChat(baseURL, model, messages)
 			if err != nil {
 				return messages, err
 			}
@@ -229,7 +235,7 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 		// where auto-compact never gets a chance to run. manageContext is a
 		// no-op below the budget (see its KV-cache note).
 		messages = manageContext(messages)
-		reply, interrupted, err := streamChat(baseURL, model, messages)
+		reply, finish, interrupted, err := streamChat(baseURL, model, messages)
 		if interrupted {
 			// Half-assembled tool calls are dangerous and always dropped —
 			// but partial CONTENT is kept: the reply the user interrupted is
@@ -288,7 +294,7 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 						ToolCallID: reply.ToolCalls[0].ID,
 						Content:    promptIdenticalFailedCallStop(),
 					})
-					final, intr, err := streamChat(baseURL, model, messages)
+					final, _, intr, err := streamChat(baseURL, model, messages)
 					if err != nil {
 						return messages, err
 					}
@@ -374,7 +380,7 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 			if sig == lastCall {
 				emitLineC(cRed, "\n(stopped: model repeated the same failed tool call)\n")
 				messages = append(messages, harnessUserMessage(promptInlineRepeatedCallStop()))
-				final, intr, err := streamChat(baseURL, model, messages)
+				final, _, intr, err := streamChat(baseURL, model, messages)
 				if err != nil {
 					return messages, err
 				}
@@ -409,7 +415,7 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 		// edits.) Ending the turn there wastes everything the model just
 		// worked out; a direct order to act usually converts it. Bounded at
 		// two nudges — past that the model is stuck and the user should see.
-		if lastFinishReason == "length" && capNudges < capNudgeLimit {
+		if finish == "length" && capNudges < capNudgeLimit {
 			capNudges++
 			emitLineC(cYellow, "  (cap reached mid-deliberation with no action — nudging the model to act)")
 			messages = append(messages, harnessUserMessage(promptCapStallNudge()))

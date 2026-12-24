@@ -111,7 +111,7 @@ func TestRuntimeContextCancellationReachesChat(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := interruptibleChat(ts.URL, "m", []Message{{Role: "user", Content: "hi"}}, func(string) {})
+		_, _, _, err := interruptibleChat(ts.URL, "m", []Message{{Role: "user", Content: "hi"}}, func(string) {})
 		done <- err
 	}()
 	select {
