@@ -68,6 +68,29 @@ func TestHelperProcess(t *testing.T) {
 	case "sleep":
 		time.Sleep(60 * time.Second)
 		os.Exit(0)
+	case "mcpblock":
+		// MCP handshake fixture: create a descendant, report both pids,
+		// then never answer the protocol. This exercises shutdown during
+		// the initial stdio connect.
+		child := exec.Command(os.Args[0], helperProcessArgs("sleep")...)
+		child.Env = os.Environ()
+		if err := child.Start(); err != nil {
+			os.Exit(3)
+		}
+		if path := os.Getenv("MCP_BLOCK_CHILD_PID_FILE"); path != "" {
+			if err := os.WriteFile(path, []byte(strconv.Itoa(child.Process.Pid)), 0o600); err != nil {
+				_ = child.Process.Kill()
+				os.Exit(4)
+			}
+		}
+		if path := os.Getenv("MCP_BLOCK_PID_FILE"); path != "" {
+			if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+				_ = child.Process.Kill()
+				os.Exit(5)
+			}
+		}
+		time.Sleep(60 * time.Second)
+		os.Exit(0)
 	case "spawn":
 		if len(args) < 2 {
 			os.Exit(2)
@@ -82,6 +105,11 @@ func TestHelperProcess(t *testing.T) {
 			os.Exit(4)
 		}
 		_ = child.Wait()
+		os.Exit(0)
+	case "mcpserver":
+		// This mode speaks JSON-RPC on stdout; the test framework's PASS
+		// line would corrupt the protocol stream.
+		runMCPServerHelper(args[1:])
 		os.Exit(0)
 	default:
 		os.Exit(2)

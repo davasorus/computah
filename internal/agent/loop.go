@@ -330,7 +330,7 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 					args = map[string]any{}
 				}
 				emitToolCall(call.Function.Name, toolCallDisplay(call.Function.Name, call.Function.Arguments))
-				if readOnlyTools[call.Function.Name] {
+				if toolIsReadOnly(call.Function.Name) {
 					wg.Add(1)
 					go func(idx int, name string, a map[string]any) {
 						defer wg.Done()
@@ -449,7 +449,7 @@ func sigCount(window []string, sig string) int {
 // rerunning a flaky test, retrying a migration — can be intentional and is
 // never refused.
 func isIdempotentCall(tc ToolCall) bool {
-	if readOnlyTools[tc.Function.Name] {
+	if toolIsReadOnly(tc.Function.Name) {
 		return true
 	}
 	if tc.Function.Name != "run_command" {
@@ -486,10 +486,15 @@ var readOnlyTools = map[string]bool{
 var planMode bool
 
 // currentTools returns the tool schemas for the next request, honoring plan
-// mode. Used by chat() instead of the raw global.
+// mode. Used by chat() instead of the raw global. The schema slice and all
+// classification reads are protected against MCP reconnect updates.
 func currentTools() []map[string]any {
+	registryMu.RLock()
+	defer registryMu.RUnlock()
 	if !planMode {
-		return tools
+		out := make([]map[string]any, len(tools))
+		copy(out, tools)
+		return out
 	}
 	var ro []map[string]any
 	for _, t := range tools {

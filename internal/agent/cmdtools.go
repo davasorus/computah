@@ -301,14 +301,14 @@ func loadCommandTools(root string) {
 				core.EmitStatus("command tool " + core.LogSafe(e.Name()) + ": needs a name and a non-empty command — skipped")
 				continue
 			}
-			if _, isBuiltin := toolByName[m.Name]; isBuiltin && !loaded[m.Name] {
+			if _, isBuiltin := lookupRegisteredTool(m.Name); isBuiltin && !loaded[m.Name] {
 				core.EmitStatus("command tool " + core.LogSafe(m.Name) + " ignored — shadows a built-in tool")
 				continue
 			}
 			registerTools(makeCommandTool(m, root))
 			readOnly, autoApprove := commandToolPolicy(m.Name)
 			if readOnly {
-				readOnlyTools[m.Name] = true
+				setToolReadOnly(m.Name, true)
 			}
 			if autoApprove {
 				autoApprovedCommandTools[m.Name] = true
