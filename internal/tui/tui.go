@@ -477,7 +477,10 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.pasteSnapshot = ""
 		}
 	}
-	if m.input.Value() != wasInput && m.pasted {
+	if m.input.Value() != wasInput {
+		// Ordinary typing, deletion, and external paste commands can change
+		// the wrapped row count just like a bracketed paste. Keep the composer
+		// and transcript geometry in sync on every edit, not only paste events.
 		m.applySize()
 	}
 	// Only forward explicit scroll keys to the viewport. Feeding it every
