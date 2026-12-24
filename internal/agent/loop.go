@@ -117,7 +117,8 @@ func streamChat(baseURL, model string, messages []Message) (Message, bool, error
 		// instead of waiting out a pointless 1-second sleep first.
 		if err != nil && !intr && !streamed {
 			if !retryable(err) {
-				core.EmitError(fmt.Sprintf("  (request failed, not retrying: %v)", err))
+				// Let the caller report the terminal error once. Printing here
+				// and in the turn loop produced duplicate failures.
 				break
 			}
 			if attempt < maxAttempts {
@@ -247,7 +248,6 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 			return messages, nil
 		}
 		if err != nil {
-			core.EmitError(fmt.Sprintf("error: %v", err))
 			return messages, err
 		}
 		messages = append(messages, reply)

@@ -145,7 +145,7 @@ var (
 	stRailHd = lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Bold(true)
 )
 
-func newTUIModel(submit func(string), _ *[]core.Message, _ *agent.SessionStore) *tuiModel {
+func newTUIModel(submit func(string), messages []core.Message, _ *agent.SessionStore) *tuiModel {
 	tia := textarea.New()
 	tia.Placeholder = "message the agent…"
 	tia.Prompt = "❯ "
@@ -155,10 +155,48 @@ func newTUIModel(submit func(string), _ *[]core.Message, _ *agent.SessionStore) 
 	tia.MaxHeight = 8
 	tia.Focus()
 	vp := viewport.New(80, 20)
-	return &tuiModel{
+	m := &tuiModel{
 		input: tia, vp: vp, submit: submit, hist: newTUIHistory(),
 		blockCache: map[int]string{}, blockSig: map[int]string{},
 	}
+	m.loadTranscript(messages)
+	return m
+}
+
+// loadTranscript renders the resumed canonical messages into the transcript.
+// The TUI historically ignored this argument, so `-resume` restored model
+// context but presented a blank screen — indistinguishable from a lost
+// session. Only user-visible text is rendered; tool-call plumbing stays out
+// of the transcript because live turns show tool events as they happen.
+func (m *tuiModel) loadTranscript(messages []core.Message) {
+	for _, msg := range messages {
+		switch msg.Role {
+		case "system":
+			continue
+		case "user":
+			text := strings.TrimSpace(msg.Content)
+			if text == "" {
+				continue
+			}
+			m.lines = append(m.lines, stUser.Render("❯ "+core.StripEscapes(text)))
+		case "assistant":
+			text := strings.TrimSpace(msg.Content)
+			if text != "" {
+				m.lines = append(m.lines, "\x00asst"+core.StripEscapes(text))
+			}
+			for _, call := range msg.ToolCalls {
+				name := call.Function.Name
+				if name == "" {
+					continue
+				}
+				m.lines = append(m.lines, stTool.Render("⚙ "+name))
+			}
+		case "tool":
+			// Tool output is intentionally omitted from the resumed view.
+			// It is context for the model, not a clean conversational line.
+		}
+	}
+	m.reflow()
 }
 
 func (m *tuiModel) Init() tea.Cmd { return tea.Batch(textarea.Blink, tickCmd()) }
@@ -322,7 +360,12 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.applySize()
 			switch kind {
 			case agent.InputBlank:
-				// nothing
+				// A bare Enter retries the saved failed turn. This mirrors the
+				// CLI's Enter-to-retry and is the TUI's explicit recovery path
+				// after a dropped stream or host suspend.
+				if m.owner != nil && m.owner.canRetry() {
+					m.beginRetry()
+				}
 			case agent.InputShell:
 				m.hist.add(raw)
 				if m.onShell != nil && m.beginOperation("running shell…") {
@@ -362,6 +405,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case operationDoneMsg:
 		m.busy = false
 		m.thinking = ""
+		m.clearBusyOverwrite()
 		if msg.err != "" {
 			m.appendLine(stErr.Render("error: " + msg.err))
 		}
@@ -378,12 +422,17 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case turnDoneMsg:
 		m.busy = false
 		m.thinking = ""
+		m.clearBusyOverwrite()
 		m.drainBrowserQueue()
 		return m, nil
 	case turnErrMsg:
 		m.busy = false
 		m.thinking = ""
+		m.clearBusyOverwrite()
 		m.appendLine(stErr.Render("error: " + msg.err))
+		if m.owner != nil && m.owner.canRetry() {
+			m.appendLine(stStatus.Render("  press Enter to retry the saved turn, or type a new prompt"))
+		}
 		if m.stopping {
 			m.stopOwner()
 			return m, tea.Quit
@@ -627,7 +676,9 @@ func (m *tuiModel) beginOperation(label string) bool {
 }
 
 // startPromptFrom preserves the origin of browser input so leading command
-// prefixes in browser text stay literal.
+// prefixes in browser text stay literal. Completion goes through turnDoneMsg
+// or turnErrMsg; without that callback the owner never clears m.busy and the
+// TUI appears frozen even though the model turn has ended.
 func (m *tuiModel) startPromptFrom(text string, source agent.InputSource) {
 	if strings.TrimSpace(text) == "" || m.stopping {
 		return
@@ -635,11 +686,71 @@ func (m *tuiModel) startPromptFrom(text string, source agent.InputSource) {
 	m.appendLine(stUser.Render("❯ " + text))
 	m.busy = true
 	m.thinking = "thinking…"
+	m.setBusyOverwrite("thinking…")
 	if m.owner != nil {
-		go m.owner.runPromptFrom(text, source)
+		owner := m.owner
+		send := m.sendTurnDone
+		go func() {
+			send(owner.runPromptFrom(text, source))
+		}()
 		return
 	}
+	// Test/standalone fallback. RunTUI always installs an owner, and in
+	// that path the owner reports completion here. The legacy callback
+	// reports through operationDoneMsg itself, so do not emit a second
+	// completion after it returns.
 	go m.submit(text)
+}
+
+// beginRetry reruns the controller's saved failed turn. It keeps the same
+// busy/completion path as a fresh prompt, so a retry also recovers from a
+// host suspend or a dropped model stream.
+func (m *tuiModel) beginRetry() {
+	if m.owner == nil || !m.owner.canRetry() {
+		return
+	}
+	owner := m.owner
+	send := m.sendTurnDone
+	m.busy = true
+	m.thinking = "retrying…"
+	m.setBusyOverwrite("retrying the saved turn…")
+	go func() {
+		send(owner.retryLastTurn())
+	}()
+}
+
+func (m *tuiModel) sendTurnDone(err error) {
+	if turnSender == nil {
+		return
+	}
+	if err != nil {
+		turnSender(turnErrMsg{err: err.Error()})
+		return
+	}
+	turnSender(turnDoneMsg{})
+}
+
+// turnSender delivers turn completion into the Bubble Tea loop. RunTUI
+// wires this to Program.Send. Tests can replace it to observe completion.
+var turnSender func(tea.Msg)
+
+// setBusyOverwrite keeps a visible liveness line in the transcript while a
+// turn is in flight. It replaces in place, so streamed output does not push
+// duplicate "working…" lines down the screen.
+func (m *tuiModel) setBusyOverwrite(text string) {
+	m.applyOverwrite(core.Event{
+		Kind: core.EvOverwrite,
+		Key:  "tui-busy",
+		Text: text,
+	})
+}
+
+func (m *tuiModel) clearBusyOverwrite() {
+	m.applyOverwrite(core.Event{
+		Kind: core.EvOverwrite,
+		Key:  "tui-busy",
+		Meta: map[string]string{"clear": "1"},
+	})
 }
 
 func (m *tuiModel) startBrowserPrompt(text string) {
@@ -837,9 +948,13 @@ func (m *tuiModel) View() string {
 		body = main
 	}
 
-	// input + status
+	// status shows the local retry affordance while the model or tool work is
+	// running. The bottom status line is the only persistent hint surface.
 	in := m.input.View()
 	status := stDim.Render(" enter to send · ctrl+c to quit")
+	if m.owner != nil && m.owner.canRetry() {
+		status = stDim.Render(" enter retries the saved turn · ctrl+c to quit")
+	}
 	if m.width < lipgloss.Width(status) {
 		status = ansi.Truncate(status, m.width, "…")
 	}
@@ -934,12 +1049,20 @@ func RunTUI(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, me
 				sendDone(fmt.Sprintf("panic in turn: %v", r))
 			}
 		}()
-		owner.runPrompt(text)
+		if err := owner.runPrompt(text); err != nil {
+			sendDone(err.Error())
+			return
+		}
 		sendDone("")
 	}
 
-	m := newTUIModel(submit, nil, st)
+	m := newTUIModel(submit, messages, st)
 	m.owner = owner
+	turnSender = func(msg tea.Msg) {
+		if prog != nil {
+			prog.Send(msg)
+		}
+	}
 	m.onShell = func(cmd string) {
 		defer func() {
 			if r := recover(); r != nil {

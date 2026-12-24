@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -188,9 +189,28 @@ func setAuth(req *http.Request) {
 	}
 }
 
-// Generous timeout: a local model on Vulkan can legitimately take minutes
-// on a long generation; don't let the client be the thing that gives up.
-var httpClient = &http.Client{Timeout: 15 * time.Minute}
+// httpClient has NO overall wall-clock timeout. A local model on Vulkan can
+// legitimately take many minutes on a long generation, and a laptop suspend
+// (or a locked workstation that is paused rather than powered off) freezes
+// this process while the monotonic clock keeps running. http.Client.Timeout
+// counts that suspended time, so a 15-minute cap turned "close the lid, come
+// back later" into a dead turn.
+//
+// Bound only connection setup. Response headers are deliberately unbounded:
+// a local model may spend minutes evaluating a large prompt before it emits
+// the first header/byte, and that wait must not include host suspend time.
+// Dead established connections are detected by TCP keep-alive; streamed
+// bodies are bounded by the SSE scanner's size limits and by the user's
+// Ctrl+C / runtime cancellation, not by elapsed wall time.
+var httpClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	},
+}
 
 // chat sends the conversation and streams the reply. Text tokens are printed
 // live via onToken as they arrive; tool-call fragments are accumulated and
