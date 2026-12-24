@@ -617,11 +617,21 @@ func (s *Sandbox) backup(path string) (bool, error) {
 // Execute dispatches a tool call by name through the registry. A panic in a
 // handler is converted to an ERROR result instead of killing the process —
 // the model sees the failure and the session (and its context) survives.
-func (s *Sandbox) Execute(name string, args map[string]any) (result string) {
+func (s *Sandbox) Execute(name string, args map[string]any) string {
+	return s.execute(name, args, true)
+}
+
+// execute runs one tool. When announce is false, the caller owns result-event
+// emission; the turn loop uses this to keep parallel read-only result lines in
+// model call order. The defer also covers errors and recovered panics.
+func (s *Sandbox) execute(name string, args map[string]any, announce bool) (result string) {
 	defer func() {
 		if r := recover(); r != nil {
 			result = fmt.Sprintf("ERROR: tool %s panicked: %v", name, r)
 			emitLineC(cRed, "  ✗ "+result)
+		}
+		if announce {
+			emitToolResultSummary(name, result)
 		}
 	}()
 	t, ok := toolByName[name]
@@ -634,6 +644,12 @@ func (s *Sandbox) Execute(name string, args map[string]any) (result string) {
 	}
 	result = t.Handler(s, toolArgs(args))
 	return result
+}
+
+func emitToolResultSummary(name, result string) {
+	if summary := summarizeToolResult(name, result); summary != "" {
+		emitToolDone(name, summary)
+	}
 }
 
 func (s *Sandbox) toolReadFile(a toolArgs) string {

@@ -213,3 +213,24 @@ func TestClosestLinesPicksDistinctiveToken(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestCompleteLineCommandsBeforeAbsolutePaths(t *testing.T) {
+	line, pos, ok := completeLine("/ver", 4, '	')
+	if !ok || line != "/verify" || pos != len("/verify") {
+		t.Fatalf("command completion = %q pos=%d ok=%v", line, pos, ok)
+	}
+
+	dir := t.TempDir()
+	oldRoot := completerRoot
+	completerRoot = dir
+	t.Cleanup(func() { completerRoot = oldRoot })
+	name := filepath.Join(dir, "unique-file-name")
+	if err := os.WriteFile(name, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prefix := filepath.Join(dir, "unique")
+	line, pos, ok = completeLine(prefix, len(prefix), '	')
+	if !ok || line != name || pos != len(name) {
+		t.Fatalf("absolute path completion = %q pos=%d ok=%v, want %q", line, pos, ok, name)
+	}
+}

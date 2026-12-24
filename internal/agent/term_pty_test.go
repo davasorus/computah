@@ -15,8 +15,9 @@ import (
 )
 
 type lineResult struct {
-	s  string
-	ok bool
+	s      string
+	source InputSource
+	ok     bool
 }
 
 // withPTY points the TTY input path at a fresh pty pair for the duration of
@@ -27,8 +28,8 @@ func withPTY(t *testing.T, fn func(typeInto func(string), read func(prompt strin
 		read := func(prompt string) lineResult {
 			ch := make(chan lineResult, 1)
 			go func() {
-				s, ok := ttyReadLine(prompt)
-				ch <- lineResult{s, ok}
+				s, source, ok, _ := ttyReadSubmission(prompt)
+				ch <- lineResult{s: s, source: source, ok: ok}
 			}()
 			select {
 			case r := <-ch:
@@ -230,6 +231,76 @@ func TestPTYSplitEscapeSequence(t *testing.T) {
 		r := read("> ")
 		if r.s != "history line" {
 			t.Fatalf("split SS3 sequence mishandled: %q", r.s)
+		}
+	})
+}
+
+func TestPTYSoftNewlineVariants(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"ctrl-j", "one\ntwo\r", "one\ntwo"},
+		{"alt-enter", "one\x1b\rtwo\r", "one\ntwo"},
+		{"shift-enter-csi-u", "one\x1b[13;2utwo\r", "one\ntwo"},
+		{"shift-enter-modify-other", "one\x1b[27;2;13~two\r", "one\ntwo"},
+		{"shift-enter-csi-tilde", "one\x1b[13;2~two\r", "one\ntwo"},
+		{"keypad-enter", "one\x1bOMtwo\r", "one\ntwo"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			withPTY(t, func(typeInto func(string), read func(string) lineResult) {
+				go func() { time.Sleep(30 * time.Millisecond); typeInto(tc.in) }()
+				if got := read("> "); got.s != tc.want {
+					t.Fatalf("got %q, want %q", got.s, tc.want)
+				}
+			})
+		})
+	}
+}
+
+func TestPTYMultipleSoftNewlinesAndTypedAheadLine(t *testing.T) {
+	withPTY(t, func(typeInto func(string), read func(string) lineResult) {
+		go func() { time.Sleep(30 * time.Millisecond); typeInto("one\ntwo\nthree\rnext\r") }()
+		if r := read("> "); r.s != "one\ntwo\nthree" {
+			t.Fatalf("multiline got %q", r.s)
+		}
+		if r := read("> "); r.s != "next" {
+			t.Fatalf("typed-ahead line got %q", r.s)
+		}
+	})
+}
+
+func TestPTYTypedAheadSoftNewlineSurvivesNextPrompt(t *testing.T) {
+	withPTY(t, func(typeInto func(string), read func(string) lineResult) {
+		go func() { time.Sleep(30 * time.Millisecond); typeInto("one\rtwo\nthree\r") }()
+		if r := read("> "); r.s != "one" {
+			t.Fatalf("first got %q", r.s)
+		}
+		if r := read("> "); r.s != "two\nthree" {
+			t.Fatalf("second got %q", r.s)
+		}
+	})
+}
+
+func TestPTYCRLFDoesNotCreateEmptyLine(t *testing.T) {
+	withPTY(t, func(typeInto func(string), read func(string) lineResult) {
+		go func() { time.Sleep(30 * time.Millisecond); typeInto("hello\r\n") }()
+		if r := read("> "); r.s != "hello" {
+			t.Fatalf("got %q", r.s)
+		}
+	})
+}
+
+func TestPTYPlainCSIUEnterSubmits(t *testing.T) {
+	withPTY(t, func(typeInto func(string), read func(string) lineResult) {
+		go func() { time.Sleep(30 * time.Millisecond); typeInto("one\x1b[13utwo\r") }()
+		if r := read("> "); r.s != "one" {
+			t.Fatalf("got %q", r.s)
+		}
+		if r := read("> "); r.s != "two" {
+			t.Fatalf("next got %q", r.s)
 		}
 	})
 }

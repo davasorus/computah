@@ -652,7 +652,7 @@ func Run(opts Options) int {
 	st.Append(messages) // new session file starts with system prompt (+ resumed tail)
 
 	core.EmitStatus(fmt.Sprintf("computah · model=%s · server=%s · workdir=%s", model, baseURL, root))
-	core.EmitStatus("Ctrl+C interrupts a turn · Ctrl+D quits · /help lists commands")
+	core.EmitStatus("Ctrl+C interrupts a turn · Ctrl+D quits · Ctrl+J adds a line · /help lists commands")
 	if verifyCommand != "" {
 		core.EmitStatus(fmt.Sprintf("verify: `%s` runs after any turn that modifies files", verifyCommand))
 	}

@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -104,6 +105,10 @@ var (
 
 	uiMu   sync.Mutex
 	uiTerm *term.Terminal // shared instance: its buffer and HISTORY must persist across reads
+
+	// completionOutput receives ambiguous Tab candidates. Nil means the
+	// shared terminal's Write path, which clears and repaints the prompt.
+	completionOutput io.Writer
 )
 
 func useTTY() bool { return forceTTY || stdinTTY }
@@ -166,17 +171,58 @@ type termRW struct {
 //     translated to CSI here so history and cursor movement work in both
 //     modes.
 //
+//  3. Soft newlines: Ctrl+J, Alt+Enter, and the common Shift+Enter sequences
+//     insert a logical line break instead of submitting the prompt. x/term
+//     has no such key, so the watcher turns the key into a normal line
+//     boundary and lets the caller assemble the continuation lines.
+//
 // Sequences can split across reads (ESC in one read, "OA" in the next), so
-// a partial trailing ESC / ESC O is held back until the next read completes
-// it.
+// a partial trailing sequence is held back until the next read completes it.
 type keyWatchReader struct {
-	r         io.Reader
-	cancel    cancelreader.CancelReader
-	sawCtrlC  bool
-	sawPaste  bool
-	pasteTail []byte // trailing bytes that may begin a split paste marker
-	out       []byte // translated bytes ready to deliver
-	hold      []byte // possible partial escape sequence awaiting more bytes
+	r       io.Reader
+	cancel  cancelreader.CancelReader
+	inPaste bool
+	out     []byte // translated bytes ready to deliver
+	hold    []byte // possible partial escape sequence awaiting more bytes
+	skipLF  bool   // drop the LF half of a CRLF whose CR was already handled
+
+	// boundaries records logical lines in the order their terminating bytes
+	// were delivered to x/term. One raw Read can satisfy many ReadLine calls
+	// from x/term's internal buffer, so one flag is not enough.
+	boundaries []boundary
+
+	// linePasted marks the current logical line as containing pasted data.
+	// It is folded into the next boundary and reset for the following line.
+	linePasted bool
+}
+
+type boundary struct {
+	soft   bool
+	pasted bool
+	ctrlC  bool
+}
+
+// markBoundary records one logical line boundary. A line remains pasted
+// when paste markers occurred anywhere in it, including a line that starts
+// as a paste and continues with typed text.
+func (k *keyWatchReader) markBoundary(soft bool) {
+	k.markBoundaryCtrl(soft, false)
+}
+
+func (k *keyWatchReader) markBoundaryCtrl(soft, ctrlC bool) {
+	pasted := k.linePasted || k.inPaste
+	k.boundaries = append(k.boundaries, boundary{soft: soft, pasted: pasted, ctrlC: ctrlC})
+	k.linePasted = k.inPaste
+}
+
+// nextBoundary consumes metadata for the next line returned by x/term.
+func (k *keyWatchReader) nextBoundary() boundary {
+	if len(k.boundaries) == 0 {
+		return boundary{}
+	}
+	b := k.boundaries[0]
+	k.boundaries = k.boundaries[1:]
+	return b
 }
 
 func (k *keyWatchReader) Read(p []byte) (int, error) {
@@ -201,55 +247,179 @@ func (k *keyWatchReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (k *keyWatchReader) ingest(b []byte) {
-	// Observe paste markers before the line editor consumes them. They may be
-	// split across reads, so retain a tail as long as the longest marker.
-	probe := append(append([]byte{}, k.pasteTail...), b...)
-	joined := string(probe)
-	if strings.Contains(joined, pasteStart) || strings.Contains(joined, pasteEnd) {
-		k.sawPaste = true
-	}
-	keep := len(pasteStart)
-	if len(pasteEnd) > keep {
-		keep = len(pasteEnd)
-	}
-	keep--
-	if len(probe) > keep {
-		k.pasteTail = append(k.pasteTail[:0], probe[len(probe)-keep:]...)
-	} else {
-		k.pasteTail = append(k.pasteTail[:0], probe...)
-	}
-	// A NUL is an unambiguous paste-only marker too (some terminals and
-	// PTYs deliver one even when the CSI 200~ wrapper isn't available).
-	if strings.IndexByte(joined, 0) >= 0 {
-		k.sawPaste = true
-	}
-	b = append(k.hold, b...)
+func (k *keyWatchReader) ingest(data []byte) {
+	b := append(k.hold, data...)
 	k.hold = nil
 	for i := 0; i < len(b); i++ {
 		c := b[i]
-		if c == 0x03 {
-			k.sawCtrlC = true
-			k.out = append(k.out, 0x15, '\r') // kill the line, submit empty
-			continue
-		}
-		if c == 0x1b {
-			if i+1 >= len(b) {
-				k.hold = []byte{0x1b} // sequence may continue in next read
-				return
-			}
-			if b[i+1] == 'O' {
-				if i+2 >= len(b) {
-					k.hold = []byte{0x1b, 'O'}
-					return
-				}
-				k.out = append(k.out, 0x1b, '[', b[i+2]) // SS3 → CSI
-				i += 2
+		if k.skipLF {
+			k.skipLF = false
+			if c == 0x0a {
+				// The LF half of a CRLF boundary already recorded at CR.
 				continue
 			}
 		}
-		k.out = append(k.out, c)
+		if k.inPaste {
+			switch c {
+			case 0x0d:
+				k.markBoundary(true)
+				k.out = append(k.out, '\r')
+				k.skipLF = true
+			case 0x0a:
+				k.markBoundary(true)
+				k.out = append(k.out, '\r')
+			case 0x1b:
+				if i+1 >= len(b) {
+					k.hold = append(k.hold[:0], b[i:]...)
+					return
+				}
+				if b[i+1] == '[' {
+					seq, complete := consumeCSI(b[i:])
+					if !complete {
+						k.hold = append(k.hold[:0], b[i:]...)
+						return
+					}
+					k.out = append(k.out, seq...)
+					if string(seq) == pasteEnd {
+						k.inPaste = false
+					}
+					i += len(seq) - 1
+					continue
+				}
+				k.out = append(k.out, c)
+			default:
+				k.out = append(k.out, c)
+			}
+			continue
+		}
+
+		switch c {
+		case 0x03:
+			// x/term treats Ctrl+C as io.EOF. Kill the line and submit an
+			// empty one instead; ttyReadSubmission turns this into a reprompt.
+			k.markBoundaryCtrl(false, true)
+			k.out = append(k.out, 0x15, '\r')
+		case 0x0d:
+			// Enter. A following LF is part of the same CRLF boundary.
+			k.markBoundary(false)
+			k.out = append(k.out, '\r')
+			k.skipLF = true
+		case 0x0a:
+			// Ctrl+J is a portable soft newline on Unix terminals.
+			k.markBoundary(true)
+			k.out = append(k.out, '\r')
+		case 0x1b:
+			if i+1 >= len(b) {
+				k.hold = append(k.hold[:0], b[i:]...)
+				return
+			}
+			switch b[i+1] {
+			case '\r', '\n':
+				// Alt+Enter in terminals that send ESC before Enter.
+				k.markBoundary(true)
+				k.out = append(k.out, '\r')
+				k.skipLF = b[i+1] == '\r'
+				i++
+			case 'O':
+				if i+2 >= len(b) {
+					k.hold = append(k.hold[:0], b[i:]...)
+					return
+				}
+				if b[i+2] == 'M' {
+					// Keypad/Alt Enter in application mode.
+					k.markBoundary(true)
+					k.out = append(k.out, '\r')
+				} else {
+					k.out = append(k.out, 0x1b, '[', b[i+2])
+				}
+				i += 2
+			case '[':
+				seq, complete := consumeCSI(b[i:])
+				if !complete {
+					k.hold = append(k.hold[:0], b[i:]...)
+					return
+				}
+				switch string(seq) {
+				case pasteStart:
+					k.linePasted = true
+					k.inPaste = true
+					k.out = append(k.out, seq...)
+				default:
+					if enter, soft := enterSequence(seq); enter {
+						k.markBoundary(soft)
+						k.out = append(k.out, '\r')
+					} else {
+						k.out = append(k.out, seq...)
+					}
+				}
+				i += len(seq) - 1
+			default:
+				k.out = append(k.out, c)
+			}
+		default:
+			if c == 0 {
+				// A NUL is also a paste-only marker on some terminals/PTYs.
+				k.linePasted = true
+			}
+			k.out = append(k.out, c)
+		}
 	}
+}
+
+// consumeCSI returns one complete CSI sequence. If the final byte has not
+// arrived, complete is false and the caller holds the bytes for the next read.
+func consumeCSI(b []byte) (seq []byte, complete bool) {
+	if len(b) < 2 || b[0] != 0x1b || b[1] != '[' {
+		return nil, true
+	}
+	for i := 2; i < len(b); i++ {
+		if b[i] >= 0x40 && b[i] <= 0x7e {
+			return b[:i+1], true
+		}
+	}
+	return nil, false
+}
+
+// enterSequence recognizes Enter in the extended key encodings: CSI 13u,
+// CSI 13;mod u, CSI 27;mod;13 ~, and CSI 13;mod ~. Modified Enter inserts a
+// soft newline; unmodified Enter remains the submit key.
+func enterSequence(seq []byte) (enter, soft bool) {
+	if len(seq) < 3 || seq[0] != 0x1b || seq[1] != '[' {
+		return false, false
+	}
+	body := string(seq[2 : len(seq)-1])
+	final := seq[len(seq)-1]
+	fields := strings.Split(body, ";")
+	switch final {
+	case 'u':
+		key := strings.Split(fields[0], ":")[0]
+		if key != "13" {
+			return false, false
+		}
+		if len(fields) == 1 {
+			return true, false
+		}
+		return true, modifierValue(fields[1]) > 1
+	case '~':
+		if len(fields) == 3 && fields[0] == "27" && fields[2] == "13" {
+			return true, modifierValue(fields[1]) > 1
+		}
+		if len(fields) == 2 && fields[0] == "13" {
+			return true, modifierValue(fields[1]) > 1
+		}
+	}
+	return false, false
+}
+
+func modifierValue(s string) int {
+	if i := strings.IndexByte(s, ':'); i >= 0 {
+		s = s[:i]
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 {
+		return 1
+	}
+	return n
 }
 
 var uiWatch *keyWatchReader
@@ -337,59 +507,103 @@ var replCommands = []string{
 // working directory; set in main).
 var completerRoot = "."
 
-// completeLine implements Tab: at line start, complete /commands; otherwise
-// complete the last whitespace-separated token as a path. Single match →
-// fill it in (dirs get a trailing /); several → extend to the longest
-// common prefix; none → leave the line alone.
+// completionCandidates returns the commands or paths that extend word.
+// command selects slash-command candidates instead of filesystem paths.
+func completionCandidates(word string, command bool) []string {
+	var cands []string
+	if command {
+		for _, c := range replCommands {
+			if strings.HasPrefix(c, word) {
+				cands = append(cands, c)
+			}
+		}
+		return cands
+	}
+	pat := word
+	if !filepath.IsAbs(pat) {
+		pat = filepath.Join(completerRoot, pat)
+	}
+	matches, _ := filepath.Glob(pat + "*")
+	for _, m := range matches {
+		c := m
+		if !filepath.IsAbs(word) {
+			if rel, err := filepath.Rel(completerRoot, m); err == nil {
+				c = rel
+			}
+		}
+		if fi, err := os.Stat(m); err == nil && fi.IsDir() {
+			c += string(filepath.Separator)
+		}
+		cands = append(cands, c)
+	}
+	return cands
+}
+
+// showCompletionChoices displays ambiguous completion candidates on their
+// own line while the prompt is active. Writing through the shared terminal
+// makes it erase the current prompt, print the choices, and repaint the same
+// input line afterward.
+func showCompletionChoices(cands []string) {
+	text := strings.Join(cands, "  ")
+	if w := core.TermWidth(); w > 0 {
+		text = truncateCells(text, w)
+	}
+	if text == "" {
+		return
+	}
+	if completionOutput != nil {
+		_, _ = io.WriteString(completionOutput, text+"\n")
+		return
+	}
+	if uiTerm == nil {
+		return
+	}
+	_, _ = io.WriteString(uiTerm, text+"\n")
+}
+
+// completeLine applies one completion step. A second Tab on the same
+// ambiguous word prints the candidates, matching shell behavior and
+// avoiding a surprise dump while the user is still narrowing the prefix.
 func completeLine(line string, pos int, key rune) (string, int, bool) {
-	if key != '\t' {
+	if key != '\t' || pos < 0 || pos > len(line) {
 		return "", 0, false
 	}
 	head, tail := line[:pos], line[pos:]
 	start := strings.LastIndexAny(head, " \t") + 1
 	word := head[start:]
 	if word == "" {
+		completionArmed = false
 		return "", 0, false
 	}
-	var cands []string
-	if strings.HasPrefix(word, "/") && start == 0 {
-		for _, c := range replCommands {
-			if strings.HasPrefix(c, word) {
-				cands = append(cands, c)
-			}
-		}
-	} else {
-		pat := word
-		if !filepath.IsAbs(pat) {
-			pat = filepath.Join(completerRoot, pat)
-		}
-		matches, _ := filepath.Glob(pat + "*")
-		for _, m := range matches {
-			c := m
-			if !filepath.IsAbs(word) {
-				if rel, err := filepath.Rel(completerRoot, m); err == nil {
-					c = rel
-				}
-			}
-			if fi, err := os.Stat(m); err == nil && fi.IsDir() {
-				c += string(filepath.Separator)
-			}
-			cands = append(cands, c)
-		}
+	cands := completionCandidates(word, strings.HasPrefix(word, "/") && start == 0)
+	if len(cands) == 0 && strings.HasPrefix(word, "/") && start == 0 && filepath.IsAbs(word) {
+		// No command matches, but an absolute path can still be completed.
+		cands = completionCandidates(word, false)
 	}
 	if len(cands) == 0 {
+		completionArmed = false
 		return "", 0, false
 	}
 	repl := cands[0]
 	if len(cands) > 1 {
 		repl = commonPrefix(cands)
 		if repl == word {
-			return "", 0, false // nothing to extend
+			if completionArmed && completionWord == word {
+				showCompletionChoices(cands)
+				completionArmed = false
+				return "", 0, false
+			}
+			completionArmed, completionWord = true, word
+			return "", 0, false // first Tab only records the ambiguity
 		}
 	}
+	completionArmed = false
 	newHead := head[:start] + repl
 	return newHead + tail, len(newHead), true
 }
+
+var completionArmed bool
+var completionWord string
 
 func commonPrefix(ss []string) string {
 	p := ss[0]
@@ -447,53 +661,54 @@ func ttyReadSubmission(prompt string) (string, InputSource, bool, bool) {
 	// The watcher also translates SS3→CSI for terminals that ignore this.
 	_, _ = fmt.Fprint(ttyOut, "\x1b[?1l")
 
-	uiWatch.sawCtrlC = false
-	uiWatch.sawPaste = false
-	uiWatch.pasteTail = nil
+	// x/term retains typed-ahead bytes (and possibly complete lines) in its
+	// private buffer after ReadLine returns. Their boundary metadata still
+	// belongs to the next prompt. Only per-prompt completion state is reset.
+	completionArmed = false
+	completionWord = ""
 	if uiWatch.cancel != nil {
 		cr := uiWatch.cancel
 		setActiveTTYReadCancel(func() { cr.Cancel() })
 		defer clearActiveTTYReadCancel()
 	}
-	line, err := uiTerm.ReadLine()
-	if err == term.ErrPasteIndicator {
-		// Multi-line paste: keep reading while lines are flagged; the final
-		// unflagged read (the fragment after the paste, or the Enter that
-		// sends it) completes the message.
-		var b strings.Builder
-		b.WriteString(line)
-		for {
-			l2, err2 := uiTerm.ReadLine()
-			b.WriteString("\n")
-			b.WriteString(l2)
-			if err2 == term.ErrPasteIndicator {
-				continue
+	var lines []string
+	sawPaste := false
+	sawSoftNewline := false
+	for {
+		line, err := uiTerm.ReadLine()
+		if err != nil && err != term.ErrPasteIndicator {
+			if uiWatch.cancel != nil && errors.Is(err, cancelreader.ErrCanceled) {
+				// The reader stays canceled after Cancel(). Recreate the editor
+				// state on the next prompt; history is persisted to disk.
+				_ = uiWatch.cancel.Close()
+				uiTerm = nil
+				uiWatch = nil
+				return "", InputFromKeyboard, false, true
 			}
-			break // unflagged final line, or EOF mid-paste
+			return "", InputFromKeyboard, false, false // io.EOF: Ctrl+D
 		}
-		return b.String(), InputFromPaste, true, false
-	}
-	if err != nil {
-		if uiWatch.cancel != nil && errors.Is(err, cancelreader.ErrCanceled) {
-			// The reader stays canceled after Cancel(). Recreate the editor
-			// state on the next prompt; history is persisted to disk.
-			_ = uiWatch.cancel.Close()
-			uiTerm = nil
-			uiWatch = nil
-			return "", InputFromKeyboard, false, true
+		b := uiWatch.nextBoundary()
+		if b.ctrlC {
+			lastCtrlC = true
+			return "", InputFromKeyboard, true, false // Ctrl+C: line was killed, submit empty — reprompt
 		}
-		return "", InputFromKeyboard, false, false // io.EOF: Ctrl+D
+		lines = append(lines, line)
+		sawPaste = sawPaste || b.pasted
+		sawSoftNewline = sawSoftNewline || b.soft
+		if !b.soft {
+			break
+		}
+		uiTerm.SetPrompt("… ")
 	}
+	text := strings.Join(lines, "\n")
 	source := InputFromKeyboard
-	if uiWatch.sawPaste {
+	if sawPaste {
 		source = InputFromPaste
-	}
-	if uiWatch.sawCtrlC {
-		lastCtrlC = true
-		return "", InputFromKeyboard, true, false // Ctrl+C: line was killed, submit empty — reprompt
+	} else if sawSoftNewline || len(lines) > 1 {
+		source = InputFromMultiline
 	}
 	lastCtrlC = false
-	return line, source, true, false
+	return text, source, true, false
 }
 
 // lastCtrlC is set by ttyReadLine when the returned (empty) line was the
