@@ -10,6 +10,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -29,6 +30,13 @@ type TurnResult struct {
 	Err      error
 }
 
+type retryTurn struct {
+	valid            bool
+	text             string
+	checkpointPrompt string
+	source           InputSource
+}
+
 // SessionController owns canonical messages and serializes all operations
 // that read or mutate them.
 type SessionController struct {
@@ -44,6 +52,7 @@ type SessionController struct {
 
 	stopped  bool
 	exitCode int
+	retry    retryTurn
 
 	turnObserver func()
 }
@@ -230,30 +239,73 @@ func (c *SessionController) runPostTurnHook() {
 	}
 }
 
+// RetryLastTurn re-runs the last failed prompt. The failed turn's user
+// message stays in the canonical transcript, so retry requests the next
+// model response rather than appending a duplicate user message.
+func (c *SessionController) RetryLastTurn() TurnResult {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if c.isStopped() {
+		return TurnResult{Handled: true, Err: context.Canceled}
+	}
+	c.mu.RLock()
+	retry := c.retry
+	c.mu.RUnlock()
+	if !retry.valid {
+		return TurnResult{Handled: true, Err: ErrNoTurnToRetry}
+	}
+	return c.runPromptAttempt(retry.text, retry.checkpointPrompt, retry.source, true)
+}
+
+// CanRetry reports whether the last failed prompt can be retried without
+// duplicating the user message or checkpoint.
+func (c *SessionController) CanRetry() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.retry.valid
+}
+
+// ErrNoTurnToRetry is returned when retry is requested without a failed
+// prompt to resume.
+var ErrNoTurnToRetry = errors.New("no failed turn to retry")
+
 // runPromptLocked executes one prompt turn. Keyboard prompts may expand
 // @file references; pasted and browser submissions are literal text and
 // must never read files or otherwise change meaning based on their prefix.
 func (c *SessionController) runPromptLocked(text, checkpointPrompt string, source InputSource) TurnResult {
+	return c.runPromptAttempt(text, checkpointPrompt, source, false)
+}
+
+// runPromptAttempt executes one prompt lifecycle. A retry reuses the failed
+// turn's saved user message, so it must not append the user text or create
+// another checkpoint. The explicit retry flag is important: a user may
+// deliberately re-type the same prompt, and that is a new turn, not a retry.
+func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, source InputSource, retry bool) TurnResult {
 	if c.isStopped() {
 		return TurnResult{Handled: true, Err: context.Canceled}
 	}
+
 	expanded := text
 	var attached []string
-	if source == InputFromKeyboard {
+	if source == InputFromKeyboard && !retry {
 		expanded, attached = expandFileRefs(text, c.sb.Root)
 	}
-	if len(attached) > 0 {
+	if !retry && len(attached) > 0 {
 		core.EmitStatusC(cDim, "  (attached: "+strings.Join(attached, ", ")+")")
 	}
-	c.Checkpoint(checkpointPrompt)
+	if !retry {
+		c.Checkpoint(checkpointPrompt)
+	}
 	turnStart := time.Now()
 	modifiedBefore := c.sb.ModifiedCount()
 	model := c.turnModel(text)
 
-	c.mu.Lock()
-	c.messages = append(c.messages, userMessage(expanded))
-	c.mu.Unlock()
-	core.EmitUser(expanded)
+	if !retry {
+		c.mu.Lock()
+		c.messages = append(c.messages, userMessage(expanded))
+		c.mu.Unlock()
+		core.EmitUser(expanded)
+	}
 
 	messages := c.Snapshot()
 	messages, turnErr := c.runTurnResult(model, messages, c.st)
@@ -266,24 +318,26 @@ func (c *SessionController) runPromptLocked(text, checkpointPrompt string, sourc
 	c.Persist()
 
 	if turnErr != nil {
+		c.mu.Lock()
+		c.retry = retryTurn{
+			valid:            true,
+			text:             text,
+			checkpointPrompt: checkpointPrompt,
+			source:           source,
+		}
+		c.mu.Unlock()
 		c.setExitCode(1)
 		return TurnResult{Messages: c.Snapshot(), Handled: true, Err: turnErr}
 	}
 
+	c.mu.Lock()
+	c.retry.valid = false
+	c.mu.Unlock()
 	notifyTurnDone(time.Since(turnStart))
 	checkBudget()
 	c.runPostTurnHook()
 	if fn := c.observer(); fn != nil {
 		fn()
-	}
-
-	// Keep long sessions bounded. This runs on the owner path so a frontend
-	// cannot observe a partially compacted transcript.
-	if estimateTokens(messages) > autoCompactTokens {
-		core.EmitStatusC(cDim, fmt.Sprintf("  (context ~%d tokens — auto-compacting)", estimateTokens(messages)))
-		messages = Compact(c.baseURL, auxModelFor(), messages, c.st)
-		c.Replace(messages)
-		c.Persist()
 	}
 	return TurnResult{Messages: c.Snapshot(), Handled: true, Err: c.stopErr()}
 }

@@ -422,7 +422,7 @@ type Options struct {
 	Runs           int    // -runs
 	Serve          string // -serve
 	ServeWrite     bool   // -serve-write
-	Tui            bool   // -tui
+	Tui            bool   // -tui (force full-screen TUI for any command)
 	Headless       bool   // -headless
 	PositionalRoot string // optional workdir arg (was flag.Arg(0))
 
@@ -651,9 +651,8 @@ func Run(opts Options) int {
 	}
 	st.Append(messages) // new session file starts with system prompt (+ resumed tail)
 
-	core.EmitStatus(fmt.Sprintf("agent ready — server=%s model=%s workdir=%s (Ctrl+C interrupts a turn, Ctrl+D quits)", baseURL, model, root))
-	core.EmitStatus(`trace: ⚙ = tool call | ✏ = file written/edited | ✗ = rejected | $ = command | ⧉ = subtask | """ = multi-line`)
-	core.EmitLine(`commands: /help /plan /init /verify /commit /rewind /stats /budget /models /effort /reload /fork /tree /ctx /compact /context /undo /resume /sessions /tools /model /allow /copy — Tab completes, ↑ recalls, ! runs shell, @file attaches`)
+	core.EmitStatus(fmt.Sprintf("computah · model=%s · server=%s · workdir=%s", model, baseURL, root))
+	core.EmitStatus("Ctrl+C interrupts a turn · Ctrl+D quits · /help lists commands")
 	if verifyCommand != "" {
 		core.EmitStatus(fmt.Sprintf("verify: `%s` runs after any turn that modifies files", verifyCommand))
 	}
@@ -685,16 +684,29 @@ func Run(opts Options) int {
 	inputCtx, stopInput := context.WithCancel(context.Background())
 	defer stopInput()
 	for {
-		core.EmitStatusC(cDim, statusLine(model, messages, root))
+		// Keep live session state on the input line instead of printing a
+		// separate status line before every prompt. Non-TTY input keeps the
+		// historical " > " prompt so scripted callers stay predictable.
+		prompt := "> "
+		if useTTY() {
+			prompt = inputPrompt(model, messages, root)
+		}
 		// waitForInput owns the complete broker wait. A queued dashboard
 		// prompt wakes an idle terminal read and is returned immediately;
 		// typed input and terminal pastes use the same submission shape.
-		submission, ok := waitForInput(inputCtx)
+		submission, ok := waitForInput(inputCtx, prompt)
 		if !ok {
 			break
 		}
 		input := submission.Text
 		if input == "" {
+			// A bare Enter retries a failed turn when one is available.
+			// Otherwise it is a no-op, as before.
+			if submission.Source == InputFromKeyboard && ctrl.CanRetry() {
+				result := ctrl.RetryLastTurn()
+				messages = ctrl.Snapshot()
+				emitTurnFailure(ctrl, result.Err)
+			}
 			continue
 		}
 		if submission.Source == InputFromBrowser {
@@ -717,6 +729,7 @@ func Run(opts Options) int {
 		if strings.HasPrefix(input, "/") {
 			if result := ctrl.RunCommand(input); result.Handled {
 				messages = ctrl.Snapshot()
+				emitTurnFailure(ctrl, result.Err)
 				continue
 			}
 		}
@@ -786,9 +799,7 @@ func Run(opts Options) int {
 		}
 		result := ctrl.Submit(input)
 		messages = ctrl.Snapshot()
-		if result.Err != nil && !errors.Is(result.Err, context.Canceled) {
-			core.EmitError(result.Err.Error())
-		}
+		emitTurnFailure(ctrl, result.Err)
 	}
 	ctrl.Shutdown()
 	sb.Summary()
@@ -801,6 +812,26 @@ func Run(opts Options) int {
 		}
 	}
 	return ctrl.ExitCode()
+}
+
+// inputPrompt places live session state on the input line. Keeping it in
+// the prompt avoids a separate status line before every turn while still
+// showing context pressure, model, and repository state.
+func inputPrompt(model string, messages []Message, root string) string {
+	return statusLine(model, messages, root) + " ❯ "
+}
+
+// emitTurnFailure shows a failed turn once and tells the user how to resume
+// it. Frontends own this final presentation; lower layers return the error
+// without also printing a duplicate.
+func emitTurnFailure(ctrl *SessionController, err error) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrNoTurnToRetry) {
+		return
+	}
+	core.EmitError("turn failed: " + err.Error())
+	if ctrl.CanRetry() {
+		core.EmitStatusC(cDim, "  press Enter to retry the saved turn, or type a new prompt")
+	}
 }
 
 // statusLine composes the dim per-prompt status: model · context pressure ·
@@ -820,7 +851,7 @@ func statusLine(model string, messages []Message, root string) string {
 		}
 		s += fmt.Sprintf(" (%s%s)", branch, dirty)
 	}
-	return truncateCells(s, core.TermWidth())
+	return truncateCells(s, max(1, core.TermWidth()-4))
 }
 
 // truncateCells limits a plain (unstyled) status line to the terminal width so

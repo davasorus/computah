@@ -619,13 +619,17 @@ const (
 // readInput reads one user message from the active frontend. TTY uses the
 // line editor; non-TTY reads the scanner channel. Paste payloads and
 // multiline blocks keep their bytes and are never mistaken for commands.
-func readInput(ctx context.Context) (InputSubmission, bool) {
+func readInput(ctx context.Context, prompt ...string) (InputSubmission, bool) {
+	inputPrompt := "> "
+	if len(prompt) > 0 && prompt[0] != "" {
+		inputPrompt = prompt[0]
+	}
 	if useTTY() {
 		ttyReadMu.Lock()
 		defer ttyReadMu.Unlock()
 		var ctrlCAt time.Time
 		for {
-			line, source, ok, canceled := ttyReadSubmission("> ")
+			line, source, ok, canceled := ttyReadSubmission(inputPrompt)
 			if canceled {
 				if ctx.Err() != nil {
 					return InputSubmission{}, false
@@ -730,8 +734,10 @@ func readChannelSubmission(line string) (InputSubmission, bool) {
 }
 
 // waitForInput reads an idle REPL submission. A browser submission wakes the
-// blocked TTY read first, then the broker returns that queued prompt.
-func waitForInput(ctx context.Context) (InputSubmission, bool) {
+// blocked TTY read first, then the broker returns that queued prompt. The
+// prompt is threaded through to the line editor so live session status stays
+// on the input line rather than in a separate pre-prompt status row.
+func waitForInput(ctx context.Context, prompt ...string) (InputSubmission, bool) {
 	// A prior cancellation may have observed no active reader. Clear that
 	// stale marker so it cannot cancel this fresh prompt.
 	clearActiveTTYReadCancel()
@@ -769,5 +775,5 @@ func waitForInput(ctx context.Context) (InputSubmission, bool) {
 			}
 		}
 	}()
-	return readInput(ctx)
+	return readInput(ctx, prompt...)
 }

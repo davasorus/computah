@@ -28,15 +28,28 @@ func (o *tuiOwner) persist() {
 	o.ctrl.Persist()
 }
 
-func (o *tuiOwner) runPrompt(text string) {
-	o.runPromptFrom(text, agent.InputFromKeyboard)
+func (o *tuiOwner) runPrompt(text string) error {
+	return o.runPromptFrom(text, agent.InputFromKeyboard)
 }
 
-func (o *tuiOwner) runPromptFrom(text string, source agent.InputSource) {
+func (o *tuiOwner) runPromptFrom(text string, source agent.InputSource) error {
 	result := o.ctrl.SubmitInput(text, source)
 	if !result.Handled {
 		core.EmitStatus("  " + text + " — this input was not handled")
+		return nil
 	}
+	return result.Err
+}
+
+// retryLastTurn re-runs the controller's saved failed prompt. The controller
+// keeps that prompt's user message and checkpoint, so retry does not duplicate
+// either one in the transcript.
+func (o *tuiOwner) retryLastTurn() error {
+	return o.ctrl.RetryLastTurn().Err
+}
+
+func (o *tuiOwner) canRetry() bool {
+	return o.ctrl.CanRetry()
 }
 
 func (o *tuiOwner) runShell(command string) {
