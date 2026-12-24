@@ -243,7 +243,7 @@
     var rowBody = el('span', 'b');
     var bodyText = text;
     if (kind === 'tool_call') {
-      bodyText = String(ev.tool || '') + '(' + text + ')' +
+      bodyText = String(ev.tool || '') + (text ? '(' + text + ')' : '') +
         (ev.meta && ev.meta.inline === '1' ? ' [inline]' : '');
     } else if (kind === 'tool_done') {
       bodyText = (ev.tool ? String(ev.tool) + ': ' : '') + text;

@@ -106,6 +106,7 @@ if (rows[0].text.indexOf('after') >= 0) {
   throw new Error('later assistant text jumped above the tool row: ' + summary);
 }
 if (rows[1].cls.indexOf('tool_call') < 0) throw new Error('tool row missing: ' + summary);
+if (rows[1].text.indexOf('read_file()') >= 0) throw new Error('empty args should not add parentheses: ' + summary);
 if (rows[2].cls.indexOf('assistant') < 0 || rows[2].text.indexOf('after') < 0) {
   throw new Error('later assistant row missing: ' + summary);
 }

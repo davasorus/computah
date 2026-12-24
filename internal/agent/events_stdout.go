@@ -68,8 +68,14 @@ func (s *stdoutSubscriber) OnEvent(e Event) {
 		if e.Meta["inline"] == "1" {
 			suffix = " [inline]"
 		}
+		// Show the tool name, but no synthetic parentheses when there is
+		// nothing to display. This keeps argument-free calls readable.
+		text := ""
+		if e.Text != "" {
+			text = "(" + core.LogSafe(e.Text) + ")"
+		}
 		st := core.StyleFor(EvToolCall)
-		s.println(tint(cDim, st.Pad()+st.Glyph+" "+core.LogSafe(e.Tool)+"("+core.LogSafe(e.Text)+")"+suffix))
+		s.println(tint(cDim, st.Pad()+st.Glyph+" "+core.LogSafe(e.Tool)+text+suffix))
 	case EvToolDone:
 		if e.Text != "" {
 			st := core.StyleFor(EvToolDone)

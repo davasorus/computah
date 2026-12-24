@@ -536,7 +536,11 @@ func (m *tuiModel) applyEvent(e core.Event) {
 			suffix = " [inline]"
 		}
 		st := core.StyleFor(core.EvToolCall)
-		m.appendLine(styleForRole(st.Role).Render(st.Pad() + st.Glyph + " " + e.Tool + "(" + e.Text + ")" + suffix))
+		text := ""
+		if e.Text != "" {
+			text = "(" + e.Text + ")"
+		}
+		m.appendLine(styleForRole(st.Role).Render(st.Pad() + st.Glyph + " " + e.Tool + text + suffix))
 	case core.EvToolDone:
 		if e.Text != "" {
 			st := core.StyleFor(core.EvToolDone)

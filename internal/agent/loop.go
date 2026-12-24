@@ -329,22 +329,23 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 				if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
 					args = map[string]any{}
 				}
-				emitToolCall(call.Function.Name, preview(call.Function.Arguments))
+				emitToolCall(call.Function.Name, toolCallDisplay(call.Function.Name, call.Function.Arguments))
 				if readOnlyTools[call.Function.Name] {
 					wg.Add(1)
 					go func(idx int, name string, a map[string]any) {
 						defer wg.Done()
-						results[idx] = sb.Execute(name, a)
+						results[idx] = sb.execute(name, a, false)
 					}(i, call.Function.Name, args)
 				} else {
 					// Wait for any in-flight parallel reads to finish before a
 					// side-effecting call, so ordering of effects is preserved.
 					wg.Wait()
-					results[i] = sb.Execute(call.Function.Name, args)
+					results[i] = sb.execute(call.Function.Name, args, false)
 				}
 			}
 			wg.Wait()
 			for i, call := range reply.ToolCalls {
+				emitToolResultSummary(call.Function.Name, results[i])
 				messages = append(messages, Message{
 					Role:       "tool",
 					ToolCallID: call.ID,
@@ -389,8 +390,9 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 			if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
 				args = map[string]any{}
 			}
-			emitToolCallInline(call.Function.Name, preview(call.Function.Arguments))
-			result := sb.Execute(call.Function.Name, args)
+			emitToolCallInline(call.Function.Name, toolCallDisplay(call.Function.Name, call.Function.Arguments))
+			result := sb.execute(call.Function.Name, args, false)
+			emitToolResultSummary(call.Function.Name, result)
 			lastErr = strings.HasPrefix(result, "ERROR")
 
 			// No real tool_call_id exists on the assistant message, so feed

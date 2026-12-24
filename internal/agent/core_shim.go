@@ -43,6 +43,7 @@ var (
 	emitBusy           = core.EmitBusy
 	emitToolCall       = core.EmitToolCall
 	emitToolCallInline = core.EmitToolCallInline
+	emitToolDone       = core.EmitToolDone
 	emitStats          = core.EmitStats
 	emitOverwrite      = core.EmitOverwrite
 	emitClear          = core.EmitClear
