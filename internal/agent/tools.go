@@ -214,12 +214,6 @@ func canClaimToolName(owner, name string) bool {
 	return !ok || t.owner == owner
 }
 
-func registeredToolCount() int {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	return len(registry)
-}
-
 // registeredTools returns a point-in-time copy of the registry for display
 // and tests. The copy is safe after the lock is released; handlers and schema
 // maps are immutable once published.
