@@ -19,7 +19,10 @@
 package agent
 
 import (
+	"strings"
 	"sync"
+
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/davasorus/computah/internal/core"
 )
@@ -42,12 +45,53 @@ func (s *stdoutSubscriber) eraseOverwriteLocked() {
 	}
 }
 
-// println erases any open overwrite line, then prints a normal line.
-func (s *stdoutSubscriber) println(line string) {
+// printlnStyled erases any open overwrite line, sanitizes and wraps the
+// text, then applies color. Applying ANSI
+// before wrapping makes the escape bytes look like content to the sanitizer.
+func (s *stdoutSubscriber) printlnStyled(line, color string, raw bool) {
 	s.mu.Lock()
 	s.eraseOverwriteLocked()
 	s.mu.Unlock()
-	outputLine(core.LogSafe(line))
+	rendered := displayLine(line, layoutWidth(), raw)
+	if color != "" {
+		rendered = tint(color, rendered)
+	}
+	outputLine(rendered)
+}
+
+// toolCallLine keeps a tool call readable when its arguments need to wrap.
+// The first row identifies the tool; continuation rows align under the
+// argument text rather than leaving a lone glyph on a narrow terminal.
+func toolCallLine(st core.EventStyle, tool, text, suffix string) string {
+	name := strings.TrimSpace(st.Pad() + st.Glyph + " " + tool)
+	args := text + suffix
+	width := layoutWidth()
+	if ansi.StringWidth(name+args) <= width {
+		return name + args
+	}
+	// A pathological tool name can be wider than the viewport. Keep the
+	// glyph attached to the first chunk instead of letting the wrapper treat
+	// it as a separate word and orphaning it on its own row.
+	if ansi.StringWidth(name)+1 > width {
+		prefix := st.Pad() + st.Glyph + " "
+		body := tool + text + suffix
+		if ansi.StringWidth(prefix) >= width {
+			return wrapBlock(st.Pad()+st.Glyph+" "+body, width)
+		}
+		firstWidth := max(1, width-ansi.StringWidth(prefix))
+		first := ansi.Truncate(body, firstWidth, "")
+		rest := strings.TrimPrefix(body, first)
+		var b strings.Builder
+		b.WriteString(prefix + first)
+		if rest != "" {
+			b.WriteString("\n")
+			appendWrapped(&b, "  ", "  ", rest, width)
+		}
+		return b.String()
+	}
+	var b strings.Builder
+	appendWrapped(&b, name, "  ", args, width)
+	return b.String()
 }
 
 func (s *stdoutSubscriber) OnEvent(e Event) {
@@ -75,39 +119,38 @@ func (s *stdoutSubscriber) OnEvent(e Event) {
 			text = "(" + core.LogSafe(e.Text) + ")"
 		}
 		st := core.StyleFor(EvToolCall)
-		s.println(tint(cDim, st.Pad()+st.Glyph+" "+core.LogSafe(e.Tool)+text+suffix))
+		s.printlnStyled(toolCallLine(st, core.LogSafe(e.Tool), text, suffix), cDim, false)
 	case EvToolDone:
 		if e.Text != "" {
 			st := core.StyleFor(EvToolDone)
-			s.println(tint(cDim, st.Pad()+st.Glyph+" "+core.LogSafe(e.Text)))
+			s.printlnStyled(st.Pad()+st.Glyph+" "+e.Text, cDim, false)
 		}
+	case EvApproval:
+		// Approvals are interactive transcript entries. Web mode renders
+		// buttons; the terminal broker renders its own panel. Ignore the
+		// bus copy here so one request never appears twice.
+		return
 	case EvError:
 		color := e.Color
 		if color == "" {
 			color = core.ANSIForRole(core.RoleError)
 		}
-		s.println(tint(color, core.LogSafe(e.Text)))
+		s.printlnStyled(e.Text, color, false)
 	case EvStatus:
-		if e.Color != "" {
-			s.println(tint(e.Color, core.LogSafe(e.Text)))
-		} else {
-			s.println(core.LogSafe(e.Text))
-		}
+		s.printlnStyled(e.Text, e.Color, false)
 	case EvThinking:
 		// Thinking progress is handled by the live spinner today; the bus
 		// event exists for the TUI/dashboard. stdout stays quiet to avoid
 		// double-rendering against the spinner.
 	case EvStats:
-		s.println(tint(core.ANSIForRole(core.RoleDim), core.LogSafe(e.Text)))
+		s.printlnStyled(e.Text, core.ANSIForRole(core.RoleDim), false)
 	case EvLine:
 		if e.Meta["raw"] == "1" {
 			// Diff text carries computah's SGR styling plus file content.
 			// Preserve styling but strip cursor/OSC/DCS sequences.
-			s.println(core.TermSafe(e.Text))
-		} else if e.Color != "" {
-			s.println(tint(e.Color, core.LogSafe(e.Text)))
+			s.printlnStyled(e.Text, "", true)
 		} else {
-			s.println(core.LogSafe(e.Text))
+			s.printlnStyled(e.Text, e.Color, false)
 		}
 	case EvUser:
 		// The user already sees what they typed; no echo needed on stdout.
@@ -132,7 +175,7 @@ func (s *stdoutSubscriber) onOverwrite(e Event) {
 	if e.Meta["clear"] == "1" {
 		return
 	}
-	line := safeText
+	line := truncateCells(safeText, max(1, layoutWidth()-1))
 	if e.Color != "" {
 		line = tint(e.Color, line)
 	}

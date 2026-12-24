@@ -409,6 +409,9 @@ func loadSession(path string, tail int) ([]Message, error) {
 		}
 		msgs = append(msgs, m)
 	}
+	if tail < 0 {
+		tail = 0
+	}
 	if len(msgs) > tail {
 		msgs = msgs[len(msgs)-tail:]
 	}
