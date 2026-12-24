@@ -104,15 +104,6 @@ func shortPrompt(s string) string {
 	return s + " "
 }
 
-// oneLinePreview keeps a status line within the current terminal width.
-// Display paths must not rely on the terminal's implicit wrap: the final
-// column is left free, and continuation rows would lose the command's visual
-// gutter. Full values stay in the model context and allowlist.
-func oneLinePreview(s string, width int) string {
-	s = strings.Join(strings.Fields(cleanBlock(s, false)), " ")
-	return ansi.Truncate(s, max(1, width-1), "…")
-}
-
 func commandStatusLine(prefix, command, suffix string) string {
 	command = strings.Join(strings.Fields(cleanBlock(command, false)), " ")
 	suffix = strings.Join(strings.Fields(cleanBlock(suffix, false)), " ")
