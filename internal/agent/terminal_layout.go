@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -103,6 +104,23 @@ func shortPrompt(s string) string {
 	return s + " "
 }
 
+func commandStatusLine(prefix, command, suffix string) string {
+	command = strings.Join(strings.Fields(cleanBlock(command, false)), " ")
+	suffix = strings.Join(strings.Fields(cleanBlock(suffix, false)), " ")
+	width := max(1, layoutWidth()-1)
+	prefix = ansi.Truncate(prefix, width, "…")
+	remaining := max(0, width-ansi.StringWidth(prefix))
+	// Reserve room for the command before the reason. On a narrow row, a
+	// verbose reason must not reduce the command to its first word.
+	const minCommandWidth = 12
+	if ansi.StringWidth(suffix) > max(0, remaining-minCommandWidth) {
+		suffix = ansi.Truncate(suffix, max(0, remaining-minCommandWidth), "…")
+	}
+	commandWidth := max(1, remaining-ansi.StringWidth(suffix))
+	command = ansi.Truncate(command, commandWidth, "…")
+	return ansi.Truncate(prefix+command+suffix, width, "…")
+}
+
 // approvalPanel renders a visually distinct approval request. Every line is
 // bounded to the viewport. The short action line and the input prompt make
 // the required decision unambiguous.
@@ -127,8 +145,14 @@ func approvalPanel(title string, rows [][2]string, actions string) string {
 		if label != "" {
 			prefix += ": "
 		}
+		// Approval rows are the security decision itself: do not hide the tail
+		// of a command or path behind an ellipsis. Wrap the complete value
+		// under the label and keep one column free for the terminal.
 		continuation := "  │ " + strings.Repeat(" ", max(0, ansi.StringWidth(prefix)-4))
-		appendWrapped(&body, prefix, continuation, value, width)
+		body.WriteString("\n")
+		var row strings.Builder
+		appendWrapped(&row, prefix, continuation, value, max(1, width-1))
+		body.WriteString(row.String())
 	}
 	body.WriteString("\n  │")
 	appendWrapped(&body, "  │ ", "  │ ", actions, width)
@@ -188,13 +212,19 @@ type viewportWriter struct {
 	buf    []byte
 	width  func() int
 	prefix string
+
+	// Terminal output is a preview. The command result still retains the
+	// complete bounded tail for the model and for callers.
+	maxLines int
+	lines    int
+	dropped  int
 }
 
 func newViewportWriter(width func() int, prefix string) *viewportWriter {
 	if width == nil {
 		width = layoutWidth
 	}
-	return &viewportWriter{width: width, prefix: prefix}
+	return &viewportWriter{width: width, prefix: prefix, maxLines: 12}
 }
 
 func (w *viewportWriter) Write(p []byte) (int, error) {
@@ -214,21 +244,31 @@ func (w *viewportWriter) Write(p []byte) (int, error) {
 }
 
 func (w *viewportWriter) writeLineLocked(line string) {
-	width := max(1, w.width()-ansi.StringWidth(w.prefix))
+	// Keep the last terminal column unused. A row filled to exactly the
+	// terminal width can trigger an extra auto-wrap on some terminals.
+	width := max(1, w.width()-ansi.StringWidth(w.prefix)-1)
 	for _, part := range strings.Split(wrapBlock(cleanBlock(line, true), width), "\n") {
+		if w.maxLines > 0 && w.lines >= w.maxLines {
+			w.dropped++
+			continue
+		}
 		outputText(w.prefix + part + "\n")
+		w.lines++
 	}
 }
 
-// Flush emits a final partial line. It must be called after the command
-// exits so output without a trailing newline is not lost.
+// Flush emits a final partial line and, when the preview limit was reached,
+// a compact truncation notice. It must be called after the command exits so
+// output without a trailing newline is not lost.
 func (w *viewportWriter) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(w.buf) == 0 {
-		return
+	if len(w.buf) > 0 {
+		line := string(w.buf)
+		w.buf = nil
+		w.writeLineLocked(line)
 	}
-	line := string(w.buf)
-	w.buf = nil
-	w.writeLineLocked(line)
+	if w.dropped > 0 {
+		outputText(w.prefix + fmt.Sprintf("… %d more output rows not shown", w.dropped) + "\n")
+	}
 }

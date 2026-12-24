@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -118,6 +119,35 @@ func TestSessionControllerPromptLifecyclePersists(t *testing.T) {
 		if !strings.Contains(string(data), want) {
 			t.Fatalf("persisted transcript missing %q:\n%s", want, data)
 		}
+	}
+}
+
+func TestSessionControllerShellDoesNotDuplicateStreamedOutput(t *testing.T) {
+	preserveRuntime(t)
+	StartRuntime()
+	t.Cleanup(CancelRuntime)
+	ctrl, _ := newTestController(t, "http://unused", t.TempDir(), nil)
+
+	var terminal bytes.Buffer
+	restore := SetOutputSink(NewWriterOutputSink(&terminal, true))
+	t.Cleanup(restore)
+	unsub := bus.Subscribe(stdoutSub)
+	t.Cleanup(unsub)
+
+	result := ctrl.RunShell("printf 'streamed once'")
+	if result.Err != nil || result.ExitCode != 0 {
+		t.Fatalf("shell result: %+v", result)
+	}
+	if got := strings.Count(terminal.String(), "streamed once"); got != 1 {
+		t.Fatalf("terminal printed shell output %d times, want once: %q", got, terminal.String())
+	}
+	msgs := ctrl.Snapshot()
+	if len(msgs) == 0 {
+		t.Fatal("shell command did not add context")
+	}
+	last := msgs[len(msgs)-1]
+	if last.Origin != core.OriginHarness || !strings.Contains(last.Content, "streamed once") {
+		t.Fatalf("shell output missing from model context: %+v", last)
 	}
 }
 

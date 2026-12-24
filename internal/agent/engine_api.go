@@ -124,7 +124,7 @@ func RegisterTools(ts ...Tool) { registerTools(ts...) }
 
 // MarkReadOnly flags a tool name as read-only (safe under plan mode, eligible
 // for parallel execution).
-func MarkReadOnly(name string) { readOnlyTools[name] = true }
+func MarkReadOnly(name string) { setToolReadOnly(name, true) }
 
 // ToolRegistrations are functions that register tools into the engine at
 // startup. Tool packages append their registrar here (via cmd wiring) so the
@@ -183,6 +183,8 @@ type RegistrySnapshot struct {
 
 // SnapshotRegistry returns the current registry state.
 func SnapshotRegistry() RegistrySnapshot {
+	registryMu.RLock()
+	defer registryMu.RUnlock()
 	idx := make(map[string]Tool, len(toolByName))
 	for k, v := range toolByName {
 		idx[k] = v
@@ -191,16 +193,29 @@ func SnapshotRegistry() RegistrySnapshot {
 }
 
 // RestoreRegistry restores a previously captured registry state.
-func RestoreRegistry(s RegistrySnapshot) { registry, toolByName = s.reg, s.idx }
+func RestoreRegistry(s RegistrySnapshot) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	registry, toolByName = s.reg, s.idx
+	buildToolSchemasLocked()
+}
 
 // ResetRegistry clears the registry (tests set up a known state after).
-func ResetRegistry() { registry, toolByName = nil, map[string]Tool{} }
+func ResetRegistry() {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	registry, toolByName = nil, map[string]Tool{}
+}
 
 // LookupTool returns a registered tool by name.
-func LookupTool(name string) (Tool, bool) { t, ok := toolByName[name]; return t, ok }
+func LookupTool(name string) (Tool, bool) { return lookupRegisteredTool(name) }
 
 // DeleteTool removes a tool from the registry by name.
-func DeleteTool(name string) { delete(toolByName, name) }
+func DeleteTool(name string) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	delete(toolByName, name)
+}
 
 // UnregisterTools removes tools by name from the registry (used by tests and
 // the tool-dedup path).

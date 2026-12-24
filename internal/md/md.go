@@ -18,8 +18,10 @@ package md
 import (
 	"bytes"
 	"fmt"
+	"html"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/davasorus/computah/internal/core"
@@ -146,10 +148,25 @@ func (m *Writer) handleLine(line string) {
 func (m *Writer) emitLine(line string) {
 	line = core.StripEscapes(line)
 	if m.useColor() {
-		_, _ = fmt.Fprintln(m.output(), WrapANSI(m.renderLine(line), core.TermWidth()))
+		// Preserve fenced code (HTML examples belong there) and the fence
+		// delimiter itself. Outside fences, model HTML/XML is markup, not
+		// terminal text, so show its readable text content instead.
+		rendered := line
+		skip := false
+		if !m.inFence && !strings.HasPrefix(strings.TrimSpace(line), "```") {
+			hadContent := strings.TrimSpace(line) != ""
+			rendered = stripHTMLForTerminalLine(line)
+			skip = hadContent && rendered == ""
+		}
+		if !skip {
+			_, _ = fmt.Fprintln(m.output(), WrapANSI(m.renderLine(rendered), core.TermWidth()))
+		}
 	} else {
 		_, _ = fmt.Fprintln(m.output(), line) // byte-exact markdown for pipes/NO_COLOR
 	}
+	// The dashboard has a DOM-safe markdown renderer and needs the original
+	// line. The terminal is a text surface: it must not show raw HTML/XML
+	// markup from a model answer.
 	m.emitAssistant(line)
 }
 
@@ -202,6 +219,114 @@ func (m *Writer) Flush() {
 	m.inFence = false
 }
 
+// htmlTag matches markup-shaped runs. It is deliberately conservative: the
+// first character must be a letter, '/', '!', or '?'. Comparisons such as
+// "x < y > z" stay literal. Code spans and fences are protected by the
+// caller, so examples such as `<details>` remain visible there.
+var htmlTag = regexp.MustCompile(`</?[A-Za-z][^>]*>|<!--[\s\S]*?-->|<![^>]*>|<\?[\s\S]*?\?>`)
+
+// htmlBlockTags separate structural HTML/XML elements in a terminal. Inline
+// elements such as <code>, <strong>, and <span> are removed without adding a
+// space so their text stays attached to the surrounding sentence.
+var htmlBlockTags = map[string]bool{
+	"address": true, "article": true, "aside": true, "blockquote": true,
+	"body": true, "br": true, "caption": true, "dd": true, "details": true,
+	"dialog": true, "div": true, "dl": true, "dt": true, "fieldset": true,
+	"figcaption": true, "figure": true, "footer": true, "form": true,
+	"h1": true, "h2": true, "h3": true, "h4": true, "h5": true, "h6": true,
+	"head": true, "header": true, "hr": true, "html": true, "li": true,
+	"main": true, "nav": true, "ol": true, "p": true, "pre": true,
+	"section": true, "summary": true, "table": true, "tbody": true,
+	"td": true, "tfoot": true, "th": true, "thead": true, "title": true,
+	"tr": true, "ul": true,
+}
+
+var htmlTagName = regexp.MustCompile(`^</?\s*([A-Za-z0-9]+)`)
+var htmlDropElement = []*regexp.Regexp{
+	regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script\s*>`),
+	regexp.MustCompile(`(?is)<style\b[^>]*>.*?</style\s*>`),
+	regexp.MustCompile(`(?is)<template\b[^>]*>.*?</template\s*>`),
+	regexp.MustCompile(`(?is)<noscript\b[^>]*>.*?</noscript\s*>`),
+}
+
+// stripHTMLForTerminalLine converts one line of model HTML/XML into readable
+// terminal text. Inline markup is removed, block markup becomes a space, and
+// entities are decoded. Backtick spans are left alone so a model can still
+// show literal markup as inline code.
+func stripHTMLForTerminalLine(s string) string {
+	parts := strings.Split(s, "`")
+	for i, part := range parts {
+		if i%2 == 1 {
+			continue // inline code
+		}
+		for _, re := range htmlDropElement {
+			part = re.ReplaceAllString(part, "")
+		}
+		part = htmlTag.ReplaceAllStringFunc(part, func(tag string) string {
+			match := htmlTagName.FindStringSubmatch(tag)
+			if len(match) == 2 && htmlBlockTags[strings.ToLower(match[1])] {
+				return " "
+			}
+			return ""
+		})
+		parts[i] = html.UnescapeString(part)
+	}
+	s = strings.Join(parts, "`")
+	// Preserve indentation that belongs to the source line. Tags at the
+	// edges collapse to spaces, which we trim without losing indentation.
+	indent := s[:len(s)-len(strings.TrimLeft(s, " \t"))]
+	body := strings.TrimSpace(s)
+	if body == "" {
+		return ""
+	}
+	return indent + body
+}
+
+// stripHTMLForTerminal prepares a complete assistant block. Fenced code
+// blocks are copied verbatim. Tag-only structural lines are omitted, and
+// blank runs are collapsed so details/summary wrappers do not leave a trail
+// of empty rows in the transcript.
+func stripHTMLForTerminal(src string) string {
+	lines := strings.Split(src, "\n")
+	out := make([]string, 0, len(lines))
+	inFence := false
+	for _, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			out = append(out, line)
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			out = append(out, line)
+			continue
+		}
+		hadContent := strings.TrimSpace(line) != ""
+		line = stripHTMLForTerminalLine(line)
+		if hadContent && line == "" {
+			continue // structural wrapper only
+		}
+		out = append(out, line)
+	}
+	// Keep at most one blank line between paragraphs.
+	collapsed := make([]string, 0, len(out))
+	blank := false
+	for _, line := range out {
+		if strings.TrimSpace(line) == "" {
+			if len(collapsed) > 0 && !blank {
+				collapsed = append(collapsed, "")
+			}
+			blank = true
+			continue
+		}
+		collapsed = append(collapsed, line)
+		blank = false
+	}
+	for len(collapsed) > 0 && collapsed[len(collapsed)-1] == "" {
+		collapsed = collapsed[:len(collapsed)-1]
+	}
+	return strings.Join(collapsed, "\n")
+}
+
 func (m *Writer) renderLine(line string) string {
 	trimmed := strings.TrimSpace(line)
 	// Fence delimiters toggle state and render as a dim rule with the
@@ -249,6 +374,11 @@ func (m *Writer) renderLine(line string) string {
 // and this keeps its tables/headings/emphasis identical to the CLI's
 // streaming renderer. Both go through the same mdtable + renderLine code.
 func RenderMarkdownBlock(src string, color bool, maxWidth int) string {
+	// The TUI renders assistant text as a block. Convert HTML/XML wrappers
+	// before the markdown pass so <details> and similar model output does
+	// not appear as literal tag soup. Fenced code and inline code are kept
+	// verbatim. The dashboard still receives the original markdown.
+	src = stripHTMLForTerminal(src)
 	lines := strings.Split(src, "\n")
 	var out []string
 	w := &Writer{}

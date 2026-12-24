@@ -328,3 +328,57 @@ func TestTUIReflowCachesUnchangedAssistantBlocks(t *testing.T) {
 		t.Fatal("changed assistant block must re-render")
 	}
 }
+
+func TestTUIInputGrowsAndShrinksWithTyping(t *testing.T) {
+	m := newTUIModel(func(string) {}, nil, nil)
+	m.width, m.height = 40, 12
+	m.applySize()
+	if got := m.input.Height(); got != 1 {
+		t.Fatalf("initial input height = %d, want 1", got)
+	}
+	initialVPHeight := m.vp.Height
+
+	long := strings.Repeat("word ", 30)
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(long)})
+	m = updated.(*tuiModel)
+	if got := m.input.Height(); got <= 1 {
+		t.Fatalf("input did not grow while typing: height=%d value=%q", got, m.input.Value())
+	}
+	if m.vp.Height >= initialVPHeight {
+		t.Fatalf("transcript viewport did not yield space to composer: vp=%d initial=%d", m.vp.Height, initialVPHeight)
+	}
+
+	// Clear the wrapped value through the normal update path. One backspace
+	// would leave the same long value in place, so it must stay multi-row.
+	m.input.SetValue("")
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(" ")})
+	m = updated.(*tuiModel)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	m = updated.(*tuiModel)
+	if got := m.input.Height(); got != 1 {
+		t.Fatalf("input did not shrink after clearing wrapped text: height=%d value=%q", got, m.input.Value())
+	}
+
+	m.input.SetValue("line one\nline two\nline three")
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(" ")})
+	m = updated.(*tuiModel)
+	if got := m.input.Height(); got != 3 {
+		t.Fatalf("multiline input height = %d, want 3", got)
+	}
+}
+
+func TestTUIInputHeightAccountsForPromptAndWideRunes(t *testing.T) {
+	m := newTUIModel(func(string) {}, nil, nil)
+	m.width, m.height = 12, 10
+	m.applySize()
+	// The prompt consumes part of the textarea width; a raw width division
+	// would undercount wrapped rows and leave the frame one row too tall.
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("你好世界你好世界")})
+	m = updated.(*tuiModel)
+	if got := m.input.Height(); got < 2 {
+		t.Fatalf("wide input did not wrap: height=%d width=%d", got, m.input.Width())
+	}
+	if view := m.View(); lipgloss.Height(view) > m.height {
+		t.Fatalf("frame height %d exceeds terminal %d:\n%s", lipgloss.Height(view), m.height, view)
+	}
+}

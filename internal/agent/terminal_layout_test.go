@@ -71,6 +71,16 @@ func TestApprovalPanelFitsNarrowTerminal(t *testing.T) {
 					t.Fatalf("approval choice %q is missing or truncated: %q", action, panel)
 				}
 			}
+			// The approval panel must retain the complete command and
+			// directory; clipping either can hide a dangerous tail. Compare
+			// without whitespace because wrapping can split a path mid-word.
+			compactPanel := strings.Join(strings.Fields(strings.ReplaceAll(panel, "│", "")), "")
+			for _, detail := range []string{command, dir} {
+				compactDetail := strings.Join(strings.Fields(detail), "")
+				if !strings.Contains(compactPanel, compactDetail) {
+					t.Fatalf("approval detail was not fully visible: %q", panel)
+				}
+			}
 		})
 	}
 }
@@ -111,24 +121,26 @@ func TestToolCallFitsNarrowTerminal(t *testing.T) {
 
 	s := &stdoutSubscriber{}
 	s.OnEvent(Event{Kind: EvToolCall, Tool: "fetch_url", Text: "https://example.com/a/very/long/path/that/must/remain/readable"})
-	assertViewport(t, strings.TrimSuffix(buf.String(), "\n"), 36)
+	assertViewport(t, strings.TrimSuffix(buf.String(), "\n"), 35)
 	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
-	if len(lines) < 2 {
-		t.Fatalf("long tool call did not wrap: %q", buf.String())
+	if len(lines) != 1 {
+		t.Fatalf("long tool call should use one bounded row: %q", buf.String())
 	}
-	if strings.TrimSpace(lines[0]) == "⚙" {
-		t.Fatalf("tool glyph was orphaned on its own row: %q", buf.String())
+	for _, want := range []string{"⚙", "fetch_url", "…", "https://example.com"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("tool call missing %q: %q", want, buf.String())
+		}
 	}
 
 	buf.Reset()
 	s.OnEvent(Event{Kind: EvToolCall, Tool: strings.Repeat("very-long-tool-name", 3), Text: "value"})
-	assertViewport(t, strings.TrimSuffix(buf.String(), "\n"), 36)
+	assertViewport(t, strings.TrimSuffix(buf.String(), "\n"), 35)
 	lines = strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "⚙" {
-		t.Fatalf("long tool name orphaned the tool glyph: %q", buf.String())
+	if len(lines) != 1 || !strings.Contains(buf.String(), "…") {
+		t.Fatalf("long tool name was not bounded: %q", buf.String())
 	}
 	if !strings.Contains(buf.String(), "value") {
-		t.Fatalf("long tool name lost arguments: %q", buf.String())
+		t.Fatalf("long tool name hid its arguments: %q", buf.String())
 	}
 }
 
@@ -182,6 +194,75 @@ func TestViewportWriterWrapsStreamingOutput(t *testing.T) {
 	for _, line := range strings.Split(got, "\n") {
 		if !strings.HasPrefix(line, "  │ ") {
 			t.Fatalf("command output lost its gutter: %q", line)
+		}
+	}
+}
+
+func TestViewportWriterKeepsContinuationGutterAndPreviewBound(t *testing.T) {
+	var buf bytes.Buffer
+	oldSink := outputState.sink
+	outputState.sink = &writerSink{out: &buf, terminal: true}
+	t.Cleanup(func() { outputState.sink = oldSink })
+
+	w := newViewportWriter(func() int { return 44 }, "  │ ")
+	_, _ = io.WriteString(w, "./internal/agent/foo.go:123: this is a very long grep match that wraps inside the gutter\n")
+	for i := 0; i < 20; i++ {
+		_, _ = fmt.Fprintf(w, "match-%02d %s\n", i, strings.Repeat("x", 80))
+	}
+	w.Flush()
+	got := strings.TrimSuffix(buf.String(), "\n")
+	assertViewport(t, got, 43)
+	lines := strings.Split(got, "\n")
+	if len(lines) != 13 { // 12 preview rows plus one truncation notice
+		t.Fatalf("preview lines = %d, want 13: %q", len(lines), got)
+	}
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "  │ ") {
+			t.Fatalf("line %d lost its gutter: %q", i+1, line)
+		}
+	}
+	if !strings.Contains(lines[len(lines)-1], "more output rows not shown") {
+		t.Fatalf("truncation notice missing: %q", got)
+	}
+	if strings.Contains(got, "match-19") {
+		t.Fatalf("terminal printed output beyond the preview bound: %q", got)
+	}
+}
+
+func TestCommandStatusLineStaysOnOneRow(t *testing.T) {
+	withTerminalWidth(t, 44)
+	longCommand := "grep -RInE 'some very long pattern with many alternatives' ./internal ./cmd ./docs ./README.md"
+	got := commandStatusLine("  $ ", longCommand, " (auto: read-only)")
+	assertViewport(t, got, 43)
+	if strings.Contains(got, "\n") {
+		t.Fatalf("command status wrapped into terminal rows: %q", got)
+	}
+	for _, want := range []string{"  $ ", "grep", "some", "…", "(auto: read-only)"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("command status missing %q: %q", want, got)
+		}
+	}
+
+	got = commandStatusLine("  $ ", longCommand, " (auto: allow rule)")
+	assertViewport(t, got, 43)
+	if strings.Contains(got, "/mnt/c/Users") || strings.Contains(got, "allow rule grep") {
+		t.Fatalf("allow-rule status repeated the command or scope: %q", got)
+	}
+	for _, want := range []string{"  $ ", "grep", "…", "(auto: allow rule)"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("allow-rule status missing %q: %q", want, got)
+		}
+	}
+}
+
+func TestAllowlistConfirmationDoesNotRepeatCommandOrScope(t *testing.T) {
+	withTerminalWidth(t, 44)
+	msg := "    (allow rule saved — /allow to manage)"
+	got := displayLine(msg, layoutWidth(), false)
+	assertViewport(t, got, 44)
+	for _, forbidden := range []string{"/mnt/c/Users", "grep -RInE"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("confirmation repeated a long approval detail %q: %q", forbidden, got)
 		}
 	}
 }

@@ -48,7 +48,7 @@ func RunInfoCommand(cmd, baseURL, model string, messages []Message, st *SessionS
 	case "/tools":
 		var b strings.Builder
 		b.WriteString("available tools:\n")
-		for _, t := range registry {
+		for _, t := range registeredTools() {
 			fmt.Fprintf(&b, "  %-24s %s\n", t.Name, firstSentence(t.Desc))
 		}
 		return b.String(), true
