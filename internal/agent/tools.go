@@ -1424,25 +1424,23 @@ func (s *Sandbox) toolRunCommand(a toolArgs) string {
 	// Human in the loop: mutating commands need explicit approval.
 	// Read-only commands on the allowlist run without the prompt.
 	if builtinAutoApproved(cmdStr) {
-		emitLineC(cDim, fmt.Sprintf("  $ %s (auto-approved: read-only)", core.LogSafe(cmdStr)))
-	} else if rule, ok := userAllowAutoApproveIn(cmdStr, s.Root); ok {
-		emitLineC(cDim, fmt.Sprintf("  $ %s (auto-approved: allow rule %s)", core.LogSafe(cmdStr), core.LogSafe(rule.String())))
+		emitLineC(cDim, commandStatusLine("  $ ", cmdStr, " (auto: read-only)"))
+	} else if _, ok := userAllowAutoApproveIn(cmdStr, s.Root); ok {
+		emitLineC(cDim, commandStatusLine("  $ ", cmdStr, " (auto: allow rule)"))
 	} else if assumeYes {
-		emitLineC(cDim, fmt.Sprintf("  $ %s (auto-approved: -yes)", core.LogSafe(cmdStr)))
+		emitLineC(cDim, commandStatusLine("  $ ", cmdStr, " (auto: -yes)"))
 	} else {
-		emitLineC(cDim, "  $ "+core.LogSafe(cmdStr))
+		emitLineC(cDim, commandStatusLine("  $ ", cmdStr, ""))
 		notifyApproval("run: " + cmdStr)
 		switch approvals.requestCommand(cmdStr, s.Root) {
 		case approveOnce:
 			emitLine("    ✓ approved: run once")
 		case approveAlways:
-			exactRule := normalizeCommand(cmdStr)
 			if msg := appendExactAllow(cmdStr, s.Root); msg != "" {
 				emitLine("    (allowlist error: " + msg + " — running once anyway)")
 			} else {
-				rule := allowRule{Kind: allowKindExact, Value: exactRule, Scope: canonicalScope(s.Root)}
-				emitLine("    ✓ approved: always allow the exact command")
-				emitLine(fmt.Sprintf("    (added allow rule %s — use %s to list or revoke)", rule.describe(), "/allow"))
+				emitLine("    ✓ approved: always allow exact")
+				emitLineC(cDim, "    (allow rule saved — /allow to manage)")
 			}
 		default:
 			emitLine("    ✗ denied: nothing ran")

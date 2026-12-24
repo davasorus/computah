@@ -19,7 +19,6 @@
 package agent
 
 import (
-	"strings"
 	"sync"
 
 	"github.com/charmbracelet/x/ansi"
@@ -63,35 +62,21 @@ func (s *stdoutSubscriber) printlnStyled(line, color string, raw bool) {
 // The first row identifies the tool; continuation rows align under the
 // argument text rather than leaving a lone glyph on a narrow terminal.
 func toolCallLine(st core.EventStyle, tool, text, suffix string) string {
-	name := strings.TrimSpace(st.Pad() + st.Glyph + " " + tool)
-	args := text + suffix
-	width := layoutWidth()
-	if ansi.StringWidth(name+args) <= width {
-		return name + args
+	prefix := st.Pad() + st.Glyph + " " + tool
+	body := text + suffix
+	width := max(1, layoutWidth()-1)
+	if ansi.StringWidth(prefix+body) <= width {
+		return prefix + body
 	}
-	// A pathological tool name can be wider than the viewport. Keep the
-	// glyph attached to the first chunk instead of letting the wrapper treat
-	// it as a separate word and orphaning it on its own row.
-	if ansi.StringWidth(name)+1 > width {
-		prefix := st.Pad() + st.Glyph + " "
-		body := tool + text + suffix
-		if ansi.StringWidth(prefix) >= width {
-			return wrapBlock(st.Pad()+st.Glyph+" "+body, width)
-		}
-		firstWidth := max(1, width-ansi.StringWidth(prefix))
-		first := ansi.Truncate(body, firstWidth, "")
-		rest := strings.TrimPrefix(body, first)
-		var b strings.Builder
-		b.WriteString(prefix + first)
-		if rest != "" {
-			b.WriteString("\n")
-			appendWrapped(&b, "  ", "  ", rest, width)
-		}
-		return b.String()
+	// Keep the tool name and as much of the argument as possible. A
+	// pathological name must not consume the whole row and hide the value.
+	if ansi.StringWidth(prefix) <= width*2/3 {
+		body = ansi.Truncate(body, max(1, width-ansi.StringWidth(prefix)), "…")
+	} else {
+		body = ansi.Truncate(body, max(1, width/3), "…")
+		prefix = ansi.Truncate(prefix, max(1, width-ansi.StringWidth(body)), "…")
 	}
-	var b strings.Builder
-	appendWrapped(&b, name, "  ", args, width)
-	return b.String()
+	return ansi.Truncate(prefix+body, width, "…")
 }
 
 func (s *stdoutSubscriber) OnEvent(e Event) {

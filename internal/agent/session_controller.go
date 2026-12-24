@@ -384,10 +384,14 @@ func (c *SessionController) RunShell(command string) TurnResult {
 	if err != nil {
 		detail = core.LogSafe(err.Error())
 	}
-	core.EmitLine(Tail(out, 4096))
+	// ExecShell already streamed the human-visible preview to the terminal.
+	// Keep the model's context bounded, but do not print the tail a second
+	// time: repeating it after the streamed block produced duplicate,
+	// differently-wrapped output in the REPL.
+	contextOut := Tail(out, 8192)
 	c.Append(Message{
 		Role:    "user",
-		Content: fmt.Sprintf("[shell] $ %s (%s)\n%s", command, detail, Tail(out, 8192)),
+		Content: fmt.Sprintf("[shell] $ %s (%s)\n%s", command, detail, contextOut),
 		Origin:  core.OriginHarness,
 	})
 	c.Persist()
