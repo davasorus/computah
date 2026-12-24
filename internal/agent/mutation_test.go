@@ -134,6 +134,90 @@ func TestMutationLedgerConcurrentAndCanonical(t *testing.T) {
 	}
 }
 
+func TestValidateMutationPathSymlinkContainment(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires additional privileges on Windows")
+	}
+	root := t.TempDir()
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim.txt")
+	if err := os.WriteFile(victim, []byte("safe\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(root, "inside.txt")
+	if err := os.WriteFile(inside, []byte("inside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideLink := filepath.Join(root, "outside-link")
+	if err := os.Symlink(victim, outsideLink); err != nil {
+		t.Fatal(err)
+	}
+	insideLink := filepath.Join(root, "inside-link")
+	if err := os.Symlink(inside, insideLink); err != nil {
+		t.Fatal(err)
+	}
+	sb := &Sandbox{Root: root}
+
+	if _, _, err := sb.ValidateMutationPath(outsideLink); err == nil {
+		t.Fatal("ValidateMutationPath accepted an escaping symlink")
+	}
+	got, _, err := sb.ValidateMutationPath(insideLink)
+	if err != nil {
+		t.Fatalf("ValidateMutationPath rejected a contained symlink: %v", err)
+	}
+	want, err := filepath.EvalSymlinks(inside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("contained symlink canonical target = %q, want %q", got, want)
+	}
+}
+
+func TestRestoreFromBackupRejectsSymlinkTargetAndBackup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires additional privileges on Windows")
+	}
+	root := t.TempDir()
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim.txt")
+	if err := os.WriteFile(victim, []byte("victim\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	target := filepath.Join(root, "target.txt")
+	if err := os.WriteFile(target, []byte("current\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target+".bak", []byte("backup\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "target-link.txt")
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+	sb := &Sandbox{Root: root}
+	if err := sb.RestoreFromBackup(link); err == nil {
+		t.Fatal("RestoreFromBackup accepted a symlink target")
+	}
+	if got, _ := os.ReadFile(victim); string(got) != "victim\n" {
+		t.Fatalf("symlink target was modified through restore: %q", got)
+	}
+
+	if err := os.Remove(target + ".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, target+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.RestoreFromBackup(target); err == nil {
+		t.Fatal("RestoreFromBackup accepted a symlink backup")
+	}
+	if got, _ := os.ReadFile(target); string(got) != "current\n" {
+		t.Fatalf("target changed through a symlink backup: %q", got)
+	}
+}
+
 func TestApplyUnifiedDiffWritesAllFilesAndBackups(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a.go")

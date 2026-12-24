@@ -82,8 +82,18 @@ func TestBusEmitStampsTime(t *testing.T) {
 
 func TestBusEmitWithNoSubscribers(t *testing.T) {
 	b := NewBus()
-	// Must not panic with zero subscribers.
+	c := &collector{}
+	// A bus with no subscribers must tolerate a drop, then still deliver
+	// normally once a subscriber arrives.
 	b.Emit(Event{Kind: EvLine, Text: "nobody listening"})
+	b.Subscribe(c)
+	b.Emit(Event{Kind: EvLine, Text: "delivered"})
+	if c.count() != 1 {
+		t.Fatalf("subscriber received %d events, want 1", c.count())
+	}
+	if got := c.events[0].Text; got != "delivered" {
+		t.Fatalf("event after an unobserved emit = %q, want %q", got, "delivered")
+	}
 }
 
 func TestSubscriberFuncAdapter(t *testing.T) {

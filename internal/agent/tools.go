@@ -424,26 +424,42 @@ var curRoot = "."
 // ---------- Protected paths ----------
 //
 // Some files should be un-writable by the agent no matter what got
-// approved: key material above all. Defaults cover cryptographic secrets;
-// config "protected" adds patterns (matched with filepath.Match against
-// both the relative path and the bare filename). This guards write_file,
-// edit_file, and /undo restores. HONEST LIMIT: run_command is not filtered
-// — a shell command can touch anything the user approves; the pre_command
-// hook is the lever for policing commands.
-var protectedPatterns = []string{"*.pem", "*.key", "id_rsa*", "id_ed25519*", "*.pfx", "*.p12", "*.keystore"}
+// approved: key material and credential stores above all. Defaults cover
+// common private-key, certificate, environment, and cloud/SSH/Kubernetes
+// credential names; config "protected" adds patterns (matched with
+// filepath.Match against both the relative path and the bare filename).
+// Matching is case-insensitive so case-variant filesystems cannot bypass a
+// default such as ".ENV". This guards write_file, edit_file, and /undo
+// restores. HONEST LIMIT: run_command is not filtered — a shell command can
+// touch anything the user approves; the pre_command hook is the lever for
+// policing commands.
+var protectedPatterns = []string{
+	"*.pem", "*.key", "id_rsa*", "id_ed25519*", "*.pfx", "*.p12", "*.keystore",
+	".env", ".env.*", "*.env",
+	".npmrc", ".pypirc", ".netrc", ".git-credentials", ".htpasswd",
+	".aws/credentials", ".aws/config", "credentials", "credentials.json",
+	"authorized_keys", "known_hosts", "*.kdbx", "*.ovpn",
+	".docker/config.json", ".kube/config",
+}
 
 func isProtected(rel string) bool {
 	rel = filepath.ToSlash(rel)
 	base := filepath.Base(rel)
 	for _, pat := range protectedPatterns {
-		if ok, _ := filepath.Match(pat, rel); ok {
-			return true
-		}
-		if ok, _ := filepath.Match(pat, base); ok {
+		if protectedMatch(pat, rel) || protectedMatch(pat, base) {
 			return true
 		}
 	}
 	return false
+}
+
+func protectedMatch(pattern, name string) bool {
+	ok, _ := filepath.Match(pattern, name)
+	if ok {
+		return true
+	}
+	ok, _ = filepath.Match(pattern, strings.ToLower(name))
+	return ok
 }
 
 // runHook executes a configured hook. Returns the output and whether it
@@ -660,7 +676,7 @@ func (s *Sandbox) toolWriteFile(a toolArgs) string {
 	rel := a.str("path")
 	if isProtected(rel) {
 		emitLineC(cRed, "  ✗ REJECTED write to "+core.LogSafe(rel)+" (protected path)")
-		return "ERROR: " + rel + " matches a protected pattern (key material / user-configured). The agent may not write it; ask the user to change it themselves if needed."
+		return "ERROR: " + core.LogSafe(rel) + " matches a protected pattern (key material / user-configured). The agent may not write it; ask the user to change it themselves if needed."
 	}
 	// Models sometimes try to "create a directory" by writing a bare
 	// directory path; that creates a file that then blocks the real
@@ -715,8 +731,8 @@ func (s *Sandbox) toolWriteFile(a toolArgs) string {
 func (s *Sandbox) toolEditFile(a toolArgs) string {
 	rel := a.str("path")
 	if isProtected(rel) {
-		emitLineC(cRed, "  ✗ REJECTED edit of "+rel+" (protected path)")
-		return "ERROR: " + rel + " matches a protected pattern (key material / user-configured). The agent may not modify it; ask the user to change it themselves if needed."
+		emitLineC(cRed, "  ✗ REJECTED edit of "+core.LogSafe(rel)+" (protected path)")
+		return "ERROR: " + core.LogSafe(rel) + " matches a protected pattern (key material / user-configured). The agent may not modify it; ask the user to change it themselves if needed."
 	}
 	oldStr, newStr := a.str("old_str"), a.str("new_str")
 	replaceAll, _ := a["replace_all"].(bool)

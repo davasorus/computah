@@ -1,6 +1,9 @@
 package agent
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -49,13 +52,19 @@ func TestEventBusMultipleSubscribers(t *testing.T) {
 }
 
 func TestStdoutSubscriberSilent(t *testing.T) {
-	// Silenced subscriber must not panic and must produce no output — the
-	// TUI relies on this to own the screen.
+	var buf bytes.Buffer
+	restore := SetOutputSink(NewWriterOutputSink(&buf, true))
+	t.Cleanup(restore)
+	oldColor := useColor
+	useColor = true
+	t.Cleanup(func() { useColor = oldColor })
+
 	s := &stdoutSubscriber{silent: true}
 	s.OnEvent(Event{Kind: EvToolCall, Tool: "x", Text: "y"})
 	s.OnEvent(Event{Kind: EvError, Text: "boom"})
-	// No assertion on output (would require capturing stdout); the contract
-	// is simply that silent=true is honored without error.
+	if buf.Len() != 0 {
+		t.Fatalf("silenced subscriber wrote terminal output: %q", buf.String())
+	}
 }
 
 func TestEmitHelpersUseGlobalBus(t *testing.T) {
@@ -78,15 +87,20 @@ func TestEmitHelpersUseGlobalBus(t *testing.T) {
 // subscriber ignores it (mdWriter prints to the terminal directly), so the
 // terminal never double-prints.
 func TestStdoutSubscriberIgnoresContent(t *testing.T) {
-	// The stdout subscriber must no-op on EvToken/EvAssistant.
+	var buf bytes.Buffer
+	restore := SetOutputSink(NewWriterOutputSink(&buf, true))
+	t.Cleanup(restore)
+	oldColor := useColor
+	useColor = true
+	t.Cleanup(func() { useColor = oldColor })
+
 	s := &stdoutSubscriber{}
-	// If it tried to print, there's no assertion hook, but the contract is
-	// that these kinds return early. We assert via code path: silent=false
-	// and a content event must not panic and must be a no-op branch.
 	s.OnEvent(Event{Kind: EvAssistant, Text: "hello"})
 	s.OnEvent(Event{Kind: EvToken, Text: "tok"})
-	// EvUser is also stdout-silent (user already saw their input).
 	s.OnEvent(Event{Kind: EvUser, Text: "my prompt"})
+	if buf.Len() != 0 {
+		t.Fatalf("stdout subscriber must leave assistant/user content to their owners: %q", buf.String())
+	}
 }
 
 func TestMDWriterEmitsAssistantToBus(t *testing.T) {
@@ -158,26 +172,45 @@ func TestEmitBusyLifecycle(t *testing.T) {
 }
 
 func TestRunTurnEmitsBusyEvents(t *testing.T) {
-	// runTurn should bracket its work with busy(true)…busy(false) even when
-	// the turn errors out early (deferred). We can't run a real turn without
-	// a model, but we can verify the emit ordering via a stub is out of
-	// scope; instead confirm the helper contract the wrapper relies on.
+	// Drive the actual loop with a minimal SSE model response. Busy is a
+	// lifecycle signal, so assert its order relative to the assistant event
+	// emitted by mdWriter while processing the same turn.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
 	var seq []string
 	unsub := bus.Subscribe(SubscriberFunc(func(e Event) {
 		if e.Kind == EvBusy {
+			mu.Lock()
 			seq = append(seq, e.Text)
+			mu.Unlock()
 		}
 	}))
 	defer unsub()
-	func() {
-		emitBusy(true)
-		defer emitBusy(false)
-		// simulate a turn body that panics — busy(false) must still fire
-		defer func() { recover() }()
-		panic("boom")
-	}()
-	if len(seq) != 2 || seq[1] != "0" {
-		t.Fatalf("busy(false) must fire even on panic: %v", seq)
+
+	oldColor, oldVerify := useColor, verifyCommand
+	useColor = false
+	verifyCommand = ""
+	t.Cleanup(func() { useColor, verifyCommand = oldColor, oldVerify })
+
+	out, err := runTurnResult(srv.URL, "test-model", &Sandbox{Root: t.TempDir()}, &SessionStore{}, []Message{{Role: "user", Content: "hi"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	got := append([]string(nil), seq...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != "1" || got[1] != "0" {
+		t.Fatalf("busy lifecycle = %v, want [1 0]", got)
+	}
+	if len(out) == 0 || out[len(out)-1].Content != "done" {
+		t.Fatalf("turn did not complete through the real loop: %+v", out)
 	}
 }
 

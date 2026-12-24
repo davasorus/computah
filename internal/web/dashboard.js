@@ -58,6 +58,10 @@
   var worktext = document.getElementById('worktext');
   var atBottom = true;
   var curAsst = null;
+  var asstFrame = 0;
+  // A single assistant run can stream for a long time. Bound the retained
+  // text so one runaway reply cannot grow the page without limit.
+  var maxAssistantBlock = 128 * 1024;
   var glyphs = {
     tool_call: '⚙', tool_done: '↳', error: '✗', status: '•', stats: '∑',
     user: '❯', assistant: '', token: ''
@@ -83,6 +87,36 @@
     return row;
   }
 
+  // The active assistant block closes as soon as another visible event
+  // arrives. Later assistant lines start a new row, so text never moves
+  // above an intervening tool call.
+  function finalizeAssistant() {
+    if (!curAsst) return;
+    flushAssistantRender();
+    curAsst = null;
+  }
+
+  function scheduleAssistantRender() {
+    if (asstFrame) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      flushAssistantRender();
+      return;
+    }
+    asstFrame = requestAnimationFrame(flushAssistantRender);
+  }
+
+  function flushAssistantRender() {
+    asstFrame = 0;
+    if (!curAsst || !curAsst.dirty) return;
+    curAsst.dirty = false;
+    clear(curAsst.body);
+    if (curAsst.truncated) {
+      curAsst.body.appendChild(el('div', 'truncated', '… earlier assistant output truncated …'));
+    }
+    curAsst.body.appendChild(renderMarkdown(curAsst.raw));
+    keepFeedBounded();
+  }
+
   function add(ev) {
     ev = ev || {};
     var kind = safeKind(ev.kind);
@@ -96,6 +130,7 @@
         return;
       }
       if (!row) {
+        finalizeAssistant();
         row = baseRow('overwrite', eventTime(ev));
         row.appendChild(el('span', 'b'));
         feed.appendChild(row);
@@ -111,7 +146,7 @@
       var on = text === '1';
       working.classList.toggle('on', on);
       worktext.textContent = on ? 'working…' : 'idle';
-      if (!on) curAsst = null;
+      if (!on) finalizeAssistant();
       return;
     }
 
@@ -122,22 +157,29 @@
     }
 
     if (kind === 'assistant') {
+      // EvAssistant arrives once per rendered markdown line. Consecutive
+      // lines belong to one block, but a visible tool/status/error event
+      // closes the block so later assistant text cannot jump above it.
       if (!curAsst) {
         var arow = baseRow('assistant', eventTime(ev));
         var abody = el('span', 'b md');
         arow.appendChild(abody);
         feed.appendChild(arow);
-        curAsst = { raw: text, body: abody };
+        curAsst = { raw: text, body: abody, dirty: true, truncated: false };
       } else {
         curAsst.raw += '\n' + text;
+        curAsst.dirty = true;
       }
-      clear(curAsst.body);
-      curAsst.body.appendChild(renderMarkdown(curAsst.raw));
-      keepFeedBounded();
+      if (curAsst.raw.length > maxAssistantBlock) {
+        curAsst.raw = curAsst.raw.slice(-maxAssistantBlock);
+        curAsst.truncated = true;
+      }
+      scheduleAssistantRender();
       return;
     }
 
     if (kind === 'approval') {
+      finalizeAssistant();
       var id = ev.meta && ev.meta.id ? String(ev.meta.id) : '';
       var box = baseRow('approval', eventTime(ev));
       var body = el('span', 'b');
@@ -183,9 +225,10 @@
       return;
     }
 
-    if (kind === 'user') curAsst = null;
+    if (kind === 'user') finalizeAssistant();
 
     if (kind === 'line' && ev.meta && ev.meta.raw === '1' && looksLikeDiff(text)) {
+      finalizeAssistant();
       var dblock = el('div', 'ev line');
       dblock.appendChild(renderDiffBlock(text));
       feed.appendChild(dblock);
@@ -193,6 +236,9 @@
       return;
     }
 
+    // Any other visible event ends the current assistant block. This keeps
+    // assistant → tool → assistant in DOM order.
+    finalizeAssistant();
     var row = baseRow(kind, eventTime(ev));
     var rowBody = el('span', 'b');
     var bodyText = text;
