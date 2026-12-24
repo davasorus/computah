@@ -57,7 +57,7 @@ func TestExecuteEmitsToolDoneSummary(t *testing.T) {
 	if len(events) != 1 {
 		t.Fatalf("got %d events, want 1: %+v", len(events), events)
 	}
-	if events[0].Kind != EvToolDone || events[0].Text != "ERROR: "+result[len("ERROR: "):] {
+	if events[0].Kind != EvToolDone || events[0].Text != summarizeToolResult("read_file", result) {
 		t.Fatalf("event = %+v", events[0])
 	}
 }

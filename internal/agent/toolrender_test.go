@@ -1,9 +1,19 @@
 package agent
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
 
 func TestToolCallDisplay(t *testing.T) {
 	oldRoot := curRoot
@@ -15,12 +25,12 @@ func TestToolCallDisplay(t *testing.T) {
 		args string
 		want string
 	}{
-		{"read_file", `{"path":"` + curRoot + `/a.go","offset":2,"limit":3}`, "a.go:2 (+3 lines)"},
+		{"read_file", mustJSON(t, map[string]any{"path": curRoot + "/a.go", "offset": 2, "limit": 3}), "a.go:2 (+3 lines)"},
 		{"write_file", `{"path":"x.go","content":"abc"}`, "x.go (3 bytes)"},
 		{"edit_file", `{"path":"x.go","old_str":"a","new_str":"b","replace_all":true}`, "x.go (all occurrences)"},
 		{"list_dir", `{}`, "."},
 		{"tree", `{"depth":2}`, ". (depth 2)"},
-		{"search_files", `{"pattern":"foo","path":"` + curRoot + `"}`, `"foo" in ` + curRoot},
+		{"search_files", mustJSON(t, map[string]any{"pattern": "foo", "path": curRoot}), `"foo" in ` + curRoot},
 		{"glob", `{"pattern":"*.go"}`, `"*.go"`},
 		{"run_command", `{"command":"go test ./..."}`, "go test ./..."},
 		{"fetch_url", `{"url":"https://example.com"}`, "https://example.com"},
@@ -30,7 +40,7 @@ func TestToolCallDisplay(t *testing.T) {
 		{"unknown", `{"b":2,"a":1}`, `{"b":2,"a":1}`},
 		{"read_file", `not json`, "not json"},
 		{"write_file", `{"path":"x"}`, "x (0 bytes)"},
-		{"read_file", `{"path":"` + curRoot + `"}`, curRoot},
+		{"read_file", mustJSON(t, map[string]any{"path": curRoot}), curRoot},
 		{"read_file", `{"path":"../outside"}`, "../outside"},
 		{"run_command", `{"command":"line one\nline two"}`, "line one line two"},
 	}
