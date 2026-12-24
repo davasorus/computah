@@ -118,22 +118,18 @@ func setTUIApprovalHandler(h func(id, prompt, tool string) approvalDecision) {
 }
 
 func (b *approvalBrokerT) requestTerminal(prompt, tok string) approvalDecision {
-	title := "Approval required"
-	always := ""
-	switch tok {
-	case "fetch":
+	title := "Action approval"
+	always := "always allow the exact command"
+	switch {
+	case tok == "fetch":
 		title = "Network request"
-	default:
-		if strings.HasPrefix(prompt, "run command tool ") {
-			title = "Command tool approval"
-		} else if strings.HasPrefix(prompt, "call MCP tool ") {
-			title = "MCP tool approval"
-		} else {
-			// Shell commands use requestCommand; reaching this branch means
-			// an older caller supplied a command directly.
-			title = "Action approval"
-			always = "always allow the exact command"
-		}
+		always = ""
+	case strings.HasPrefix(prompt, "run command tool "):
+		title = "Command tool approval"
+		always = ""
+	case strings.HasPrefix(prompt, "call MCP tool "):
+		title = "MCP tool approval"
+		always = ""
 	}
 	panel := formatSimpleApproval(title, prompt, always)
 	question := "Approve? [y=once"

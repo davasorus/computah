@@ -45,16 +45,8 @@ func (s *stdoutSubscriber) eraseOverwriteLocked() {
 	}
 }
 
-// println erases any open overwrite line, then prints a normal line.
-func (s *stdoutSubscriber) println(line string) {
-	s.printlnRendered(line, false)
-}
-
-func (s *stdoutSubscriber) printlnRendered(line string, raw bool) {
-	s.printlnStyled(line, "", raw)
-}
-
-// printlnStyled sanitizes and wraps first, then applies color. Applying ANSI
+// printlnStyled erases any open overwrite line, sanitizes and wraps the
+// text, then applies color. Applying ANSI
 // before wrapping makes the escape bytes look like content to the sanitizer.
 func (s *stdoutSubscriber) printlnStyled(line, color string, raw bool) {
 	s.mu.Lock()
