@@ -89,6 +89,20 @@ func (b *approvalBrokerT) request(prompt, tok string) approvalDecision {
 	}
 }
 
+// requestCommand is the shell-command approval path. The terminal gets a
+// structured panel; alternate frontends receive the command as the prompt.
+func (b *approvalBrokerT) requestCommand(command, dir string) approvalDecision {
+	tok := strings.Fields(command)[0]
+	b.mu.Lock()
+	mode := b.mode
+	b.mu.Unlock()
+	if mode != approvalTerminal {
+		return b.request(command, tok)
+	}
+	panel := formatCommandApproval("Shell command approval", command, dir, "always allow the exact command")
+	return b.requestTerminalPanel(panel, "Run? [y/a/n]")
+}
+
 // setTUIApprovalHandler installs the Bubble Tea bridge and switches approval
 // mode. A nil handler restores terminal approval.
 func setTUIApprovalHandler(h func(id, prompt, tool string) approvalDecision) {
@@ -104,7 +118,35 @@ func setTUIApprovalHandler(h func(id, prompt, tool string) approvalDecision) {
 }
 
 func (b *approvalBrokerT) requestTerminal(prompt, tok string) approvalDecision {
-	answerLine, ok := askLine(prompt)
+	title := "Approval required"
+	always := ""
+	switch tok {
+	case "fetch":
+		title = "Network request"
+	default:
+		if strings.HasPrefix(prompt, "run command tool ") {
+			title = "Command tool approval"
+		} else if strings.HasPrefix(prompt, "call MCP tool ") {
+			title = "MCP tool approval"
+		} else {
+			// Shell commands use requestCommand; reaching this branch means
+			// an older caller supplied a command directly.
+			title = "Action approval"
+			always = "always allow the exact command"
+		}
+	}
+	panel := formatSimpleApproval(title, prompt, always)
+	question := "Approve? [y=once"
+	if always != "" {
+		question += " / a=always"
+	}
+	question += " / n=deny]"
+	return b.requestTerminalPanel(panel, question)
+}
+
+func (b *approvalBrokerT) requestTerminalPanel(panel, question string) approvalDecision {
+	emitLineC(cCyan, panel)
+	answerLine, ok := askLine(shortPrompt(question))
 	if !ok {
 		return approveDeny
 	}

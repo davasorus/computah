@@ -544,7 +544,11 @@ func askPlanApproval() (string, bool) {
 	mode := approvals.mode
 	approvals.mu.Unlock()
 	if mode == approvalTerminal {
-		return askLine("execute this plan? [y/N/edit] ")
+		panel := approvalPanel("Plan approval", [][2]string{
+			{"action", "Execute the plan shown above."},
+		}, "[y] execute plan   [edit] revise   [n] keep plan only")
+		emitLineC(cCyan, panel)
+		return askLine(shortPrompt("Execute plan? [y/N/edit]"))
 	}
 	switch approvals.request("execute this plan? [y/N] ", "plan") {
 	case approveOnce, approveAlways:

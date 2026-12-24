@@ -1130,7 +1130,7 @@ func (s *Sandbox) toolFetchURL(a toolArgs) string {
 	} else {
 		emitLineC(cCyan, "  🌐 "+core.LogSafe(raw))
 		notifyApproval("fetch " + raw)
-		if approvals.request("    fetch this URL? [y/N] ", "fetch") == approveDeny {
+		if approvals.request(raw, "fetch") == approveDeny {
 			emitLine("    (declined)")
 			return "User declined to fetch this URL."
 		}
@@ -1227,15 +1227,14 @@ func ExecShell(cmdStr, dir string, live bool) (string, int, error) {
 	cmd.WaitDelay = 5 * time.Second // don't block forever on inherited pipes
 	const outputLimit = 100 * 1024
 	buf := newTailBuffer(outputLimit)
+	var liveWriter *viewportWriter
 	if live && outputIsTerminal() {
-		// Commands can be model-proposed and may run against hostile
-		// repositories. Stream through a filter that keeps SGR color but
-		// removes cursor movement, OSC clipboard writes, and other controls.
-		outputText("\033[2m") // whole stream dim; reset below
-		filtered := core.NewTermSafeWriter(EngineWriter())
-		w := io.MultiWriter(buf, filtered)
+		// Stream through a bounded, sanitized line writer. Raw command
+		// output otherwise hard-wraps at the terminal edge, losing the
+		// command/result boundaries and producing an unreadable wall.
+		liveWriter = newViewportWriter(layoutWidth, tint(cDim, "  │ "))
+		w := io.MultiWriter(buf, liveWriter)
 		cmd.Stdout, cmd.Stderr = w, w
-		defer filtered.Flush()
 	} else if live {
 		w := io.MultiWriter(buf, EngineWriter())
 		cmd.Stdout, cmd.Stderr = w, w
@@ -1243,8 +1242,8 @@ func ExecShell(cmdStr, dir string, live bool) (string, int, error) {
 		cmd.Stdout, cmd.Stderr = buf, buf
 	}
 	err := cmd.Run()
-	if live && outputIsTerminal() {
-		outputText("\033[0m")
+	if liveWriter != nil {
+		liveWriter.Flush()
 	}
 	// Only the tail is retained. Build/test output can be unbounded; keeping
 	// the end preserves failures and summaries without holding the whole log.
@@ -1277,23 +1276,22 @@ func (s *Sandbox) toolRunCommand(a toolArgs) string {
 	} else if assumeYes {
 		emitLineC(cDim, fmt.Sprintf("  $ %s (auto-approved: -yes)", core.LogSafe(cmdStr)))
 	} else {
-		tok := strings.Fields(cmdStr)[0]
-		exactRule := normalizeCommand(cmdStr)
-		emitLineC(cCyan, "  $ "+core.LogSafe(cmdStr))
+		emitLineC(cDim, "  $ "+core.LogSafe(cmdStr))
 		notifyApproval("run: " + cmdStr)
-		prompt := fmt.Sprintf("    run this in %s? [y/N/a=always allow the exact command %q in %s] ", s.Root, exactRule, s.Root)
-		switch approvals.request(prompt, tok) {
+		switch approvals.requestCommand(cmdStr, s.Root) {
 		case approveOnce:
-			// approved for this run only
+			emitLine("    ✓ approved: run once")
 		case approveAlways:
+			exactRule := normalizeCommand(cmdStr)
 			if msg := appendExactAllow(cmdStr, s.Root); msg != "" {
 				emitLine("    (allowlist error: " + msg + " — running once anyway)")
 			} else {
 				rule := allowRule{Kind: allowKindExact, Value: exactRule, Scope: canonicalScope(s.Root)}
+				emitLine("    ✓ approved: always allow the exact command")
 				emitLine(fmt.Sprintf("    (added allow rule %s — use %s to list or revoke)", rule.describe(), "/allow"))
 			}
 		default:
-			emitLine("    (declined)")
+			emitLine("    ✗ denied: nothing ran")
 			return "User declined to run this command. Do not retry it; ask the user what to do instead if needed."
 		}
 	}

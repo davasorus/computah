@@ -391,7 +391,7 @@ func runCommandTool(s *Sandbox, m cmdToolManifest, root string, timeout time.Dur
 	if !autoApprovedCommandTools[m.Name] && !assumeYes {
 		core.EmitStatus("  ⚙ " + core.LogSafe(m.Name) + ": " + core.LogSafe(display))
 		notifyApproval("run command tool: " + m.Name)
-		if approvals.request("    run this command tool? [y/N] ", m.Name) == approveDeny {
+		if approvals.request("run command tool "+m.Name+"?", m.Name) == approveDeny {
 			return "User declined to run the command tool " + m.Name + "."
 		}
 	} else {

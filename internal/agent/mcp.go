@@ -338,7 +338,7 @@ func startMCPServer(name string, cfg MCPServerConfig) (*mcpServer, int, error) {
 					detail := fmt.Sprintf("MCP tool %s from server %s", remoteName, serverName)
 					emitLineC(cCyan, "  ⚙ "+core.LogSafe(localName)+": "+core.LogSafe(detail))
 					notifyApproval("MCP tool: " + localName)
-					if approvals.request("    call this MCP tool? [y/N] ", localName) == approveDeny {
+					if approvals.request("call MCP tool "+remoteName+" from "+serverName+"?", localName) == approveDeny {
 						return "User declined to call the MCP tool " + localName + "."
 					}
 				}
