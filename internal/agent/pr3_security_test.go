@@ -30,6 +30,8 @@ func TestAutoApprovedReadsStayInsideWorkspace(t *testing.T) {
 	}{
 		{"cat inside.txt", true},
 		{"cat ../outside/secret.txt", false},
+		{"cat /etc/passwd", false},
+		{"cat /c/Users/secret.txt", false},
 		{"cat " + filepath.Join(outside, "secret.txt"), false},
 		{"cat .env", false},
 		{"grep needle ./inside.txt", true},

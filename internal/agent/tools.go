@@ -554,6 +554,11 @@ func autoReadPathAllowed(root, candidate string) bool {
 	}
 	path := candidate
 	if !filepath.IsAbs(path) {
+		// Windows does not report "/c/x", "\x", or "C:x" as absolute, but the
+		// shell can resolve them outside the workspace. Do not join them.
+		if filepath.VolumeName(path) != "" || strings.HasPrefix(filepath.ToSlash(path), "/") {
+			return false
+		}
 		path = filepath.Join(root, path)
 	}
 	rel, err := filepath.Rel(root, path)

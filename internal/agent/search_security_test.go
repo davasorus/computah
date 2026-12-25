@@ -3,6 +3,7 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -41,6 +42,9 @@ func TestSearchFilesDoesNotFollowSymlinkDirectory(t *testing.T) {
 }
 
 func TestSearchFilesReportsUnreadableSkipped(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod cannot make a directory unreadable on Windows")
+	}
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "a-blocked"), 0o700); err != nil {
 		t.Fatal(err)

@@ -85,8 +85,17 @@ func TestBackupIndexIsWritten(t *testing.T) {
 	if err := json.Unmarshal(data, &entries); err != nil {
 		t.Fatalf("index is invalid JSON: %v", err)
 	}
-	if len(entries) != 1 || entries[0].Path != path {
+	if len(entries) != 1 {
 		t.Fatalf("index entries = %+v", entries)
+	}
+	// The index can hold the long form of a Windows short path.
+	want, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.Stat(entries[0].Path)
+	if err != nil || !os.SameFile(want, got) {
+		t.Fatalf("index path = %q, want %q (err=%v)", entries[0].Path, path, err)
 	}
 }
 

@@ -106,6 +106,12 @@ func TestBackupOncePerSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	sb := &Sandbox{Root: dir}
+	// Windows does not keep Unix permission bits. Compare with the real mode.
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMode := info.Mode().Perm()
 
 	r := sb.Execute("write_file", map[string]any{"path": "f.txt", "content": "first write"})
 	if !strings.HasPrefix(r, "OK") {
@@ -122,8 +128,8 @@ func TestBackupOncePerSession(t *testing.T) {
 	if string(data) != "ORIGINAL" {
 		t.Fatalf("backup must hold pre-session content, got %q", data)
 	}
-	if mode != 0o644 {
-		t.Fatalf("backup mode = %o, want 644", mode)
+	if mode != wantMode {
+		t.Fatalf("backup mode = %o, want %o", mode, wantMode)
 	}
 	if _, err := os.Stat(target + ".bak"); !os.IsNotExist(err) {
 		t.Fatalf("repository-local .bak must not be created: %v", err)
