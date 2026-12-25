@@ -1,33 +1,44 @@
 package agent
 
 import (
-	"os/exec"
+	"context"
 	"sync"
 )
 
-// activeProcesses tracks command-tool and MCP child process trees so frontend
-// shutdown can terminate them even when their own context is not derived from
-// the runtime.
+// Command-tool and MCP child contexts are registered so frontend shutdown
+// can cancel their process trees even when the caller's own context path is
+// not directly derived from the runtime.
 var activeProcesses = struct {
 	sync.Mutex
-	cmds map[*exec.Cmd]struct{}
-}{cmds: map[*exec.Cmd]struct{}{}}
+	cmds map[*trackedProcess]struct{}
+}{cmds: map[*trackedProcess]struct{}{}}
 
-func trackProcessTree(cmd *exec.Cmd) func() {
+type trackedProcess struct {
+	cancel context.CancelFunc
+}
+
+func trackProcessTree(cancel context.CancelFunc) func() {
+	p := &trackedProcess{cancel: cancel}
 	activeProcesses.Lock()
-	activeProcesses.cmds[cmd] = struct{}{}
+	activeProcesses.cmds[p] = struct{}{}
 	activeProcesses.Unlock()
 	return func() {
 		activeProcesses.Lock()
-		delete(activeProcesses.cmds, cmd)
+		delete(activeProcesses.cmds, p)
 		activeProcesses.Unlock()
 	}
 }
 
 func terminateActiveProcessTrees() {
 	activeProcesses.Lock()
-	defer activeProcesses.Unlock()
-	for cmd := range activeProcesses.cmds {
-		killProcessTree(cmd)
+	processes := make([]*trackedProcess, 0, len(activeProcesses.cmds))
+	for p := range activeProcesses.cmds {
+		processes = append(processes, p)
+	}
+	activeProcesses.Unlock()
+	for _, p := range processes {
+		if p.cancel != nil {
+			p.cancel()
+		}
 	}
 }

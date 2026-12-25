@@ -253,14 +253,16 @@ func (c *SessionController) runPlanLocked(task string) TurnResult {
 	if c.isStopped() {
 		return TurnResult{Handled: true, Err: context.Canceled}
 	}
+	ctx, stop := withTurnInterrupt(RuntimeContext())
+	defer stop()
 	c.Checkpoint("plan: " + task)
 	turnStart := time.Now()
 	modifiedBefore := c.sb.MutationSeq()
-	messages, turnErr := runPlanTurnResult(c.baseURL, planModelFor(c.Model()), c.Model(), c.sb, c.st, c.Snapshot(), task)
+	messages, turnErr := runPlanContextTurnResult(ctx, c.baseURL, planModelFor(c.Model()), c.Model(), c.sb, c.st, c.Snapshot(), task)
 	c.Replace(messages)
 	c.Persist()
-	if turnErr == nil {
-		messages, turnErr = c.runVerifyResult(c.Model(), messages, c.st, modifiedBefore)
+	if turnErr == nil && ctx.Err() == nil {
+		messages, turnErr = c.runVerifyResultContext(ctx, c.Model(), messages, c.st, modifiedBefore)
 	}
 	c.Replace(messages)
 	c.Persist()
@@ -270,15 +272,15 @@ func (c *SessionController) runPlanLocked(task string) TurnResult {
 	}
 	notifyTurnDone(time.Since(turnStart))
 	checkBudget()
-	c.runPostTurnHook()
+	c.runPostTurnHook(ctx)
 	if fn := c.observer(); fn != nil {
 		fn()
 	}
 	return TurnResult{Messages: c.Snapshot(), Handled: true, Err: c.stopErr()}
 }
 
-func (c *SessionController) runPostTurnHook() {
-	out, ok := runHook("post_turn", nil)
+func (c *SessionController) runPostTurnHook(ctx context.Context) {
+	out, ok := runHookContext(ctx, "post_turn", nil)
 	if !ok {
 		core.EmitStatusC(cYellow, "  (post_turn hook failed)\n"+tail(out, 1024))
 	} else if strings.TrimSpace(out) != "" {
@@ -331,6 +333,8 @@ func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, sour
 	if c.isStopped() {
 		return TurnResult{Handled: true, Err: context.Canceled}
 	}
+	ctx, stop := withTurnInterrupt(RuntimeContext())
+	defer stop()
 
 	expanded := text
 	var attached []string
@@ -355,11 +359,11 @@ func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, sour
 	}
 
 	messages := c.Snapshot()
-	messages, turnErr := c.runTurnResult(model, messages, c.st)
+	messages, turnErr := c.runTurnResultContext(ctx, model, messages, c.st)
 	c.Replace(messages)
 	c.Persist() // autosave every turn — crashes lose nothing
-	if turnErr == nil {
-		messages, turnErr = c.runVerifyResult(model, messages, c.st, modifiedBefore)
+	if turnErr == nil && ctx.Err() == nil {
+		messages, turnErr = c.runVerifyResultContext(ctx, model, messages, c.st, modifiedBefore)
 	}
 	c.Replace(messages)
 	c.Persist()
@@ -376,13 +380,22 @@ func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, sour
 		c.setExitCode(1)
 		return TurnResult{Messages: c.Snapshot(), Handled: true, Err: turnErr}
 	}
+	if ctx.Err() != nil {
+		// A user interrupt ends the turn without a retryable failure. Runtime
+		// shutdown still returns the cancellation below.
+		if RuntimeStopped() {
+			c.setExitCode(1)
+			return TurnResult{Messages: c.Snapshot(), Handled: true, Err: context.Canceled}
+		}
+		return TurnResult{Messages: c.Snapshot(), Handled: true}
+	}
 
 	c.mu.Lock()
 	c.retry.valid = false
 	c.mu.Unlock()
 	notifyTurnDone(time.Since(turnStart))
 	checkBudget()
-	c.runPostTurnHook()
+	c.runPostTurnHook(ctx)
 	if fn := c.observer(); fn != nil {
 		fn()
 	}
@@ -410,14 +423,22 @@ func planModelFor(base string) string {
 // runTurnResult is the isolation seam for distilled context. The wire
 // transcript must never be appended to the canonical session store.
 func (c *SessionController) runTurnResult(model string, messages []Message, st *SessionStore) ([]Message, error) {
-	return runTurnResult(c.baseURL, model, c.sb, st, messages)
+	return c.runTurnResultContext(RuntimeContext(), model, messages, st)
+}
+
+func (c *SessionController) runTurnResultContext(ctx context.Context, model string, messages []Message, st *SessionStore) ([]Message, error) {
+	return runTurnContextResultWithPolicy(ctx, c.baseURL, model, c.sb, st, messages, turnPolicy{})
 }
 
 func (c *SessionController) runVerifyResult(model string, messages []Message, st *SessionStore, modifiedBefore int) ([]Message, error) {
+	return c.runVerifyResultContext(RuntimeContext(), model, messages, st, modifiedBefore)
+}
+
+func (c *SessionController) runVerifyResultContext(ctx context.Context, model string, messages []Message, st *SessionStore, modifiedBefore int) ([]Message, error) {
 	if runtimeVerifyCommand() == "" || c.sb.MutationSeq() == modifiedBefore {
 		return messages, nil
 	}
-	return runVerifyLoopResult(c.baseURL, model, c.sb, st, messages, modifiedBefore)
+	return runVerifyContextLoopResult(ctx, c.baseURL, model, c.sb, st, messages, modifiedBefore)
 }
 
 // RunShell executes a user shell escape and adds its output to context.
@@ -428,9 +449,13 @@ func (c *SessionController) RunShell(command string) TurnResult {
 	if strings.TrimSpace(command) == "" {
 		return TurnResult{Handled: true}
 	}
-	out, code, err := ExecShell(command, c.sb.Root, true)
-	if RuntimeStopped() {
-		c.setExitCode(1)
+	ctx, stop := withTurnInterrupt(RuntimeContext())
+	defer stop()
+	out, code, err := ExecShellContext(ctx, command, c.sb.Root, true)
+	if ctx.Err() != nil {
+		if RuntimeStopped() {
+			c.setExitCode(1)
+		}
 		return TurnResult{Handled: true, Output: out, ExitCode: code, Err: context.Canceled}
 	}
 	detail := "exit " + strconv.Itoa(code)
@@ -618,8 +643,13 @@ func (c *SessionController) verifyLocked() TurnResult {
 		core.EmitStatus(out)
 		return TurnResult{Handled: true, Output: out}
 	}
-	out, code, err := ExecShell(verifyCmd, c.sb.Root, true)
+	ctx, stop := withTurnInterrupt(RuntimeContext())
+	defer stop()
+	out, code, err := ExecShellContext(ctx, verifyCmd, c.sb.Root, true)
 	switch {
+	case ctx.Err() != nil:
+		core.EmitStatus("\n(verify interrupted — back to you)")
+		return TurnResult{Handled: true, Output: out, ExitCode: code, Err: context.Canceled}
 	case err != nil:
 		core.EmitError(fmt.Sprintf("verify error: %v\n%s", err, Tail(out, 4096)))
 	case code == 0:

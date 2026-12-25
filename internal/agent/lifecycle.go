@@ -92,8 +92,62 @@ func operationContext(timeout time.Duration) (context.Context, context.CancelFun
 	return context.WithTimeout(RuntimeContext(), timeout)
 }
 
+// operationContextFrom derives bounded work from parent. An already-canceled
+// turn context prevents new child work from starting.
+func operationContextFrom(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = RuntimeContext()
+	}
+	return context.WithTimeout(parent, timeout)
+}
+
 // IsRuntimeCancellation reports whether err is the result of the frontend
 // stopping rather than a command failure.
 func IsRuntimeCancellation(err error) bool {
 	return err != nil && RuntimeStopped() && RuntimeContext().Err() == context.Canceled
+}
+
+// interruptContext derives a turn-scoped context that also ends when the
+// terminal sends SIGINT. The returned stop function releases the signal
+// watcher and cancels the context. A stale Ctrl+C from the idle prompt is
+// drained first so it cannot abort unrelated work.
+//
+// A parent already owned by an interrupt watcher is reused rather than
+// competing with it for the single signal-channel value.
+func interruptContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return withTurnInterrupt(parent)
+}
+
+type turnInterruptKey struct{}
+
+// withTurnInterrupt gives one controller operation ownership of Ctrl+C for
+// its complete duration, including model requests and tool execution.
+func withTurnInterrupt(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = RuntimeContext()
+	}
+	if watched, _ := parent.Value(turnInterruptKey{}).(bool); watched {
+		return context.WithCancel(parent)
+	}
+	select {
+	case <-interrupt:
+	default:
+	}
+	ctx, cancel := context.WithCancel(context.WithValue(parent, turnInterruptKey{}, true))
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-interrupt:
+			cancel()
+		case <-ctx.Done():
+		case <-done:
+		}
+	}()
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() {
+			close(done)
+			cancel()
+		})
+	}
 }

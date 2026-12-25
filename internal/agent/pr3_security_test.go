@@ -1,12 +1,15 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -94,6 +97,71 @@ func TestCommandToolsHonorPreCommandHook(t *testing.T) {
 	}
 }
 
+func TestSessionControllerInterruptCancelsRunningShell(t *testing.T) {
+	preserveRuntime(t)
+	StartRuntime()
+	t.Cleanup(CancelRuntime)
+	setHelperProcessEnv(t)
+	root := t.TempDir()
+	ctrl, _ := newTestController(t, "http://unused", root, nil)
+	interrupt = make(chan os.Signal, 1)
+	t.Cleanup(func() { interrupt = make(chan os.Signal, 1) })
+
+	done := make(chan TurnResult, 1)
+	go func() { done <- ctrl.RunShell(shellJoin(helperProcessArgs("spawn", filepath.Join(root, "child.pid")))) }()
+	waitForFile(t, filepath.Join(root, "child.pid"))
+	start := time.Now()
+	interrupt <- os.Interrupt
+	select {
+	case res := <-done:
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("shell turn took %v to interrupt, want under 1s", elapsed)
+		}
+		if res.Err == nil {
+			t.Fatal("interrupted shell returned nil error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Ctrl+C did not stop shell execution")
+	}
+	data, err := os.ReadFile(filepath.Join(root, "child.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForProcessExit(t, pid, 2*time.Second)
+}
+
+func shellJoin(argv []string) string {
+	var quoted []string
+	for _, arg := range argv {
+		quoted = append(quoted, "'"+strings.ReplaceAll(arg, "'", "'\\''")+"'")
+	}
+	return strings.Join(quoted, " ")
+}
+
+func TestTurnContextDoesNotReachExternalToolPayloads(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	args := withToolContext(toolArgs{"x": "hello"}, ctx)
+	public := args.public()
+	if _, ok := public[toolContextArgKey]; ok {
+		t.Fatal("internal turn context leaked into public tool arguments")
+	}
+	if got := args.context(); got != ctx {
+		t.Fatal("tool args did not retain the turn context")
+	}
+	data, err := json.Marshal(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != `{"x":"hello"}` {
+		t.Fatalf("public payload = %s", data)
+	}
+}
+
 func TestMCPToolApprovalCarriesArgumentsAndCapability(t *testing.T) {
 	s := &mcpServer{name: "srv", owner: "test"}
 	var gotPrompt string
@@ -117,9 +185,12 @@ func TestMCPToolApprovalCarriesArgumentsAndCapability(t *testing.T) {
 	if !ok {
 		t.Fatal("MCP tool was not registered")
 	}
-	tool.Handler(&Sandbox{Root: t.TempDir()}, toolArgs{"id": "42"})
+	tool.Handler(&Sandbox{Root: t.TempDir()}, withToolContext(toolArgs{"id": "42"}, context.Background()))
 	if gotPrompt == "" || !strings.Contains(gotPrompt, `"id":"42"`) {
 		t.Fatalf("MCP approval must include arguments: %q", gotPrompt)
+	}
+	if strings.Contains(gotPrompt, toolContextArgKey) {
+		t.Fatalf("MCP approval leaked internal context metadata: %q", gotPrompt)
 	}
 	if gotAllowAlways {
 		t.Fatal("MCP approval must not offer a durable allow rule")

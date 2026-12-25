@@ -19,12 +19,14 @@ package toolsext
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,13 +39,20 @@ import (
 // embedFn is swappable for tests.
 var embedFn = embedTexts
 
-// embedTexts calls the OpenAI-compatible embeddings endpoint.
-func embedTexts(texts []string) ([][]float32, error) {
+// embedTexts calls the OpenAI-compatible embeddings endpoint under the active
+// turn context, so Ctrl+C aborts indexing and query requests.
+func embedTexts(ctx context.Context, texts []string) ([][]float32, error) {
 	body, err := json.Marshal(map[string]any{"model": core.EmbedModel, "input": texts})
 	if err != nil {
 		return nil, err
 	}
-	resp, err := agent.HTTPClient().Post(agent.CurBaseURL()+"/v1/embeddings", "application/json", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, agent.CurBaseURL()+"/v1/embeddings", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	agent.SetAuth(req)
+	resp, err := agent.HTTPClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +203,7 @@ func codeIndexPath(root string) string {
 }
 
 // ensureCodeIndex builds/updates the incremental embedding index for the workdir's source files.
-func ensureCodeIndex(root string) (*codeIndex, error) {
+func ensureCodeIndex(ctx context.Context, root string) (*codeIndex, error) {
 	idx := &codeIndex{Model: core.EmbedModel}
 	if p := codeIndexPath(root); p != "" {
 		if f, err := os.Open(p); err == nil {
@@ -242,7 +251,7 @@ func ensureCodeIndex(root string) (*codeIndex, error) {
 		const batch = 32
 		for i := 0; i < len(texts); i += batch {
 			end := min(i+batch, len(texts))
-			vecs, err := embedFn(texts[i:end])
+			vecs, err := embedFn(ctx, texts[i:end])
 			if err != nil {
 				return idx, err
 			}
@@ -268,14 +277,15 @@ func toolCodeSearch(s *agent.Sandbox, a agent.ToolArgs) string {
 	if query == "" {
 		return "ERROR: query must not be empty"
 	}
-	idx, err := ensureCodeIndex(s.Root)
+	ctx := a.Context()
+	idx, err := ensureCodeIndex(ctx, s.Root)
 	if err != nil {
 		return "ERROR: semantic index unavailable: " + err.Error() + " — fall back to search_files."
 	}
 	if len(idx.Chunks) == 0 {
 		return "(no indexable source files in this workdir)"
 	}
-	qv, err := embedFn([]string{query})
+	qv, err := embedFn(ctx, []string{query})
 	if err != nil {
 		return "ERROR: " + err.Error() + " — fall back to search_files."
 	}

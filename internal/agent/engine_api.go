@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -158,6 +159,14 @@ func (a ToolArgs) Str(key string) string { return a.str(key) }
 // Num returns the int value for key.
 func (a ToolArgs) Num(key string) int { return a.num(key) }
 
+// Context returns the turn-scoped context for this tool call. External tool
+// packages must derive subprocesses, HTTP requests, and hooks from it so
+// Ctrl+C reaches the complete operation.
+func (a ToolArgs) Context() context.Context { return a.context() }
+
+// Public returns model-supplied arguments without internal dispatch metadata.
+func (a ToolArgs) Public() map[string]any { return a.public() }
+
 // HTTPClient is the shared HTTP client (long timeout for model calls),
 // exported for tool packages that make their own requests.
 func HTTPClient() *http.Client { return httpClient }
@@ -179,6 +188,14 @@ func WriteAtomic(path string, data []byte) error { return writeAtomic(path, data
 
 // RunHook runs a configured lifecycle hook by name.
 func RunHook(name string, repl map[string]string) (string, bool) { return runHook(name, repl) }
+
+// RunHookContext runs a configured lifecycle hook under the active turn.
+func RunHookContext(ctx context.Context, name string, repl map[string]string) (string, bool) {
+	return runHookContext(ctx, name, repl)
+}
+
+// SetAuth applies the configured model API credentials to req.
+func SetAuth(req *http.Request) { setAuth(req) }
 
 // --- registry test-support (used by tool-package tests) ---
 

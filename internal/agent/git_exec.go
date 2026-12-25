@@ -47,7 +47,13 @@ func (r GitResult) OK() bool { return r.Err == nil && r.ExitCode == 0 }
 // ExecGitReadResult is ExecGitRead with a single result value so exit status
 // cannot be mistaken for success.
 func ExecGitReadResult(dir string, args ...string) GitResult {
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	return ExecGitReadResultContext(RuntimeContext(), dir, args...)
+}
+
+// ExecGitReadResultContext is ExecGitReadResult with the caller's operation
+// context.
+func ExecGitReadResultContext(parent context.Context, dir string, args ...string) GitResult {
+	ctx, cancel := operationContextFrom(parent, commandTimeout)
 	defer cancel()
 
 	env := sanitizedGitEnv()
@@ -94,6 +100,12 @@ func ExecGitReadResult(dir string, args ...string) GitResult {
 // error. Prefer ExecGitReadResult in new code so the exit code is checked.
 func ExecGitRead(dir string, args ...string) (string, int, error) {
 	r := ExecGitReadResult(dir, args...)
+	return r.Output, r.ExitCode, r.Err
+}
+
+// ExecGitReadContext is ExecGitRead with the caller's operation context.
+func ExecGitReadContext(ctx context.Context, dir string, args ...string) (string, int, error) {
+	r := ExecGitReadResultContext(ctx, dir, args...)
 	return r.Output, r.ExitCode, r.Err
 }
 

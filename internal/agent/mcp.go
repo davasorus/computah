@@ -713,7 +713,7 @@ func (s *mcpServer) connect() (int, error) {
 		cancelProcess()
 	}
 	if cmd != nil {
-		untrack = trackProcessTree(cmd)
+		untrack = trackProcessTree(cancelProcess)
 		s.mu.Lock()
 		if s.stopping {
 			s.mu.Unlock()
@@ -832,12 +832,12 @@ func (s *mcpServer) publishTools(tools []*mcp.Tool) {
 					detail := fmt.Sprintf("MCP tool %s from server %s", remoteName, serverName)
 					emitLineC(cCyan, "  ⚙ "+core.LogSafe(localName)+": "+core.LogSafe(detail))
 					notifyApproval("MCP tool: " + localName)
-					argsJSON, _ := json.Marshal(a)
+					argsJSON, _ := json.Marshal(a.public())
 					if approvals.requestWithoutAlways("call MCP tool "+remoteName+" from "+serverName+"?\n"+string(argsJSON), localName) == approveDeny {
 						return "User declined to call the MCP tool " + localName + "."
 					}
 				}
-				return server.callTool(remoteName, map[string]any(a))
+				return server.callToolContext(a.context(), remoteName, a.public())
 			},
 		})
 		readOnly[local] = ro
@@ -860,6 +860,10 @@ func (s *mcpServer) publishTools(tools []*mcp.Tool) {
 // callTool proxies a model tool call to the server and flattens the result's
 // content into the plain string the loop expects.
 func (s *mcpServer) callTool(tool string, args map[string]any) string {
+	return s.callToolContext(RuntimeContext(), tool, args)
+}
+
+func (s *mcpServer) callToolContext(parent context.Context, tool string, args map[string]any) string {
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -875,7 +879,7 @@ func (s *mcpServer) callTool(tool string, args map[string]any) string {
 		s.requestReconnect(nil, generation)
 		return "ERROR: MCP server " + s.name + " is disconnected; reconnect requested. Retry after it reconnects."
 	}
-	ctx, cancel := operationContext(mcpCallTimeout)
+	ctx, cancel := operationContextFrom(parent, mcpCallTimeout)
 	defer cancel()
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
 	if err != nil {
