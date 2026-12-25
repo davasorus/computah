@@ -197,14 +197,18 @@ func (b *approvalBrokerT) clearPending(id string) {
 }
 
 // answerWeb delivers a browser decision to the waiting request. Returns false
-// if there's no matching pending approval (stale/duplicate click).
+// if there's no matching pending approval (stale/duplicate click). Claiming
+// the pending request under the lock ensures only one racing answer wins.
 func (b *approvalBrokerT) answerWeb(id string, d approvalDecision) bool {
 	b.mu.Lock()
 	p := b.pending
-	b.mu.Unlock()
 	if p == nil || p.id != id {
+		b.mu.Unlock()
 		return false
 	}
+	b.pending = nil
+	b.mu.Unlock()
+
 	select {
 	case p.respCh <- d:
 		return true
