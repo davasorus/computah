@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -597,11 +598,24 @@ var protectedPatterns = []string{
 }
 
 func isProtected(rel string) bool {
-	rel = filepath.ToSlash(rel)
-	base := filepath.Base(rel)
-	for _, pat := range protectedPatterns {
-		if protectedMatch(pat, rel) || protectedMatch(pat, base) {
+	parts := strings.Split(strings.ToLower(path.Clean(filepath.ToSlash(rel))), "/")
+	for _, p := range parts {
+		if p == ".git" { // config and hooks execute code
 			return true
+		}
+	}
+	for _, raw := range protectedPatterns {
+		pat := strings.ToLower(raw)
+		dir, tree := strings.CutSuffix(pat, "/*")
+		for i := range parts {
+			if protectedMatch(pat, strings.Join(parts[i:], "/")) {
+				return true
+			}
+			for j := i + 1; tree && j < len(parts); j++ {
+				if protectedMatch(dir, strings.Join(parts[i:j], "/")) {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -1418,11 +1432,10 @@ func ExecShell(cmdStr, dir string, live bool) (string, int, error) {
 	return result, 0, nil
 }
 
-func (s *Sandbox) toolRunCommand(a toolArgs) string {
-	cmdStr := strings.TrimSpace(a.str("command"))
-	if cmdStr == "" {
-		return "ERROR: empty command"
-	}
+// AuthorizeCommand is the single gate for anything that executes code: allow
+// rules, approval prompt, then the pre_command hook. It returns "" to proceed
+// or the refusal text for the model.
+func (s *Sandbox) AuthorizeCommand(cmdStr string) string {
 	// Human in the loop: mutating commands need explicit approval.
 	// Read-only commands on the allowlist run without the prompt.
 	if builtinAutoApproved(cmdStr) {
@@ -1452,6 +1465,17 @@ func (s *Sandbox) toolRunCommand(a toolArgs) string {
 	if out, ok := runHook("pre_command", map[string]string{"cmd": cmdStr}); !ok {
 		emitLineC(cYellow, "  ✗ blocked by pre_command hook")
 		return "ERROR: blocked by the user's pre_command hook:\n" + tail(out, 2048)
+	}
+	return ""
+}
+
+func (s *Sandbox) toolRunCommand(a toolArgs) string {
+	cmdStr := strings.TrimSpace(a.str("command"))
+	if cmdStr == "" {
+		return "ERROR: empty command"
+	}
+	if refusal := s.AuthorizeCommand(cmdStr); refusal != "" {
+		return refusal
 	}
 	if gitArgs, ok := parseGitReadArgv(cmdStr); ok {
 		// Git reads stay on the silent path only when repository-controlled

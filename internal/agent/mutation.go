@@ -32,6 +32,7 @@ type mutationState struct {
 	mu    sync.RWMutex
 	paths []string
 	set   map[string]bool
+	seq   int // successful mutation batches, including repeats on one file
 }
 
 func (m *mutationState) initLocked() {
@@ -47,6 +48,7 @@ func (m *mutationState) record(paths ...string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.initLocked()
+	m.seq++
 	for _, p := range paths {
 		if p == "" || m.set[p] {
 			continue
@@ -87,6 +89,14 @@ func (m *mutationState) snapshot() []string {
 // ModifiedCount returns the number of distinct files changed this session.
 func (s *Sandbox) ModifiedCount() int {
 	return s.modified.count()
+}
+
+// MutationSeq increases on every successful write. Use it, not ModifiedCount,
+// to answer "did this turn change files?".
+func (s *Sandbox) MutationSeq() int {
+	s.modified.mu.RLock()
+	defer s.modified.mu.RUnlock()
+	return s.modified.seq
 }
 
 // ModifiedFiles returns a stable snapshot of canonical paths changed during

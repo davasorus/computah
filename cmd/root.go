@@ -6,6 +6,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -86,6 +87,7 @@ func init() {
 // from flag, env, or a computah config file, with flags taking precedence.
 func initConfig() {
 	viper.SetEnvPrefix("COMPUTAH")
+	viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_")) // dash-token -> COMPUTAH_DASH_TOKEN
 	viper.AutomaticEnv()
 
 	if home, err := os.UserHomeDir(); err == nil {

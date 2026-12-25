@@ -305,6 +305,7 @@ func (st *SessionStore) Rotate() {
 	_ = st.closeFileLocked()
 	st.closed = false
 	st.persisted = 0
+	st.name = "" // reserve a new file; keeping the name reopens the old one
 }
 
 // Close releases the current transcript but keeps its filename for status,

@@ -195,10 +195,16 @@ jobs:
     environment: release # required reviewer here -> pauses for approval
     steps:
       - name: show approval context
+        # REASON contains commit subjects. Pass it as data, never as script text.
+        env:
+          TAG: ${{ needs.propose.outputs.tag }}
+          BUMP: ${{ needs.propose.outputs.bump }}
+          REASON: ${{ needs.propose.outputs.reason }}
+          SHA: ${{ needs.propose.outputs.sha }}
         run: |
-          echo "Proposed: ${{ needs.propose.outputs.tag }} (${{ needs.propose.outputs.bump }})"
-          echo "Reason: ${{ needs.propose.outputs.reason }}"
-          echo "Approved. Proceeding to tag ${{ needs.propose.outputs.tag }} at ${{ needs.propose.outputs.sha }}."
+          printf 'Proposed: %s (%s)\n' "$TAG" "$BUMP"
+          printf 'Reason: %s\n' "$REASON"
+          printf 'Approved. Proceeding to tag %s at %s.\n' "$TAG" "$SHA"
 
   # ---- TAG: only after verification and approval. Pushing the tag triggers the `release` workflow. ----
   tag:

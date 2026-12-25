@@ -254,7 +254,7 @@ func (c *SessionController) runPlanLocked(task string) TurnResult {
 	}
 	c.Checkpoint("plan: " + task)
 	turnStart := time.Now()
-	modifiedBefore := c.sb.ModifiedCount()
+	modifiedBefore := c.sb.MutationSeq()
 	messages, turnErr := runPlanTurnResult(c.baseURL, planModelFor(c.Model()), c.Model(), c.sb, c.st, c.Snapshot(), task)
 	c.Replace(messages)
 	c.Persist()
@@ -343,7 +343,7 @@ func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, sour
 		c.Checkpoint(checkpointPrompt)
 	}
 	turnStart := time.Now()
-	modifiedBefore := c.sb.ModifiedCount()
+	modifiedBefore := c.sb.MutationSeq()
 	model := c.turnModel(text)
 
 	if !retry {
@@ -413,7 +413,7 @@ func (c *SessionController) runTurnResult(model string, messages []Message, st *
 }
 
 func (c *SessionController) runVerifyResult(model string, messages []Message, st *SessionStore, modifiedBefore int) ([]Message, error) {
-	if runtimeVerifyCommand() == "" || c.sb.ModifiedCount() == modifiedBefore {
+	if runtimeVerifyCommand() == "" || c.sb.MutationSeq() == modifiedBefore {
 		return messages, nil
 	}
 	return runVerifyLoopResult(c.baseURL, model, c.sb, st, messages, modifiedBefore)
