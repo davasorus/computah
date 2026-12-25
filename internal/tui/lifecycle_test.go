@@ -18,8 +18,18 @@ func TestTUIApprovalDecisionFlow(t *testing.T) {
 	m := newTUIModel(func(string) {}, nil, nil)
 	m.width, m.height = 100, 30
 	resp := make(chan agent.ApprovalDecision, 1)
-	updated, _ := m.Update(approvalRequestMsg{id: "a1", prompt: "run it?", tool: "run_command", resp: resp})
+	updated, _ := m.Update(approvalRequestMsg{id: "a1", prompt: "run it?", tool: "run_command", allowAlways: false, resp: resp})
 	nm := updated.(*tuiModel)
+	updated, _ = nm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	nm = updated.(*tuiModel)
+	if nm.approval == nil {
+		t.Fatal("an unavailable always choice must not resolve the approval")
+	}
+	select {
+	case d := <-resp:
+		t.Fatalf("unavailable always choice produced decision %v", d)
+	default:
+	}
 	if nm.approval == nil || nm.thinking != "approval required" {
 		t.Fatalf("approval request was not shown: %+v", nm.approval)
 	}

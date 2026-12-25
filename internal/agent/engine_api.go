@@ -52,10 +52,16 @@ func Todos() []TodoItem {
 // ApprovalDecision mirrors the internal approval outcome type for the web UI.
 type ApprovalDecision = approvalDecision
 
-// AnswerWebApproval resolves a pending browser-routed approval. Returns true if
-// the id matched a pending request.
-func AnswerWebApproval(id string, d ApprovalDecision) bool {
+// SubmitWebApproval resolves a pending browser-routed approval and reports
+// whether the action permits the requested durable approval.
+func SubmitWebApproval(id string, d ApprovalDecision) ApprovalAnswer {
 	return approvals.answerWeb(id, d)
+}
+
+// AnswerWebApproval resolves a pending browser-routed approval. Returns true if
+// the id matched a pending request and the requested decision was accepted.
+func AnswerWebApproval(id string, d ApprovalDecision) bool {
+	return SubmitWebApproval(id, d) == ApprovalAccepted
 }
 
 // SetApprovalWeb routes tool approvals to the browser (headless mode).
@@ -63,14 +69,15 @@ func SetApprovalWeb() { setApprovalMode(approvalWeb) }
 
 // SetApprovalTUI routes tool approvals through the Bubble Tea owner. The
 // handler must send the request to the TUI event loop and return the
-// user's decision. It must not read terminal stdin.
-func SetApprovalTUI(handler func(id, prompt, tool string) ApprovalDecision) {
+// user's decision. It must not read terminal stdin. allowAlways is false
+// when the action has no durable approval rule.
+func SetApprovalTUI(handler func(id, prompt, tool string, allowAlways bool) ApprovalDecision) {
 	if handler == nil {
 		setTUIApprovalHandler(nil)
 		return
 	}
-	setTUIApprovalHandler(func(id, prompt, tool string) approvalDecision {
-		return handler(id, prompt, tool)
+	setTUIApprovalHandler(func(id, prompt, tool string, allowAlways bool) approvalDecision {
+		return handler(id, prompt, tool, allowAlways)
 	})
 }
 

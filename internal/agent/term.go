@@ -477,10 +477,11 @@ func (h *fileHistory) Add(entry string) {
 	if h.path == "" {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(h.path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(h.path), 0o700); err != nil {
 		return
 	}
-	_ = os.WriteFile(h.path, []byte(strings.Join(h.entries, "\n")+"\n"), 0o644)
+	_ = os.Chmod(filepath.Dir(h.path), 0o700)
+	_ = writeAtomicMode(h.path, []byte(strings.Join(h.entries, "\n")+"\n"), 0o600)
 }
 
 func (h *fileHistory) Len() int { return len(h.entries) }

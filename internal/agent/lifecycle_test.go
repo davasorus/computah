@@ -157,8 +157,8 @@ func TestApprovalTUIBridgeAndCancellation(t *testing.T) {
 	startRuntimeForApprovalTest(t)
 
 	got := make(chan approvalDecision, 1)
-	setTUIApprovalHandler(func(id, prompt, tool string) approvalDecision {
-		if id == "" || prompt != "run it?" || tool != "run_command" {
+	setTUIApprovalHandler(func(id, prompt, tool string, allowAlways bool) approvalDecision {
+		if id == "" || prompt != "run it?" || tool != "run_command" || !allowAlways {
 			return approveDeny
 		}
 		got <- approveOnce
@@ -179,7 +179,7 @@ func TestApprovalTUIBridgeAndCancellation(t *testing.T) {
 	}
 
 	started := make(chan struct{})
-	setTUIApprovalHandler(func(id, prompt, tool string) approvalDecision {
+	setTUIApprovalHandler(func(id, prompt, tool string, allowAlways bool) approvalDecision {
 		close(started)
 		<-RuntimeDone()
 		return approveDeny

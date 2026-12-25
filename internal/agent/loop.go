@@ -481,7 +481,7 @@ func isIdempotentCall(tc ToolCall) bool {
 	if json.Unmarshal([]byte(tc.Function.Arguments), &a) != nil {
 		return false
 	}
-	return builtinAutoApproved(strings.TrimSpace(a.Command))
+	return builtinAutoApprovedIn(strings.TrimSpace(a.Command), curRoot)
 }
 
 // readOnlyTools are side-effect-free and safe to run concurrently when the
@@ -568,7 +568,7 @@ func askPlanApproval() (string, bool) {
 		emitLineC(cCyan, panel)
 		return askLine(shortPrompt("Execute plan? [y/N/edit]"))
 	}
-	switch approvals.request("execute this plan? [y/N] ", "plan") {
+	switch approvals.requestWithoutAlways("execute this plan? [y/N] ", "plan") {
 	case approveOnce, approveAlways:
 		return "y", true
 	default:

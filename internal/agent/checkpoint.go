@@ -16,6 +16,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"strings"
 	"time"
@@ -36,13 +37,19 @@ func gitRun(root string, args ...string) (string, error) {
 // still use gitRun directly because they intentionally write the object
 // database and need the user's normal Git config (user.name/email, gpg).
 func gitRead(root string, args ...string) (string, error) {
-	out, _, err := ExecGitRead(root, args...)
-	return strings.TrimSpace(out), err
+	r := ExecGitReadResult(root, args...)
+	if !r.OK() {
+		if r.Err != nil {
+			return strings.TrimSpace(r.Output), r.Err
+		}
+		return strings.TrimSpace(r.Output), fmt.Errorf("git %s: exit %d", strings.Join(args, " "), r.ExitCode)
+	}
+	return strings.TrimSpace(r.Output), nil
 }
 
 func inGitRepo(root string) bool {
-	_, err := gitRun(root, "rev-parse", "--is-inside-work-tree")
-	return err == nil
+	r := ExecGitReadResult(root, "rev-parse", "--is-inside-work-tree")
+	return r.OK() && strings.TrimSpace(r.Output) == "true"
 }
 
 // parseGitObjectID extracts a full object ID from command output that may
@@ -75,7 +82,7 @@ func isHexDigit(r rune) bool {
 // Conventional Commits message from the actual diff; you approve; the
 // harness commits. The checkpoint baseline resets only after a successful
 // commit.
-func commitAndResetCheckpoints(root string, resetCheckpoints func()) {
+func commitAndResetCheckpoints(root string, modified []string, resetCheckpoints func()) {
 	if !inGitRepo(root) {
 		core.EmitStatus("not a git repository")
 		return
@@ -106,7 +113,7 @@ func commitAndResetCheckpoints(root string, resetCheckpoints func()) {
 		core.EmitStatus("model produced no message — write it yourself with !git commit")
 		return
 	}
-	ans, ok := askLine("commit all changes with this message? [y/N/edit] ")
+	ans, ok := askLine("commit staged changes with this message? [y/N/edit] ")
 	if !ok {
 		return
 	}
@@ -123,8 +130,10 @@ func commitAndResetCheckpoints(root string, resetCheckpoints func()) {
 		core.EmitStatus("(cancelled)")
 		return
 	}
-	if out, err := gitRun(root, "add", "-A"); err != nil {
-		core.EmitError("git add failed: " + out)
+	if ok, err := stageCommitFiles(root, modified, askLine); !ok || err != nil {
+		if err != nil {
+			core.EmitError(err.Error())
+		}
 		return
 	}
 	cmd := exec.Command("git", "commit", "-F", "-")

@@ -58,6 +58,7 @@ type MCPServerConfig struct {
 	// HTTP (Streamable HTTP) transport: a URL instead of a command.
 	URL      string            `json:"url,omitempty"`
 	Token    string            `json:"token,omitempty"`
+	TokenEnv string            `json:"token_env,omitempty"` // environment variable that supplies the bearer token
 	Headers  map[string]string `json:"headers,omitempty"`
 	Insecure bool              `json:"insecure,omitempty"`  // skip TLS verify (self-signed loopback certs)
 	NoPrefix bool              `json:"no_prefix,omitempty"` // register tools under their own names
@@ -589,6 +590,20 @@ func (s *mcpServer) setConfig(cfg MCPServerConfig) {
 	s.mu.Unlock()
 }
 
+// MCPBearerToken resolves a configured literal token or a token read from
+// the named environment variable. TokenEnv keeps the secret out of config
+// files and shell history. A configured variable must exist and be non-empty.
+func MCPBearerToken(cfg MCPServerConfig) (string, error) {
+	if cfg.TokenEnv == "" {
+		return cfg.Token, nil
+	}
+	token, ok := os.LookupEnv(cfg.TokenEnv)
+	if !ok || token == "" {
+		return "", fmt.Errorf("MCP server token environment variable %q is not set", cfg.TokenEnv)
+	}
+	return token, nil
+}
+
 func (s *mcpServer) mcpTransport(processCtx context.Context) (mcp.Transport, *exec.Cmd, error) {
 	cfg := s.configSnapshot()
 	switch {
@@ -597,8 +612,12 @@ func (s *mcpServer) mcpTransport(processCtx context.Context) (mcp.Transport, *ex
 		for k, v := range cfg.Headers {
 			headers[k] = v
 		}
-		if cfg.Token != "" {
-			headers["Authorization"] = "Bearer " + cfg.Token
+		token, err := MCPBearerToken(cfg)
+		if err != nil {
+			return nil, nil, err
+		}
+		if token != "" {
+			headers["Authorization"] = "Bearer " + token
 		}
 		base := http.DefaultTransport.(*http.Transport).Clone()
 		if cfg.Insecure {
@@ -625,7 +644,7 @@ func (s *mcpServer) mcpTransport(processCtx context.Context) (mcp.Transport, *ex
 		// Go rejects a Cancel function on a command created by exec.Command.
 		cmd := exec.CommandContext(processCtx, cfg.Command, cfg.Args...)
 		if len(cfg.Env) > 0 {
-			cmd.Env = os.Environ()
+			cmd.Env = commandEnvironment()
 			for k, v := range cfg.Env {
 				cmd.Env = append(cmd.Env, k+"="+v)
 			}
@@ -813,7 +832,8 @@ func (s *mcpServer) publishTools(tools []*mcp.Tool) {
 					detail := fmt.Sprintf("MCP tool %s from server %s", remoteName, serverName)
 					emitLineC(cCyan, "  ⚙ "+core.LogSafe(localName)+": "+core.LogSafe(detail))
 					notifyApproval("MCP tool: " + localName)
-					if approvals.request("call MCP tool "+remoteName+" from "+serverName+"?", localName) == approveDeny {
+					argsJSON, _ := json.Marshal(a)
+					if approvals.requestWithoutAlways("call MCP tool "+remoteName+" from "+serverName+"?\n"+string(argsJSON), localName) == approveDeny {
 						return "User declined to call the MCP tool " + localName + "."
 					}
 				}

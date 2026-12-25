@@ -32,7 +32,21 @@ const emptyGitTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 //
 // Callers must still pass direct argv (never a shell). Use ExecGitRead for all
 // built-in Git reads so the safe path is also the convenient path.
-func ExecGitRead(dir string, args ...string) (string, int, error) {
+//
+// GitResult is a completed Git read. Callers must check OK before using the
+// output; a non-zero exit is normal Git behavior, not a Go error.
+type GitResult struct {
+	Output   string
+	ExitCode int
+	Err      error
+}
+
+// OK reports whether Git ran and exited successfully.
+func (r GitResult) OK() bool { return r.Err == nil && r.ExitCode == 0 }
+
+// ExecGitReadResult is ExecGitRead with a single result value so exit status
+// cannot be mistaken for success.
+func ExecGitReadResult(dir string, args ...string) GitResult {
 	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
 	defer cancel()
 
@@ -58,17 +72,29 @@ func ExecGitRead(dir string, args ...string) (string, int, error) {
 	cmd.Env = env
 	setProcessGroup(cmd)
 	cmd.WaitDelay = 5 * time.Second
-	out, err := cmd.CombinedOutput()
+	// Git reads can produce unbounded patches. Retain a bounded tail instead
+	// of buffering the whole object before the tool result is truncated.
+	buf := newTailBuffer(100 * 1024)
+	cmd.Stdout, cmd.Stderr = buf, buf
+	err := cmd.Run()
+	out := buf.String()
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return string(out), -1, context.DeadlineExceeded
+			return GitResult{Output: out, ExitCode: -1, Err: context.DeadlineExceeded}
 		}
 		if ee, ok := err.(*exec.ExitError); ok {
-			return string(out), ee.ExitCode(), nil
+			return GitResult{Output: out, ExitCode: ee.ExitCode()}
 		}
-		return string(out), -1, err
+		return GitResult{Output: out, ExitCode: -1, Err: err}
 	}
-	return string(out), 0, nil
+	return GitResult{Output: out}
+}
+
+// ExecGitRead runs a Git read and returns its output, exit code, and process
+// error. Prefer ExecGitReadResult in new code so the exit code is checked.
+func ExecGitRead(dir string, args ...string) (string, int, error) {
+	r := ExecGitReadResult(dir, args...)
+	return r.Output, r.ExitCode, r.Err
 }
 
 // sanitizedGitEnv keeps the user's normal process environment (PATH, HOME,

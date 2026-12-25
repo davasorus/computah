@@ -185,21 +185,26 @@
       var body = el('span', 'b');
       var question = el('span', 'apr-q', 'approve: ' + text + ' ');
       var yes = el('button', 'apr-y', 'yes');
-      var always = el('button', 'apr-a', 'always ' + (ev.tool || ''));
       var no = el('button', 'apr-n', 'no');
+      var allowAlways = ev.meta && ev.meta.allow_always === 'true';
+      var always = null;
       box.setAttribute('role', 'group');
       box.setAttribute('aria-label', 'Approval required for ' + String(ev.tool || 'tool'));
       question.setAttribute('role', 'status');
       question.setAttribute('aria-live', 'polite');
       yes.setAttribute('aria-label', 'Approve once');
-      always.setAttribute('aria-label', 'Always approve ' + String(ev.tool || 'tool'));
       no.setAttribute('aria-label', 'Deny approval');
-      yes.type = always.type = no.type = 'button';
+      yes.type = no.type = 'button';
       body.appendChild(question);
       body.appendChild(yes);
       body.appendChild(document.createTextNode(' '));
-      body.appendChild(always);
-      body.appendChild(document.createTextNode(' '));
+      if (allowAlways) {
+        always = el('button', 'apr-a', 'always ' + (ev.tool || ''));
+        always.setAttribute('aria-label', 'Always approve ' + String(ev.tool || 'tool'));
+        always.type = 'button';
+        body.appendChild(always);
+        body.appendChild(document.createTextNode(' '));
+      }
       body.appendChild(no);
       box.appendChild(body);
       feed.appendChild(box);
@@ -219,7 +224,9 @@
         });
       }
       yes.addEventListener('click', function () { answer('once'); });
-      always.addEventListener('click', function () { answer('always'); });
+      if (allowAlways) {
+        always.addEventListener('click', function () { answer('always'); });
+      }
       no.addEventListener('click', function () { answer('deny'); });
       keepFeedBounded();
       return;

@@ -57,7 +57,7 @@ var configShowCmd = &cobra.Command{
 			p, _ := agent.ConfigPath()
 			fmt.Fprintf(os.Stderr, "no config at %s (using defaults); run `computah config init`\n", p)
 		}
-		out, err := json.MarshalIndent(cfg, "", "  ")
+		out, err := json.MarshalIndent(agent.RedactedConfig(cfg), "", "  ")
 		if err != nil {
 			return err
 		}
@@ -189,23 +189,24 @@ func coerce(s string) (any, error) {
 // ── MCP subcommands ─────────────────────────────────────────────────────────
 
 var (
-	mcpCommand string
-	mcpArgs    []string
-	mcpURL     string
-	mcpToken   string
-	mcpPrefer  bool
-	mcpHint    string
-	mcpNoPfx   bool
+	mcpCommand      string
+	mcpArgs         []string
+	mcpURL          string
+	mcpToken        string
+	mcpTokenEnvName string
+	mcpPrefer       bool
+	mcpHint         string
+	mcpNoPfx        bool
 )
 
 var configAddMCPCmd = &cobra.Command{
 	Use:   "add-mcp <name>",
 	Short: "Add or replace an MCP server",
 	Long: "Add an MCP tool server. Use --command/--arg for a stdio server or\n" +
-		"--url/--token for an HTTP server.\n\n" +
+		"--url/--token or --url/--token-env for an HTTP server.\n\n" +
 		"  computah config add-mcp sandbox --command sandbox --arg mcp --arg -image --arg python:3-alpine --prefer \\\n" +
 		"    --prefer-hint \"Run untrusted code here, not run_command.\"\n\n" +
-		"  computah config add-mcp remote --url https://mcp.example.com/sse --token TOKEN",
+		"  computah config add-mcp remote --url https://mcp.example.com/sse --token-env MCP_TOKEN",
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
@@ -214,6 +215,12 @@ var configAddMCPCmd = &cobra.Command{
 		}
 		if mcpCommand != "" && mcpURL != "" {
 			return fmt.Errorf("--command and --url are mutually exclusive")
+		}
+		if mcpToken != "" && mcpTokenEnvName != "" {
+			return fmt.Errorf("--token and --token-env are mutually exclusive")
+		}
+		if mcpTokenEnvName != "" && os.Getenv(mcpTokenEnvName) == "" {
+			return fmt.Errorf("environment variable %q is not set", mcpTokenEnvName)
 		}
 		cfg, _, err := agent.LoadConfigFrom()
 		if err != nil {
@@ -227,6 +234,7 @@ var configAddMCPCmd = &cobra.Command{
 			Args:       mcpArgs,
 			URL:        mcpURL,
 			Token:      mcpToken,
+			TokenEnv:   mcpTokenEnvName,
 			Prefer:     mcpPrefer,
 			PreferHint: mcpHint,
 			NoPrefix:   mcpNoPfx,
@@ -345,6 +353,7 @@ func init() {
 	configAddMCPCmd.Flags().StringArrayVar(&mcpArgs, "arg", nil, "stdio: an argument (repeatable)")
 	configAddMCPCmd.Flags().StringVar(&mcpURL, "url", "", "http: server URL")
 	configAddMCPCmd.Flags().StringVar(&mcpToken, "token", "", "http: bearer token")
+	configAddMCPCmd.Flags().StringVar(&mcpTokenEnvName, "token-env", "", "http: environment variable that supplies the bearer token")
 	configAddMCPCmd.Flags().BoolVar(&mcpPrefer, "prefer", false, "steer the model toward this server")
 	configAddMCPCmd.Flags().StringVar(&mcpHint, "prefer-hint", "", "custom steering text (implies a non-notes server)")
 	configAddMCPCmd.Flags().BoolVar(&mcpNoPfx, "no-prefix", false, "register tools under their own names")

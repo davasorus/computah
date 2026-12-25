@@ -186,6 +186,7 @@ type SessionStore struct {
 	file      *os.File
 	closed    bool // Close ran; a later Append reopens the same transcript
 	persisted int  // messages already written to the current file
+	backupID  string
 
 	summaryMu        sync.Mutex
 	summaryCache     map[string]sessionSummaryCache
@@ -305,7 +306,20 @@ func (st *SessionStore) Rotate() {
 	_ = st.closeFileLocked()
 	st.closed = false
 	st.persisted = 0
-	st.name = "" // reserve a new file; keeping the name reopens the old one
+	st.name = ""     // reserve a new file; keeping the name reopens the old one
+	st.backupID = "" // a compact starts a new backup namespace
+}
+
+// BackupSessionID identifies the session namespace for file backups. The ID
+// is independent of the transcript filename so tests and evals cannot share
+// backup state accidentally.
+func (st *SessionStore) BackupSessionID() string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.backupID == "" {
+		st.backupID = newBackupSessionID()
+	}
+	return st.backupID
 }
 
 // Close releases the current transcript but keeps its filename for status,
@@ -572,6 +586,7 @@ func (st *SessionStore) Fork(messages []Message) (string, error) {
 	st.name = uniqueSessionBase(st.dir, time.Now().Format("20060102-150405"), "-fork")
 	st.file = nil
 	st.persisted = 0
+	st.backupID = ""
 	st.Append(messages) // opens the new file and writes the full history
 	if st.file == nil {
 		return "", fmt.Errorf("could not create fork session file")

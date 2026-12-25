@@ -89,6 +89,7 @@ func TestBackupPreservesMode(t *testing.T) {
 		t.Skip("POSIX permission bits are not preserved on Windows")
 	}
 	dir := t.TempDir()
+	setTestHome(t, t.TempDir())
 	path := filepath.Join(dir, "tool.sh")
 	if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o750); err != nil {
 		t.Fatal(err)
@@ -101,12 +102,15 @@ func TestBackupPreservesMode(t *testing.T) {
 	if !existed {
 		t.Fatal("existing file must be reported as backed up")
 	}
-	info, err := os.Stat(path + ".bak")
-	if err != nil {
-		t.Fatal(err)
+	_, mode, ok, err := sb.BackupData(path)
+	if err != nil || !ok {
+		t.Fatalf("backup data: ok=%v err=%v", ok, err)
 	}
-	if got := info.Mode().Perm(); got != 0o750 {
+	if got := mode.Perm(); got != 0o750 {
 		t.Fatalf("backup mode = %o, want 750", got)
+	}
+	if _, err := os.Stat(path + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("repository-local .bak must not be created: %v", err)
 	}
 }
 
@@ -220,6 +224,7 @@ func TestRestoreFromBackupRejectsSymlinkTargetAndBackup(t *testing.T) {
 
 func TestApplyUnifiedDiffWritesAllFilesAndBackups(t *testing.T) {
 	dir := t.TempDir()
+	setTestHome(t, t.TempDir())
 	a := filepath.Join(dir, "a.go")
 	b := filepath.Join(dir, "b.go")
 	if err := os.WriteFile(a, []byte("package p\n\nfunc Old() {}\n"), 0o640); err != nil {
@@ -261,8 +266,11 @@ diff --git a/b.go b/b.go
 		if !strings.Contains(string(data), want) {
 			t.Fatalf("%s missing %q:\n%s", path, want, data)
 		}
-		if _, err := os.Stat(path + ".bak"); err != nil {
-			t.Fatalf("missing backup for %s: %v", path, err)
+		if _, _, existed, err := sb.BackupData(path); err != nil || !existed {
+			t.Fatalf("missing backup for %s: existed=%v err=%v", path, existed, err)
+		}
+		if _, err := os.Stat(path + ".bak"); !os.IsNotExist(err) {
+			t.Fatalf("repository-local .bak must not be created for %s: %v", path, err)
 		}
 	}
 	if got := sb.ModifiedCount(); got != 2 {

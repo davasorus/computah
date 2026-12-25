@@ -106,28 +106,58 @@ var (
 
 // ---------- AGENTS.md (per-repo agent instructions) ----------
 
-// loadAgentsMD walks from the working directory up to the git root (or the
-// filesystem root), collecting AGENTS.md files. Outermost first, so a file
-// nearer the working directory refines the repo-wide one. Returned content
-// is appended to the system prompt; the binary's hard rules stay supreme.
+// loadAgentsMD loads AGENTS.md from the working directory toward the Git
+// root. Outside a Git repository it stops at the working directory rather
+// than trusting files in parent directories.
 func loadAgentsMD(workdir string) string {
-	var chunks []string
-	dir := workdir
-	for {
-		p := filepath.Join(dir, "AGENTS.md")
-		if data, err := os.ReadFile(p); err == nil {
-			chunks = append([]string{fmt.Sprintf("--- %s ---\n%s", p, strings.TrimSpace(string(data)))}, chunks...)
-		}
+	const maxFileBytes = 64 * 1024
+	const maxTotalBytes = 128 * 1024
+
+	gitRoot := ""
+	for dir := workdir; ; dir = filepath.Dir(dir) {
 		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-			break // repo root reached
+			gitRoot = dir
+			break
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			break
 		}
-		dir = parent
 	}
-	return strings.Join(chunks, "\n\n")
+
+	type chunk struct{ path, text string }
+	var chunks []chunk
+	total := 0
+	for dir := workdir; ; dir = filepath.Dir(dir) {
+		p := filepath.Join(dir, "AGENTS.md")
+		if data, err := os.ReadFile(p); err == nil {
+			text := strings.TrimSpace(string(data))
+			if len(text) > maxFileBytes {
+				text = text[:maxFileBytes] + "\n...[AGENTS.md truncated]"
+			}
+			if total+len(text) > maxTotalBytes {
+				break
+			}
+			total += len(text)
+			chunks = append([]chunk{{path: p, text: text}}, chunks...)
+		}
+		if gitRoot == "" || dir == gitRoot {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+	}
+
+	var b strings.Builder
+	for _, c := range chunks {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		fmt.Fprintf(&b, "--- %s ---\n%s", c.path, c.text)
+	}
+	return b.String()
 }
 
 // buildSystemPrompt assembles the full system prompt for a given working
@@ -270,19 +300,59 @@ type Config struct {
 	ContextV2Window   int                        `json:"context_v2_window,omitempty"`   // v2 recent-dialogue message window (default 12)
 }
 
-func loadConfig() Config {
-	var c Config
-	home, err := os.UserHomeDir()
+// loadConfig reads the startup config. A malformed file is fatal: silently
+// replacing it with zero values would disable safety settings without telling
+// the user. Unknown non-comment keys are warned about but ignored.
+func loadConfig() (Config, error) {
+	cfg, found, err := LoadConfigFrom()
 	if err != nil {
-		return c
+		return Config{}, err
 	}
-	data, err := os.ReadFile(filepath.Join(home, ".agent", "config.json"))
+	if !found {
+		return cfg, nil
+	}
+	p, err := ConfigPath()
 	if err != nil {
-		return c
+		return cfg, nil
 	}
-	_ = json.Unmarshal(data, &c) // malformed config → zero value, harmless
-	return c
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return cfg, nil
+	}
+	var unknown []string
+	for _, key := range unknownConfigKeys(data) {
+		if !strings.HasPrefix(key, "//") {
+			unknown = append(unknown, key)
+		}
+	}
+	if len(unknown) > 0 {
+		core.EmitStatus("config: ignoring unknown key(s): " + strings.Join(unknown, ", "))
+	}
+	return cfg, nil
 }
+
+// RedactedConfig returns a copy safe for diagnostic output. Secrets are
+// replaced rather than removed so the user can see that a value is set.
+func RedactedConfig(cfg Config) Config {
+	if cfg.APIKey != "" {
+		cfg.APIKey = "[redacted]"
+	}
+	if cfg.MCPServers != nil {
+		cfg.MCPServers = make(map[string]MCPServerConfig, len(cfg.MCPServers))
+	}
+	for name, server := range cfg.MCPServers {
+		if server.Token != "" {
+			server.Token = "[redacted]"
+		}
+		if server.TokenEnv != "" {
+			server.TokenEnv = "[redacted]"
+		}
+		cfg.MCPServers[name] = server
+	}
+	return cfg
+}
+
+func redactedConfig(cfg Config) Config { return RedactedConfig(cfg) }
 
 // ConfigPath returns the absolute path to the agent config file
 // (~/.agent/config.json), creating no files. It is the single source of truth
@@ -297,8 +367,8 @@ func ConfigPath() (string, error) {
 
 // LoadConfigFrom reads and parses the config at ConfigPath. A missing file is
 // not an error — it returns a zero Config and found=false. A malformed file is
-// reported so the caller (the `config` command) can warn instead of silently
-// discarding it, unlike the agent's startup path which tolerates it.
+// reported with its byte offset. Startup and the `config` command both use
+// this fail-closed behavior.
 func LoadConfigFrom() (cfg Config, found bool, err error) {
 	p, err := ConfigPath()
 	if err != nil {
@@ -312,9 +382,23 @@ func LoadConfigFrom() (cfg Config, found bool, err error) {
 		return Config{}, false, err
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return Config{}, true, fmt.Errorf("parse %s: %w", p, err)
+		return Config{}, true, configParseError(p, err)
 	}
 	return cfg, true, nil
+}
+
+// configParseError adds the byte offset for JSON syntax and type errors so a
+// user can find the bad byte in a hand-edited config.
+func configParseError(path string, err error) error {
+	var syntax *json.SyntaxError
+	if errors.As(err, &syntax) {
+		return fmt.Errorf("parse %s at byte %d: %w", path, syntax.Offset, err)
+	}
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		return fmt.Errorf("parse %s at byte %d: %w", path, typeErr.Offset, err)
+	}
+	return fmt.Errorf("parse %s: %w", path, err)
 }
 
 // configKnownKeys returns the set of json keys the Config struct understands.
@@ -391,13 +475,13 @@ func SaveConfig(cfg Config) (backup string, err error) {
 // if the working directory isn't a git repo. Read-only; safe at startup.
 func gitContext(root string) string {
 	run := func(args ...string) (string, bool) {
-		out, _, err := ExecGitRead(root, args...)
-		return strings.TrimSpace(out), err == nil
+		r := ExecGitReadResult(root, args...)
+		return strings.TrimSpace(r.Output), r.OK()
 	}
-	if _, ok := run("rev-parse", "--is-inside-work-tree"); !ok {
+	if inside, ok := run("rev-parse", "--is-inside-work-tree"); !ok || inside != "true" {
 		return ""
 	}
-	branch, _ := run("rev-parse", "--abbrev-ref", "HEAD")
+	branch, _ := run("rev-parse", "--abbrev-ref", "--short", "HEAD")
 	status, _ := run("status", "--porcelain")
 	var b strings.Builder
 	fmt.Fprintf(&b, "Git: on branch %s", branch)
@@ -455,10 +539,12 @@ func Run(opts Options) int {
 	serveWriteFlag := &opts.ServeWrite
 	tuiFlag := &opts.Tui
 	headlessFlag := &opts.Headless
-	cfg := loadConfig()
 	bus.Subscribe(stdoutSub) // terminal renders bus events; TUI/dashboard subscribe alongside
-
-	// -serve: read-only web dashboard as a second bus subscriber.
+	cfg, err := loadConfig()
+	if err != nil {
+		core.EmitError("config: " + err.Error())
+		return 1
+	}
 	if *serveFlag != "" || *serveWriteFlag || *headlessFlag {
 		if opts.SetDashWrite != nil {
 			// The browser can submit when explicitly asked (-serve-write /
@@ -845,10 +931,10 @@ func statusLine(model string, messages []Message, root string) string {
 	used := estimateTokens(messages)
 	s := fmt.Sprintf("%s · ~%dk/%dk · %s", model, used/1000, autoCompactTokens/1000, filepath.Base(root))
 	run := func(args ...string) (string, bool) {
-		out, _, err := ExecGitRead(root, args...)
-		return strings.TrimSpace(out), err == nil
+		r := ExecGitReadResult(root, args...)
+		return strings.TrimSpace(r.Output), r.OK()
 	}
-	if branch, ok := run("rev-parse", "--abbrev-ref", "HEAD"); ok {
+	if branch, ok := run("rev-parse", "--abbrev-ref", "--short", "HEAD"); ok {
 		dirty := ""
 		if status, _ := run("status", "--porcelain"); status != "" {
 			dirty = "*"
@@ -1027,7 +1113,7 @@ func renderServerModels(baseURL, current string) string {
 }
 
 // handleDiff implements /diff [path]: what this session changed, per file —
-// current content vs the pre-session .bak (the same baseline /undo restores
+// current content vs the pre-session backup (the same baseline /undo restores
 // to). With no argument, every modified file; with one, just that file.
 func handleDiff(sb *Sandbox, arg string) {
 	paths := map[string]bool{}
@@ -1048,22 +1134,15 @@ func handleDiff(sb *Sandbox, arg string) {
 		}
 	}
 	for p := range paths {
-		safeCur, err := core.ConfinePath(sb.Root, p)
+		oldData, _, existed, err := sb.BackupData(p)
 		if err != nil {
 			core.EmitError(fmt.Sprintf("diff: %s: %v", core.LogSafe(p), err))
 			continue
 		}
-		safeBak, err := core.ConfinePath(sb.Root, p+".bak")
-		if err != nil {
-			core.EmitError(fmt.Sprintf("diff: %s.bak: %v", core.LogSafe(p), err))
-			continue
-		}
-		oldData, err := os.ReadFile(safeBak)
-		if err != nil {
-			// New file this session: everything is an addition.
+		if !existed {
 			oldData = nil
 		}
-		curData, err := os.ReadFile(safeCur)
+		curData, err := os.ReadFile(p)
 		if err != nil {
 			core.EmitError(fmt.Sprintf("diff: %s: %v", core.LogSafe(p), err))
 			continue
@@ -1073,13 +1152,13 @@ func handleDiff(sb *Sandbox, arg string) {
 			core.EmitStatus(fmt.Sprintf("%s: no changes vs session start", core.LogSafe(p)))
 			continue
 		}
-		core.EmitStatusC(cCyan, "  "+core.LogSafe(p)+" (vs pre-session .bak)")
+		core.EmitStatusC(cCyan, "  "+core.LogSafe(p)+" (vs session start)")
 		core.EmitDiff(renderDiff(hunks, useColor, 400))
 	}
 }
 
-// handleUndo implements /undo <path>: restore a file from its .bak, which —
-// per the backup-once-per-session rule — holds the pre-session original.
+// handleUndo implements /undo <path>: restore a file from this session's
+// external backup. A file that this session created is removed.
 func handleUndo(sb *Sandbox, arg string) {
 	if arg == "" {
 		if sb.ModifiedCount() == 0 {
@@ -1087,12 +1166,8 @@ func handleUndo(sb *Sandbox, arg string) {
 			return
 		}
 		core.EmitStatus("usage: /undo <path> — files modified this session:")
-		seen := map[string]bool{}
 		for _, p := range sb.ModifiedFiles() {
-			if !seen[p] {
-				seen[p] = true
-				core.EmitStatus("  " + core.LogSafe(p))
-			}
+			core.EmitStatus("  " + core.LogSafe(p))
 		}
 		return
 	}
@@ -1101,16 +1176,24 @@ func handleUndo(sb *Sandbox, arg string) {
 		core.EmitError("undo: " + core.LogSafe(err.Error()))
 		return
 	}
-	bak, err := os.ReadFile(path + ".bak")
+	_, _, existed, err := sb.BackupData(path)
 	if err != nil {
-		core.EmitError(fmt.Sprintf("undo: no backup at %s.bak", core.LogSafe(path)))
+		core.EmitError("undo: " + core.LogSafe(err.Error()))
+		return
+	}
+	if !sb.ModifiedFile(path) {
+		core.EmitError("undo: " + core.LogSafe(path) + " was not modified in this session")
 		return
 	}
 	if err := sb.RestoreFromBackup(path); err != nil {
 		core.EmitError("undo: " + core.LogSafe(err.Error()))
 		return
 	}
-	core.EmitStatus(fmt.Sprintf("restored %s from %s.bak (%d bytes)", core.LogSafe(path), core.LogSafe(path), len(bak)))
+	if existed {
+		core.EmitStatus(fmt.Sprintf("restored %s from this session's backup", core.LogSafe(path)))
+	} else {
+		core.EmitStatus(fmt.Sprintf("removed %s (created in this session)", core.LogSafe(path)))
+	}
 }
 
 // handleAllow implements /allow: with no argument it lists the effective

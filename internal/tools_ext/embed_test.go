@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -96,5 +97,15 @@ func TestCodeSearchEndToEnd(t *testing.T) {
 	_ = toolCodeSearch(sb, agent.ToolArgs{"query": "cluster again"})
 	if calls != firstCalls+1 { // only the query embedding, no re-index
 		t.Fatalf("unchanged workdir must not re-embed: %d extra calls", calls-firstCalls)
+	}
+	if runtime.GOOS != "windows" {
+		p := codeIndexPath(root)
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("index mode = %o, want 600", info.Mode().Perm())
+		}
 	}
 }

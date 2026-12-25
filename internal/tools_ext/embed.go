@@ -186,9 +186,10 @@ func codeIndexPath(root string) string {
 	}
 	h := sha256.Sum256([]byte(root))
 	dir := filepath.Join(home, ".agent", "index")
-	if os.MkdirAll(dir, 0o755) != nil {
+	if os.MkdirAll(dir, 0o700) != nil {
 		return ""
 	}
+	_ = os.Chmod(dir, 0o700)
 	return filepath.Join(dir, "code-"+hex.EncodeToString(h[:8])+".gob")
 }
 
@@ -255,7 +256,8 @@ func ensureCodeIndex(root string) (*codeIndex, error) {
 	if p := codeIndexPath(root); p != "" {
 		var buf bytes.Buffer
 		if gob.NewEncoder(&buf).Encode(idx) == nil {
-			_ = os.WriteFile(p, buf.Bytes(), 0o644)
+			_ = os.Chmod(p, 0o600)
+			_ = os.WriteFile(p, buf.Bytes(), 0o600)
 		}
 	}
 	return idx, nil
