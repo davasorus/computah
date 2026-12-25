@@ -75,13 +75,9 @@ func takeCheckpoint(root, prompt string) {
 	checkpoints = state.items
 }
 
-// handleRewind implements /rewind: pick a checkpoint, confirm, restore.
-func handleRewind(root string) {
-	rewindFromCheckpoints(root, checkpoints)
-}
-
-// rewindFromCheckpoints is the shared interactive picker. Callers pass a
-// snapshot so a session-scoped checkpoint list is not read without its lock.
+// rewindFromCheckpoints implements /rewind: pick a checkpoint, confirm,
+// restore. Callers pass a snapshot so a session-scoped checkpoint list is
+// not read without its lock.
 func rewindFromCheckpoints(root string, items []checkpoint) {
 	if len(items) == 0 {
 		core.EmitStatus("no-checkpoints")

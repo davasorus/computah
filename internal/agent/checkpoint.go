@@ -71,14 +71,10 @@ func isHexDigit(r rune) bool {
 	return r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F'
 }
 
-// handleCommit implements /commit: the model writes the Conventional
-// Commits message from the actual diff; you approve; the harness commits.
-func handleCommit(root string) {
-	commitAndResetCheckpoints(root, func() { checkpoints = nil })
-}
-
-// commitAndResetCheckpoints runs the interactive commit flow and resets the
-// caller's checkpoint baseline only after a successful commit.
+// commitAndResetCheckpoints implements /commit: the model writes the
+// Conventional Commits message from the actual diff; you approve; the
+// harness commits. The checkpoint baseline resets only after a successful
+// commit.
 func commitAndResetCheckpoints(root string, resetCheckpoints func()) {
 	if !inGitRepo(root) {
 		core.EmitStatus("not a git repository")
