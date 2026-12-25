@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -116,6 +117,71 @@ func TestTUIEnterSubmitsAndDisablesInput(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("submit callback was not invoked")
+	}
+}
+
+func TestTUIInteractorRoutesQuestions(t *testing.T) {
+	_, stop := agent.EnsureRuntime()
+	t.Cleanup(stop)
+	m := newTUIModel(func(string) {}, nil, nil)
+	requests := make(chan interactionRequestMsg, 3)
+	oldSender := turnSender
+	turnSender = func(msg tea.Msg) {
+		req, ok := msg.(interactionRequestMsg)
+		if !ok {
+			t.Fatalf("unexpected message %T", msg)
+		}
+		requests <- req
+	}
+	t.Cleanup(func() { turnSender = oldSender })
+	in := &tuiInteractor{send: func(req interactionRequestMsg) { turnSender(req) }}
+
+	type result struct {
+		text string
+		ok   bool
+	}
+	textDone := make(chan result, 1)
+	go func() {
+		text, ok := in.Text(context.Background(), "subject line: ")
+		textDone <- result{text: text, ok: ok}
+	}()
+	req := <-requests
+	m.interaction = &req
+	m.appendLine("prompt")
+	m.input.SetValue("fix: the bug")
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	nm := updated.(*tuiModel)
+	if nm.input.Value() != "" {
+		t.Fatalf("input should reset after answer, got %q", nm.input.Value())
+	}
+	select {
+	case got := <-textDone:
+		if !got.ok || got.text != "fix: the bug" {
+			t.Fatalf("text answer = %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("text interaction did not resolve")
+	}
+	if nm.interaction != nil {
+		t.Fatal("interaction should clear after an answer")
+	}
+
+	confirmDone := make(chan bool, 1)
+	go func() { confirmDone <- in.Confirm(context.Background(), "continue? [y/N]") }()
+	req = <-requests
+	m.interaction = &req
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	nm = updated.(*tuiModel)
+	select {
+	case got := <-confirmDone:
+		if !got {
+			t.Fatal("confirm answer should be true")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("confirm interaction did not resolve")
+	}
+	if nm.interaction != nil {
+		t.Fatal("confirm interaction should clear")
 	}
 }
 

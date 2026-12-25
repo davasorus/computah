@@ -128,27 +128,36 @@ func initInput() {
 	startStdinReader()
 }
 
+var stdinReaderOnce sync.Once
+
+// startStdinReader starts the process-wide stdin fan-in once. Tests and
+// embedders may call Run more than once in one process; restarting this reader
+// would race the previous goroutine and close an already-closed channel.
 func startStdinReader() {
-	go func() {
-		for {
-			sc := bufio.NewScanner(os.Stdin)
-			sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-			for sc.Scan() {
-				lines <- sc.Text()
-			}
-			// A too-long line makes Scan return false with ErrTooLong — the
-			// old code treated ANY stop as EOF and silently exited the REPL,
-			// killing the session over one oversized paste. Warn, restart the
-			// scanner, and keep reading. (The oversized line's remainder may
-			// arrive as garbage fragments — the model copes.)
-			if err := sc.Err(); err != nil {
-				fmt.Printf("\n(input error: %v — line dropped, still listening)\n> ", err)
-				continue
-			}
-			close(lines) // real Ctrl+D / EOF
-			return
+	stdinReaderOnce.Do(func() {
+		go readStdinLines()
+	})
+}
+
+func readStdinLines() {
+	for {
+		sc := bufio.NewScanner(os.Stdin)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			lines <- sc.Text()
 		}
-	}()
+		// A too-long line makes Scan return false with ErrTooLong — the
+		// old code treated ANY stop as EOF and silently exited the REPL,
+		// killing the session over one oversized paste. Warn, restart the
+		// scanner, and keep reading. (The oversized line's remainder may
+		// arrive as garbage fragments — the model copes.)
+		if err := sc.Err(); err != nil {
+			fmt.Printf("\n(input error: %v — line dropped, still listening)\n> ", err)
+			continue
+		}
+		close(lines) // real Ctrl+D / EOF
+		return
+	}
 }
 
 type termRW struct {
@@ -496,12 +505,28 @@ func (h *fileHistory) At(idx int) string {
 
 // ---------- Tab completion ----------
 
-// replCommands is completed at the start of a line; kept here next to the
-// completer so adding a command means updating one list.
-var replCommands = []string{
-	"/help", "/init", "/plan", "/verify", "/commit", "/rewind", "/stats", "/budget",
-	"/compact", "/context", "/diff", "/undo", "/resume", "/models", "/effort", "/reload", "/fork", "/tree", "/ctx", "/sessions", "/tools",
-	"/model", "/allow", "/copy", "/todos", "/agents",
+// replCommands is completed at the start of a line; derived from the shared
+// command registry so adding a command updates one table.
+var (
+	replCommandsOnce sync.Once
+	replCommands     []string
+)
+
+// commandNamesForCompletion returns registered slash names. It reads the
+// registry each time because custom commands load after startup.
+func commandNamesForCompletion() []string {
+	replCommandsOnce.Do(func() { replCommands = CommandNames(CapTerminal) })
+	return append(append([]string(nil), replCommands...), customCommandNames()...)
+}
+
+func customCommandNames() []string {
+	var out []string
+	for _, cmd := range Commands() {
+		if cmd.Custom {
+			out = append(out, "/"+cmd.Name)
+		}
+	}
+	return out
 }
 
 // completerRoot is the directory path completion resolves against (the
@@ -513,7 +538,7 @@ var completerRoot = "."
 func completionCandidates(word string, command bool) []string {
 	var cands []string
 	if command {
-		for _, c := range replCommands {
+		for _, c := range commandNamesForCompletion() {
 			if strings.HasPrefix(c, word) {
 				cands = append(cands, c)
 			}

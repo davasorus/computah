@@ -50,6 +50,10 @@ type SessionController struct {
 	sb       *Sandbox
 	st       *SessionStore
 
+	// interactor answers interactive command questions. Nil means the
+	// terminal reader, preserving the historical REPL behavior.
+	interactor Interactor
+
 	stopped  bool
 	exitCode int
 	retry    retryTurn
@@ -73,6 +77,34 @@ func NewSessionController(baseURL, model string, sb *Sandbox, st *SessionStore, 
 		messages: append([]Message(nil), messages...),
 	}
 }
+
+// HandleCommandRequest reports whether a command is available in this
+// controller's capability scope. Frontends use it to reject terminal-only
+// commands without executing them.
+func (c *SessionController) HandleCommandRequest(name string, cap Capability) bool {
+	cmd, ok := LookupCommand(strings.TrimPrefix(name, "/"))
+	return ok && cmd.Needs <= cap
+}
+
+// SetInteractor installs the frontend's question handler. Commands that
+// require confirmation use it; a nil interactor restores terminal reads.
+func (c *SessionController) SetInteractor(in Interactor) {
+	c.mu.Lock()
+	c.interactor = in
+	c.mu.Unlock()
+}
+
+func (c *SessionController) interaction() Interactor {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.interactor == nil {
+		return terminalInteractor{}
+	}
+	return c.interactor
+}
+
+// Interaction returns the frontend interactor installed on the controller.
+func (c *SessionController) Interaction() Interactor { return c.interaction() }
 
 // SetTurnObserver installs a test or frontend observer that runs after each
 // successful prompt lifecycle. It does not replace the lifecycle.
@@ -328,7 +360,7 @@ func (c *SessionController) RetryLastTurn() TurnResult {
 	if !retry.valid {
 		return TurnResult{Handled: true, Err: ErrNoTurnToRetry}
 	}
-	return c.runPromptAttempt(retry.text, retry.checkpointPrompt, retry.source, true)
+	return c.runPromptAttempt(retry.text, retry.checkpointPrompt, retry.source, true, turnPolicy{})
 }
 
 // CanRetry reports whether the last failed prompt can be retried without
@@ -347,14 +379,26 @@ var ErrNoTurnToRetry = errors.New("no failed turn to retry")
 // @file references; pasted and browser submissions are literal text and
 // must never read files or otherwise change meaning based on their prefix.
 func (c *SessionController) runPromptLocked(text, checkpointPrompt string, source InputSource) TurnResult {
-	return c.runPromptAttempt(text, checkpointPrompt, source, false)
+	return c.runPromptAttempt(text, checkpointPrompt, source, false, turnPolicy{})
 }
 
 // runPromptAttempt executes one prompt lifecycle. A retry reuses the failed
 // turn's saved user message, so it must not append the user text or create
 // another checkpoint. The explicit retry flag is important: a user may
 // deliberately re-type the same prompt, and that is a new turn, not a retry.
-func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, source InputSource, retry bool) TurnResult {
+// RunPromptWithPolicy executes a full turn with request-scoped limits and
+// tool policy. One-shot callers use this to cap model requests without
+// changing process-wide configuration.
+func (c *SessionController) RunPromptWithPolicy(text string, policy turnPolicy) TurnResult {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if c.isStopped() {
+		return TurnResult{Handled: true, Err: context.Canceled}
+	}
+	return c.runPromptAttempt(text, text, InputFromKeyboard, false, policy)
+}
+
+func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, source InputSource, retry bool, policy turnPolicy) TurnResult {
 	if c.isStopped() {
 		return TurnResult{Handled: true, Err: context.Canceled}
 	}
@@ -386,7 +430,7 @@ func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, sour
 	}
 
 	messages := c.Snapshot()
-	messages, turnErr := c.runTurnResultContext(ctx, model, messages, c.st)
+	messages, turnErr := c.runTurnResultPolicyContext(ctx, model, messages, c.st, policy)
 	c.Replace(messages)
 	c.Persist() // autosave every turn — crashes lose nothing
 	if turnErr == nil && ctx.Err() == nil {
@@ -398,7 +442,7 @@ func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, sour
 	if turnErr != nil {
 		c.mu.Lock()
 		c.retry = retryTurn{
-			valid:            true,
+			valid:            !errors.Is(turnErr, errMaxModelTurns),
 			text:             text,
 			checkpointPrompt: checkpointPrompt,
 			source:           source,
@@ -475,7 +519,11 @@ func (c *SessionController) runTurnResult(model string, messages []Message, st *
 }
 
 func (c *SessionController) runTurnResultContext(ctx context.Context, model string, messages []Message, st *SessionStore) ([]Message, error) {
-	return runTurnContextResultWithPolicy(ctx, c.baseURL, model, c.sb, st, messages, turnPolicy{})
+	return c.runTurnResultPolicyContext(ctx, model, messages, st, turnPolicy{})
+}
+
+func (c *SessionController) runTurnResultPolicyContext(ctx context.Context, model string, messages []Message, st *SessionStore, policy turnPolicy) ([]Message, error) {
+	return runTurnContextResultWithPolicy(ctx, c.baseURL, model, c.sb, st, messages, policy)
 }
 
 func (c *SessionController) runVerifyResult(model string, messages []Message, st *SessionStore, modifiedBefore int) ([]Message, error) {
@@ -551,126 +599,42 @@ func (c *SessionController) AttachFile(path string) TurnResult {
 
 // RunCommand runs a shared command. Read-only commands and common stateful
 // commands are controller-owned. Terminal-only commands return handled=false.
+// RunCommand runs a shared command through the registry. The controller's
+// interactor answers questions for the active frontend (REPL, TUI, browser,
+// or a test double). Commands that are not registered return handled=false.
 func (c *SessionController) RunCommand(command string) TurnResult {
+	return c.runCommandWithCapability(c.interaction(), command, CapTerminal)
+}
+
+// RunCommandWith runs a command through a supplied interactor for one call.
+func (c *SessionController) RunCommandWith(in Interactor, command string) TurnResult {
+	return c.runCommandWithCapability(in, command, CapTerminal)
+}
+
+// RunCommandCapability runs a command with the frontend's capability. A
+// command that needs a real terminal is refused when cap is lower.
+func (c *SessionController) RunCommandCapability(in Interactor, command string, cap Capability) TurnResult {
+	return c.runCommandWithCapability(in, command, cap)
+}
+
+func (c *SessionController) runCommandWithCapability(in Interactor, command string, cap Capability) TurnResult {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
-	if out, handled := RunInfoCommand(command, c.baseURL, c.Model(), c.Snapshot(), c.st); handled {
+	name, _ := splitCommand(command)
+	if cmd, ok := LookupCommand(name); ok && cmd.Needs > cap {
+		return TurnResult{Handled: true, Output: "/" + name + " is not available in this frontend", Err: fmt.Errorf("command requires a terminal"), Messages: c.Snapshot()}
+	}
+	ctx, stop := context.WithCancel(RuntimeContext())
+	defer stop()
+	out, handled, err := DispatchCommand(ctx, c, in, command)
+	if !handled {
+		return TurnResult{Handled: false, Messages: c.Snapshot()}
+	}
+	if out != "" {
 		core.EmitLine(out)
-		return TurnResult{Handled: true, Output: out, Messages: c.Snapshot()}
 	}
-	fields := strings.Fields(strings.TrimSpace(command))
-	if len(fields) == 0 {
-		return TurnResult{Handled: true, Messages: c.Snapshot()}
-	}
-	switch fields[0] {
-	case "/verify":
-		return c.verifyLocked()
-	case "/model":
-		if len(fields) == 1 {
-			out := fmt.Sprintf("current model: %s", c.Model())
-			core.EmitStatus(out)
-			return TurnResult{Handled: true, Output: out, Messages: c.Snapshot()}
-		}
-		c.SetModel(fields[1])
-		out := "switched to model: " + fields[1]
-		core.EmitStatus(out)
-		return TurnResult{Handled: true, Output: out, Messages: c.Snapshot()}
-	case "/compact":
-		messages := Compact(c.baseURL, auxModelFor(), c.Snapshot(), c.st)
-		c.Replace(messages)
-		c.Persist()
-		return TurnResult{Handled: true, Messages: c.Snapshot()}
-	case "/plan":
-		task := strings.TrimSpace(strings.TrimPrefix(command, "/plan"))
-		if task == "" {
-			out := "usage: /plan <task> — explores read-only, proposes a plan, executes on your approval"
-			core.EmitStatus(out)
-			return TurnResult{Handled: true, Output: out, Messages: c.Snapshot()}
-		}
-		return c.runPlanLocked(task)
-	case "/init":
-		return c.runPromptLocked(initPrompt, initPrompt, InputFromKeyboard)
-	case "/copy":
-		handleCopy(c.Snapshot())
-		return TurnResult{Handled: true, Messages: c.Snapshot()}
-	case "/effort":
-		if len(fields) == 1 {
-			out := renderEffort()
-			core.EmitStatus(out)
-			return TurnResult{Handled: true, Output: out, Messages: c.Snapshot()}
-		}
-		arg := strings.TrimSpace(strings.TrimPrefix(command, "/effort"))
-		switch arg {
-		case "off":
-			setRuntimeEfforts("", "")
-			core.EmitStatus("reasoning_effort no longer sent — server default applies")
-		case "low", "medium", "high":
-			_, plan := runtimeEfforts()
-			setRuntimeEfforts(arg, plan)
-			core.EmitStatus("reasoning effort → " + core.LogSafe(arg) + " (takes effect next request)")
-		default:
-			core.EmitStatus("usage: /effort [low|medium|high|off]")
-		}
-		return TurnResult{Handled: true, Messages: c.Snapshot()}
-	case "/ctx":
-		arg := strings.TrimSpace(strings.TrimPrefix(command, "/ctx"))
-		switch arg {
-		case "":
-			mode := "v1 (full transcript, cache-friendly)"
-			if runtimeContextV2() {
-				mode = "v2 (distilled per turn, default)"
-			}
-			core.EmitStatus("context mode: " + mode + " — /ctx v1 | /ctx v2")
-		case "v2":
-			setRuntimeContextV2(true)
-			core.EmitStatus("context v2 ON — each turn sends a distilled context; watch /stats TTFB for the reprocess cost")
-		case "v1":
-			setRuntimeContextV2(false)
-			core.EmitStatus("context v1 — full transcript resumes next turn")
-		default:
-			core.EmitStatus("usage: /ctx [v1|v2]")
-		}
-		return TurnResult{Handled: true, Messages: c.Snapshot()}
-	case "/resume":
-		path := ""
-		var err error
-		if len(fields) == 1 {
-			path, err = c.st.pickSession()
-			if err != nil {
-				core.EmitError("resume: " + core.LogSafe(err.Error()))
-				return TurnResult{Handled: true, Err: err, Messages: c.Snapshot()}
-			}
-		} else {
-			path, err = c.st.resolveSession(fields[1])
-		}
-		if err != nil {
-			core.EmitError("resume: " + core.LogSafe(err.Error()))
-			return TurnResult{Handled: true, Err: err, Messages: c.Snapshot()}
-		}
-		hist, err := loadSession(path, resumeTail)
-		if err != nil {
-			core.EmitError("resume: " + core.LogSafe(err.Error()))
-			return TurnResult{Handled: true, Err: err, Messages: c.Snapshot()}
-		}
-		c.mu.Lock()
-		c.messages = append(c.messages, hist...)
-		c.mu.Unlock()
-		c.Persist()
-		out := fmt.Sprintf("pulled %d messages from %s into this session", len(hist), filepathBase(path))
-		core.EmitStatus(out)
-		return TurnResult{Handled: true, Output: out, Messages: c.Snapshot()}
-	case "/fork":
-		name, err := c.st.Fork(c.Snapshot())
-		if err != nil {
-			core.EmitError("fork: " + core.LogSafe(err.Error()))
-			return TurnResult{Handled: true, Err: err, Messages: c.Snapshot()}
-		}
-		out := fmt.Sprintf("forked — now writing to %s; the original session is frozen (return to it with /resume)", core.LogSafe(name))
-		core.EmitStatus(out)
-		return TurnResult{Handled: true, Output: out, Messages: c.Snapshot()}
-	}
-	return TurnResult{Handled: false, Messages: c.Snapshot()}
+	return TurnResult{Handled: true, Output: out, Messages: c.Snapshot(), Err: err}
 }
 
 func filepathBase(path string) string {

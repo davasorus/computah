@@ -242,7 +242,7 @@ func ensureCodeIndex(ctx context.Context, root string) (*codeIndex, error) {
 		}
 	}
 	if len(pending) > 0 {
-		fmt.Println(core.Tint(core.ColorDim, fmt.Sprintf("  (indexing %d new/changed code chunk(s) for semantic search)", len(pending))))
+		_, _ = fmt.Fprintln(agent.EngineWriter(), core.Tint(core.ColorDim, fmt.Sprintf("  (indexing %d new/changed code chunk(s) for semantic search)", len(pending))))
 		texts := make([]string, len(pending))
 		for i, c := range pending {
 			// Path context in the embedded text helps retrieval enormously.

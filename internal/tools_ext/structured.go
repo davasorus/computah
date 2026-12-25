@@ -111,7 +111,7 @@ func toolEditFiles(s *agent.Sandbox, a agent.ToolArgs) string {
 	var b strings.Builder
 	for _, abs := range order {
 		rel, _ := filepath.Rel(s.Root, abs)
-		fmt.Println(core.Tint(core.ColorYellow, "  ✏ EDITED "+core.LogSafe(rel)+" (atomic set)"))
+		_, _ = fmt.Fprintln(agent.EngineWriter(), core.Tint(core.ColorYellow, "  ✏ EDITED "+core.LogSafe(rel)+" (atomic set)"))
 		if out, ok := agent.RunHookContext(a.Context(), "post_edit", map[string]string{"file": abs}); !ok {
 			fmt.Fprintf(&b, "post_edit hook failed for %s:\n%s\n", rel, agent.Tail(out, 512))
 		}
@@ -178,7 +178,7 @@ func toolRenameSymbol(s *agent.Sandbox, a agent.ToolArgs) string {
 	if err != nil {
 		return "ERROR: gopls rename was not applied: " + err.Error()
 	}
-	fmt.Println(core.Tint(core.ColorYellow, fmt.Sprintf("  ✏ RENAMED %s → %s (gopls, %d file(s))", core.LogSafe(sym), core.LogSafe(newName), len(paths))))
+	_, _ = fmt.Fprintln(agent.EngineWriter(), core.Tint(core.ColorYellow, fmt.Sprintf("  ✏ RENAMED %s → %s (gopls, %d file(s))", core.LogSafe(sym), core.LogSafe(newName), len(paths))))
 	return fmt.Sprintf("OK: renamed %s → %s across %d file(s): %s — run go_diagnostics or the verify command to confirm the build.",
 		sym, newName, len(paths), strings.Join(core.RelPaths(s.Root, paths), ", "))
 }

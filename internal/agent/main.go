@@ -34,20 +34,17 @@
 //
 // Usage:
 //
-//	go run . [flags] [working-dir]
-//	go run . -url http://172.22.208.1:1235 -model google/gemma-4-12b ~/myproject
-//	go run . -p "fix the failing test" -yes ~/myproject     (one-shot)
-//	go run . -eval evals.json -runs 3 ~/myproject           (benchmark)
+//	go run . run --url http://172.22.208.1:1235 --model google/gemma-4-12b ~/myproject
+//	go run . exec "fix the failing test" --yes ~/myproject     (one-shot)
+//	go run . eval evals.json --runs 3 ~/myproject              (benchmark)
 //
-// Flags:
+// Common flags:
 //
-//	-url     base URL of the server (default: auto-detect Windows host in WSL2)
-//	-model   model id (default: first non-embedding model from GET /v1/models)
-//	-resume  resume a session: 'latest' or a name from /sessions
-//	-p       run one prompt non-interactively and exit
-//	-yes     auto-approve mutating commands and fetches (for -p / scripts)
-//	-eval    run an eval file (JSON array of {name,prompt,check}) and report
-//	-runs    runs per eval case (default 1)
+//	--url      base URL of the server (default: auto-detect Windows host in WSL2)
+//	--model    model id (default: first non-embedding model from GET /v1/models)
+//	--resume   resume a session: 'latest' or a name from /sessions
+//	--yes      auto-approve mutating commands and fetches (for exec / scripts)
+//	--runs     runs per eval case (default 1)
 //
 // ~/.agent/config.json (all optional): url, model, compact_tokens,
 // command_timeout_sec, verify_command, mcp_servers.
@@ -71,6 +68,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -439,10 +437,9 @@ func unknownConfigKeys(data []byte) []string {
 }
 
 // SaveConfig writes cfg to ConfigPath as indented JSON, creating ~/.agent if
-// needed. If the existing file contains keys the struct doesn't model (e.g.
-// "// comment" keys or fields from another version), the current file is first
-// copied to <path>.bak so a clean rewrite never silently drops data. Returns
-// the backup path if one was made (else "").
+// needed. Every existing file is copied to <path>.bak before the rewrite, so
+// an overwrite cannot silently discard secrets or unmodeled keys. Returns the
+// backup path when one was made (else "").
 func SaveConfig(cfg Config) (backup string, err error) {
 	p, err := ConfigPath()
 	if err != nil {
@@ -451,21 +448,21 @@ func SaveConfig(cfg Config) (backup string, err error) {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return "", err
 	}
-	// Back up first if a rewrite would lose unmodeled keys.
+	// Back up first if the target exists. This covers both model-known keys
+	// and unknown keys: `--force` must never lose a user's API key.
 	if existing, readErr := os.ReadFile(p); readErr == nil {
-		if unknown := unknownConfigKeys(existing); len(unknown) > 0 {
-			backup = p + ".bak"
-			if err := os.WriteFile(backup, existing, 0o600); err != nil {
-				return "", fmt.Errorf("backup: %w", err)
-			}
+		backup = p + ".bak"
+		if err := os.WriteFile(backup, existing, 0o600); err != nil {
+			return "", fmt.Errorf("backup: %w", err)
 		}
+	} else if !os.IsNotExist(readErr) {
+		return "", fmt.Errorf("read existing config: %w", readErr)
 	}
 	out, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return backup, err
 	}
-	out = append(out, '\n')
-	if err := os.WriteFile(p, out, 0o600); err != nil {
+	if err := WriteConfigFile(p, out); err != nil {
 		return backup, err
 	}
 	return backup, nil
@@ -498,19 +495,30 @@ func gitContext(root string) string {
 // agent. It replaces the old flag.* globals; each field maps 1:1 to a former
 // flag. PositionalRoot is the optional working-directory argument.
 type Options struct {
-	URL            string // -url
-	Model          string // -model
-	Resume         string // -resume
-	Prompt         string // -p (one-shot)
-	Yes            bool   // -yes
-	Eval           string // -eval
-	ForceEval      bool   // -force-eval
-	Runs           int    // -runs
-	Serve          string // -serve
-	ServeWrite     bool   // -serve-write
-	Tui            bool   // -tui (force full-screen TUI for any command)
-	Headless       bool   // -headless
-	PositionalRoot string // optional workdir arg (was flag.Arg(0))
+	URL            string // --url
+	Model          string // --model
+	Resume         string // --resume
+	Prompt         string // exec prompt (one-shot)
+	Yes            bool   // --yes
+	Eval           string // eval file
+	ForceEval      bool   // --force
+	Runs           int    // --runs
+	Serve          string // --addr
+	ServeWrite     bool   // --write
+	Tui            bool   // --tui
+	Headless       bool   // --headless
+	PositionalRoot string // optional workdir arg
+
+	// ExecOutput is "text" or "json". ExecQuiet drops non-error diagnostics.
+	// MaxTurns caps model turns in a one-shot run when positive.
+	ExecOutput string
+	ExecQuiet  bool
+	MaxTurns   int
+
+	// Output streams the final answer for one-shot runs. Diagnostics use the
+	// configured engine sink. ErrorOutput receives diagnostics; nil means stderr.
+	Output      io.Writer
+	ErrorOutput io.Writer
 
 	// Presentation hooks, supplied by the cmd layer so the engine never
 	// imports tui/web (which would create an import cycle). Any may be nil.
@@ -539,7 +547,33 @@ func Run(opts Options) int {
 	serveWriteFlag := &opts.ServeWrite
 	tuiFlag := &opts.Tui
 	headlessFlag := &opts.Headless
-	bus.Subscribe(stdoutSub) // terminal renders bus events; TUI/dashboard subscribe alongside
+	if opts.Prompt != "" {
+		// One-shot mode reserves stdout for the final answer. The terminal
+		// subscriber stays detached; a pipe-friendly subscriber writes
+		// diagnostics to stderr without terminal wrapping.
+		if opts.Output == nil {
+			opts.Output = os.Stdout
+		}
+		if opts.ErrorOutput == nil {
+			opts.ErrorOutput = os.Stderr
+		}
+		restoreStream := SetLiveStreamSuppressed(true)
+		defer restoreStream()
+		if opts.ExecQuiet {
+			restoreSink := SetOutputSink(NewWriterOutputSink(io.Discard, false))
+			defer restoreSink()
+			unsub := bus.Subscribe(execEventSubscriber{w: opts.ErrorOutput, quiet: true})
+			defer unsub()
+		} else {
+			restoreSink := SetOutputSink(NewWriterOutputSink(opts.ErrorOutput, false))
+			defer restoreSink()
+			unsub := bus.Subscribe(execEventSubscriber{w: opts.ErrorOutput})
+			defer unsub()
+		}
+	} else {
+		unsub := bus.Subscribe(stdoutSub) // terminal renders bus events; TUI/dashboard subscribe alongside
+		defer unsub()
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		core.EmitError("config: " + err.Error())
@@ -653,23 +687,40 @@ func Run(opts Options) int {
 	}
 	setRuntimeAPIKey(resolvedKey)
 
+	// Validate the workdir before any network call. A scripted caller must
+	// get an immediate, clear error rather than spend time on model discovery
+	// for a directory that cannot be used.
+	root, _ := os.Getwd()
+	if opts.PositionalRoot != "" {
+		abs, err := filepath.Abs(opts.PositionalRoot)
+		if err != nil {
+			core.EmitError("workdir: " + err.Error())
+			return 1
+		}
+		root = abs
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		core.EmitError("workdir: " + core.LogSafe(root) + ": " + err.Error())
+		return 1
+	}
+	if !info.IsDir() {
+		core.EmitError("workdir: " + core.LogSafe(root) + " is not a directory")
+		return 1
+	}
+
 	if model == "" {
 		m, err := firstModel(baseURL)
 		if err != nil {
 			core.EmitError(fmt.Sprintf("can't reach %s or no usable model: %v", baseURL, err))
 			core.EmitError("Is LM Studio's server running and reachable?")
-			os.Exit(1)
+			return 1
 		}
 		model = m
 	}
 	setRuntimeConnection(baseURL, model)
 	setRuntimeModelConfig(cfg.PlanModel, cfg.FastModel, cfg.AuxModel)
 
-	// Working directory: first positional arg, else cwd.
-	root, _ := os.Getwd()
-	if opts.PositionalRoot != "" {
-		root, _ = filepath.Abs(opts.PositionalRoot)
-	}
 	sb := &Sandbox{Root: root}
 	if wd, err := os.Getwd(); err == nil {
 		agentSourceDir = wd // where /reload rebuilds from
@@ -708,11 +759,6 @@ func Run(opts Options) int {
 		stopMCP()
 		return code
 	}
-	if *promptFlag != "" {
-		code := runOneShot(root, sb, *promptFlag)
-		stopMCP()
-		return code
-	}
 
 	messages := []Message{{Role: "system", Content: buildSystemPrompt(root)}}
 	if strings.Contains(messages[0].Content, "AGENTS.md ---") {
@@ -740,6 +786,12 @@ func Run(opts Options) int {
 		}
 	}
 	st.Append(messages) // new session file starts with system prompt (+ resumed tail)
+
+	if *promptFlag != "" {
+		code := runOneShot(sb, st, messages, *promptFlag, opts.ExecOutput, opts.ExecQuiet, opts.Output, opts.MaxTurns)
+		stopMCP()
+		return code
+	}
 
 	core.EmitStatus(fmt.Sprintf("computah · model=%s · server=%s · workdir=%s", model, baseURL, root))
 	core.EmitStatus("Ctrl+C interrupts a turn · Ctrl+D quits · Ctrl+J adds a line · /help lists commands")
@@ -813,70 +865,26 @@ func Run(opts Options) int {
 			}
 			continue
 		}
-		// The shared dispatcher handles read-only commands and the stateful
-		// commands that are safe in every frontend. Terminal-only commands
-		// fall through to their REPL handlers below.
+		// The shared dispatcher owns every command that does not require a
+		// terminal outside the REPL. Terminal-only commands are identified by
+		// capability and handled here.
 		if strings.HasPrefix(input, "/") {
-			if result := ctrl.RunCommand(input); result.Handled {
-				messages = ctrl.Snapshot()
-				emitTurnFailure(ctrl, result.Err)
-				continue
-			}
-		}
-		if input == "/resume" {
-			if path, err := st.pickSession(); err != nil {
-				core.EmitError("resume: " + core.LogSafe(err.Error()))
-			} else if hist, herr := loadSession(path, resumeTail); herr != nil {
-				core.EmitError("resume: " + core.LogSafe(herr.Error()))
-			} else {
-				for _, m := range hist {
-					ctrl.Append(m)
+			name, _ := splitCommand(input)
+			if ctrl.HandleCommandRequest(name, CapTerminal) {
+				if result := ctrl.RunCommandCapability(ctrl.Interaction(), input, CapTerminal); result.Handled {
+					messages = ctrl.Snapshot()
+					emitTurnFailure(ctrl, result.Err)
+					continue
 				}
-				ctrl.Persist()
-				messages = ctrl.Snapshot()
-				core.EmitStatus(fmt.Sprintf("pulled %d messages from %s into this session", len(hist), filepath.Base(path)))
 			}
-			continue
-		}
-		if input == "/fork" {
-			name, err := st.Fork(ctrl.Snapshot())
-			if err != nil {
-				core.EmitError("fork: " + core.LogSafe(err.Error()))
-				continue
-			}
-			core.EmitStatus(fmt.Sprintf("forked — now writing to %s; the original session is frozen (return to it with /resume)", core.LogSafe(name)))
-			continue
 		}
 		if input == "/reload" {
 			handleReload(baseURL, model, root)
 			continue // only reached when the rebuild failed
 		}
-		if input == "/rewind" {
-			ctrl.Rewind(root)
-			continue
-		}
-		if input == "/commit" {
-			ctrl.Commit(root)
-			continue
-		}
-		if input == "/diff" || strings.HasPrefix(input, "/diff ") {
-			handleDiff(sb, strings.TrimSpace(strings.TrimPrefix(input, "/diff")))
-			continue
-		}
-		if strings.HasPrefix(input, "/undo") {
-			handleUndo(sb, strings.TrimSpace(strings.TrimPrefix(input, "/undo")))
-			continue
-		}
-		if input == "/allow" || strings.HasPrefix(input, "/allow ") {
-			handleAllow(strings.TrimSpace(strings.TrimPrefix(input, "/allow")))
-			continue
-		}
-		// Custom command templates run as a normal model turn with the
-		// expanded prompt (checkpoint, verify, notify all apply below).
-		if expanded, ok := expandCustomCommand(input); ok {
-			core.EmitStatusC(cDim, "  (expanded custom command)")
-			input = expanded
-		} else if strings.HasPrefix(input, "/") {
+		// Unregistered slash commands are errors; custom commands are
+		// registered in the same registry and dispatched above.
+		if strings.HasPrefix(input, "/") {
 			name, _, _ := strings.Cut(strings.TrimPrefix(input, "/"), " ")
 			if _, isCustom := customCommands[name]; isCustom {
 				core.EmitError(fmt.Sprintf("/%s requires arguments — usage: /%s <args>", core.LogSafe(name), core.LogSafe(name)))
@@ -896,7 +904,7 @@ func Run(opts Options) int {
 	messages = ctrl.Snapshot()
 	if st.HasTranscript() {
 		st.generateTitle(messages) // one-line title for /resume pick (best-effort)
-		core.EmitStatus("session saved: " + st.Path() + " — resume with: -resume latest")
+		core.EmitStatus("session saved: " + st.Path() + " — resume with: computah run --resume latest")
 		if t := sessionTitle(st.Path()); t != "" {
 			core.EmitStatus(fmt.Sprintf("titled: %q", t))
 		}
@@ -1019,26 +1027,37 @@ func handleCopy(messages []Message) {
 // install loop (quit, copy, rebuild, relaunch) as one command. The rebuild
 // runs FIRST; a broken build leaves the current process running untouched.
 func handleReload(baseURL, model, root string) {
+	handleReloadWith(terminalInteractor{}, baseURL, model, root)
+}
+
+func handleReloadWith(_ Interactor, baseURL, model, root string) {
 	srcDir := agentSourceDir
 	if srcDir == "" {
 		core.EmitError("reload: agent source directory unknown (started outside `go run`?)")
 		return
 	}
 	core.EmitStatusC(cDim, "  (rebuilding agent from "+srcDir+")")
-	out, code, err := execShell("go build -o /dev/null .", srcDir, false)
+	// Build a real binary before replacing the current process. `go run` with
+	// the old flag names cannot restart the Cobra CLI, and /dev/null is not a
+	// usable output on Windows.
+	tmp, err := os.CreateTemp("", "computah-reload-*")
+	if err != nil {
+		core.EmitError("reload: " + core.LogSafe(err.Error()))
+		return
+	}
+	tmpPath := tmp.Name()
+	_ = tmp.Close()
+	_ = os.Remove(tmpPath)
+	defer func() { _ = os.Remove(tmpPath) }()
+	out, code, err := ExecArgvContext(RuntimeContext(), srcDir, "go", "build", "-o", tmpPath, ".")
 	if err != nil || code != 0 {
 		core.EmitError("reload: build failed — staying on the current binary:")
 		core.EmitError(tail(out, 2048))
 		return
 	}
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		core.EmitError("reload: " + core.LogSafe(err.Error()))
-		return
-	}
-	args := []string{"go", "run", ".", "-url", baseURL, "-model", model, "-resume", "latest", root}
+	args := []string{tmpPath, "run", "--url", baseURL, "--model", model, "--resume", "latest", root}
 	core.EmitStatus("reloading — resuming this session in the new build…")
-	if err := execReplace(goBin, args, os.Environ()); err != nil {
+	if err := execReplace(tmpPath, args, os.Environ()); err != nil {
 		core.EmitError("reload: exec failed: " + core.LogSafe(err.Error()))
 	}
 }

@@ -720,27 +720,39 @@ func (st *SessionStore) sessions() string {
 		}
 		fmt.Fprintf(&b, "  %2d) %-24s %3d msgs  %q%s\n", i+1, strings.TrimSuffix(name, ".jsonl"), len(msgs), label, marker)
 	}
-	b.WriteString("resume with: -resume latest, -resume <name>, -resume pick, or /resume in-session")
+	b.WriteString("resume with: computah run --resume latest, --resume <name>, --resume pick, or /resume in-session")
 	return b.String()
 }
 
-// pickSession lists sessions numbered and asks which to load. Returns the
-// chosen file path, or an error (including "skipped" on empty input).
+// pickSession lists sessions numbered and asks which to load through the
+// terminal interactor. Frontends must use pickSessionWith.
 func (st *SessionStore) pickSession() (string, error) {
+	return st.pickSessionWith(terminalInteractor{})
+}
+
+func (st *SessionStore) pickSessionWith(in Interactor) (string, error) {
 	names := st.sessionNames()
 	if len(names) == 0 {
 		return "", fmt.Errorf("no previous sessions for this directory")
 	}
 	st.listSessions()
-	ans, ok := askLine("resume which? (number, Enter to skip) ")
-	if !ok || ans == "" {
+	options := make([]string, 0, len(names))
+	for _, name := range names {
+		full := filepath.Join(st.dir, name)
+		msgs, label := st.sessionMetadata(name)
+		if title := sessionTitle(full); title != "" {
+			label = title
+		}
+		if label == "" {
+			label = "(empty)"
+		}
+		options = append(options, fmt.Sprintf("%s  %3d msgs  %q", strings.TrimSuffix(name, ".jsonl"), msgs, label))
+	}
+	idx, ok := in.Choose(context.Background(), "resume which? (Enter to skip) ", options)
+	if !ok {
 		return "", fmt.Errorf("skipped")
 	}
-	n, err := strconv.Atoi(ans)
-	if err != nil || n < 1 || n > len(names) {
-		return "", fmt.Errorf("no session %q — expected 1-%d", ans, len(names))
-	}
-	return filepath.Join(st.dir, names[n-1]), nil
+	return filepath.Join(st.dir, names[idx]), nil
 }
 
 // resolveSession maps a -resume value to a session file path:

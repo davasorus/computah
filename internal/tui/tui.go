@@ -46,6 +46,21 @@ type resizeMsg struct {
 }
 type browserPromptMsg struct{ text string }
 
+// interactionRequestMsg asks the user a question from a command. The TUI
+// renders it as a modal and sends the answer back on resp.
+type interactionRequestMsg struct {
+	kind    string // "text", "confirm", "choose"
+	prompt  string
+	options []string
+	resp    chan interactionAnswer
+}
+
+type interactionAnswer struct {
+	text string
+	ok   bool
+	idx  int
+}
+
 type approvalRequestMsg struct {
 	id          string
 	prompt      string
@@ -97,6 +112,8 @@ type tuiModel struct {
 
 	// approval is non-nil while a tool waits for a Bubble Tea decision.
 	approval *approvalRequestMsg
+	// interaction is non-nil while a command waits for a user answer.
+	interaction *interactionRequestMsg
 	// owner serializes turns, shell, file, and command operations.
 	owner *tuiOwner
 
@@ -241,6 +258,46 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Quit
 			default:
 				return m, nil
+			}
+		}
+		if m.interaction != nil {
+			req := m.interaction
+			switch req.kind {
+			case "confirm":
+				if msg.Paste {
+					return m, nil
+				}
+				switch msg.String() {
+				case "y":
+					m.resolveInteraction(interactionAnswer{ok: true})
+					return m, nil
+				case "n", "esc", "ctrl+c", "ctrl+d":
+					m.resolveInteraction(interactionAnswer{})
+					return m, nil
+				default:
+					return m, nil
+				}
+			case "choose", "text":
+				if msg.String() == "enter" {
+					text := strings.TrimSpace(m.input.Value())
+					m.input.Reset()
+					m.applySize()
+					if text == "" {
+						m.resolveInteraction(interactionAnswer{})
+						return m, nil
+					}
+					ans := interactionAnswer{text: text, ok: true}
+					if req.kind == "choose" {
+						n := 0
+						if _, err := fmt.Sscanf(text, "%d", &n); err != nil || n < 1 || n > len(req.options) {
+							m.appendLine(stErr.Render("choose a number from the list"))
+							return m, nil
+						}
+						ans.idx = n - 1
+					}
+					m.resolveInteraction(ans)
+					return m, nil
+				}
 			}
 		}
 		if m.approval != nil {
@@ -410,6 +467,22 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.prompt != "" {
 			safe := strings.ReplaceAll(core.StripEscapes(msg.prompt), "\n", " ↵ ")
 			m.appendLine("\x00raw" + stDim.Render(ansi.Hardwrap("  "+safe, max(1, m.vp.Width), true)))
+		}
+	case interactionRequestMsg:
+		m.interaction = &msg
+		m.thinking = "answer required"
+		m.input.Reset()
+		m.applySize()
+		m.appendLine(stStatus.Render(core.StripEscapes(msg.prompt)))
+		if msg.kind == "confirm" {
+			m.appendLine(stDim.Render("  press y to confirm, n to cancel"))
+		} else if msg.kind == "choose" {
+			for i, opt := range msg.options {
+				m.appendLine(stDim.Render(fmt.Sprintf("  %d) %s", i+1, core.StripEscapes(opt))))
+			}
+			m.appendLine(stDim.Render("  type a number and press Enter"))
+		} else {
+			m.appendLine(stDim.Render("  type an answer and press Enter"))
 		}
 	case operationDoneMsg:
 		m.busy = false
@@ -680,6 +753,34 @@ func (m *tuiModel) resolveApproval(d agent.ApprovalDecision) {
 	select {
 	case p.resp <- d:
 	default:
+	}
+}
+
+// resolveInteraction delivers a command answer to the waiting interactor.
+func (m *tuiModel) resolveInteraction(ans interactionAnswer) {
+	if m.interaction == nil {
+		return
+	}
+	req := m.interaction
+	m.interaction = nil
+	m.thinking = "working…"
+	select {
+	case req.resp <- ans:
+	default:
+	}
+}
+
+// askInteraction is the TUI interactor callback. It sends a request to the
+// Bubble Tea loop and waits for the answer.
+func (m *tuiModel) askInteraction(req interactionRequestMsg) interactionAnswer {
+	resp := make(chan interactionAnswer, 1)
+	req.resp = resp
+	turnSender(req)
+	select {
+	case ans := <-resp:
+		return ans
+	case <-agent.RuntimeDone():
+		return interactionAnswer{}
 	}
 }
 
@@ -1083,6 +1184,11 @@ func RunTUI(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, me
 			prog.Send(msg)
 		}
 	}
+	// Commands ask questions through the same event loop as approvals.
+	// The controller owns dispatch; the TUI only supplies the Interactor.
+	owner.ctrl.SetInteractor(&tuiInteractor{send: func(req interactionRequestMsg) {
+		turnSender(req)
+	}})
 	m.onShell = func(cmd string) {
 		defer func() {
 			if r := recover(); r != nil {
@@ -1107,7 +1213,7 @@ func RunTUI(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, me
 				sendDone(fmt.Sprintf("panic in command: %v", r))
 			}
 		}()
-		owner.runInfoCommand(cmd)
+		owner.runCommand(cmd)
 		sendDone("")
 	}
 

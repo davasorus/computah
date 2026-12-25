@@ -83,6 +83,13 @@ func isHexDigit(r rune) bool {
 // harness commits. The checkpoint baseline resets only after a successful
 // commit.
 func commitAndResetCheckpoints(root string, modified []string, resetCheckpoints func()) {
+	commitAndResetCheckpointsWith(terminalInteractor{}, root, modified, resetCheckpoints)
+}
+
+// commitAndResetCheckpointsWith runs the commit flow through a frontend
+// interactor. The model writes a Conventional Commits message from the diff;
+// the user approves; the harness commits.
+func commitAndResetCheckpointsWith(in Interactor, root string, modified []string, resetCheckpoints func()) {
 	if !inGitRepo(root) {
 		core.EmitStatus("not a git repository")
 		return
@@ -113,14 +120,15 @@ func commitAndResetCheckpoints(root string, modified []string, resetCheckpoints 
 		core.EmitStatus("model produced no message — write it yourself with !git commit")
 		return
 	}
-	ans, ok := askLine("commit staged changes with this message? [y/N/edit] ")
+	core.EmitStatusC(cDim, "  proposed commit message:\n"+commitMsg)
+	ans, ok := in.Text(context.Background(), "commit staged changes with this message? [y/N/edit] ")
 	if !ok {
 		return
 	}
 	switch strings.ToLower(ans) {
 	case "y", "yes":
 	case "edit":
-		newMsg, nok := askLine("subject line: ")
+		newMsg, nok := in.Text(context.Background(), "subject line: ")
 		if !nok || strings.TrimSpace(newMsg) == "" {
 			core.EmitStatus("(cancelled)")
 			return
@@ -130,7 +138,7 @@ func commitAndResetCheckpoints(root string, modified []string, resetCheckpoints 
 		core.EmitStatus("(cancelled)")
 		return
 	}
-	if ok, err := stageCommitFiles(root, modified, askLine); !ok || err != nil {
+	if ok, err := stageCommitFilesWith(in, root, modified); !ok || err != nil {
 		if err != nil {
 			core.EmitError(err.Error())
 		}

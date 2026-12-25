@@ -60,8 +60,8 @@ func (o *tuiOwner) attachFile(path string) {
 	o.ctrl.AttachFile(path)
 }
 
-func (o *tuiOwner) runInfoCommand(command string) {
-	result := o.ctrl.RunCommand(command)
+func (o *tuiOwner) runCommand(command string) {
+	result := o.ctrl.RunCommandCapability(o.ctrl.Interaction(), command, agent.CapNone)
 	if !result.Handled {
 		core.EmitStatus("  " + command + " — this command is not available in the TUI")
 	}

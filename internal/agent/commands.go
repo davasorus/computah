@@ -13,7 +13,8 @@
 //
 // Repo-local commands shadow personal ones of the same name. Built-in
 // commands always win — a template can't override /verify. Discovered at
-// startup; shown in /help and Tab-completed like any other command.
+// startup and registered in the same table as built-ins, so /help, Tab
+// completion, and dispatch all see them.
 package agent
 
 import (
@@ -28,6 +29,35 @@ import (
 
 // customCommands maps name (without slash) → template body.
 var customCommands = map[string]string{}
+
+// registerCustomCommand adds a template command to the shared registry.
+// Custom commands never replace a built-in.
+func registerCustomCommand(name string) {
+	if _, exists := LookupCommand(name); exists {
+		return
+	}
+	RegisterCommand(Command{
+		Name:   name,
+		Help:   "custom command template",
+		Custom: true,
+		Run:    runCustomCommand,
+	})
+}
+
+func runCustomCommand(cc *CommandContext, args string) (string, error) {
+	name := cc.currentCommand
+	tmpl, ok := customCommands[name]
+	if !ok {
+		return "", fmt.Errorf("custom command /%s is not loaded", name)
+	}
+	args = strings.TrimSpace(args)
+	if strings.Contains(tmpl, "$ARGUMENTS") && args == "" {
+		return "", fmt.Errorf("/%s requires arguments", name)
+	}
+	expanded := strings.ReplaceAll(tmpl, "$ARGUMENTS", args)
+	res := cc.Controller.runPromptLocked(expanded, expanded, InputFromKeyboard)
+	return res.Output, res.Err
+}
 
 // loadCustomCommands scans personal then repo-local command dirs; repo-local
 // wins on name collision (loaded second, overwrites).
@@ -56,13 +86,13 @@ func loadCustomCommands(root string) {
 				continue
 			}
 			customCommands[name] = strings.TrimSpace(string(data))
+			registerCustomCommand(name)
 		}
 	}
 	if len(customCommands) > 0 {
 		var names []string
 		for n := range customCommands {
 			names = append(names, "/"+n)
-			replCommands = append(replCommands, "/"+n) // Tab completion
 		}
 		sort.Strings(names)
 		core.EmitStatus("custom commands: " + strings.Join(names, " "))
@@ -70,12 +100,8 @@ func loadCustomCommands(root string) {
 }
 
 func isBuiltinCommand(name string) bool {
-	for _, c := range replCommands {
-		if c == "/"+name {
-			return true
-		}
-	}
-	return false
+	cmd, ok := LookupCommand(name)
+	return ok && !cmd.Custom
 }
 
 // expandCustomCommand resolves "/name args" into the template with

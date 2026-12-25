@@ -13,7 +13,7 @@ Computah is a terminal tool for AI coding agents. It uses Go as the primary lang
 # Build and Test
 Install the tool: `go install github.com/davasorus/computah@latest`
 Run tests: `go test ./...`
-Perform evaluations: `go run . -eval <file>.json --runs 3`
+Perform evaluations: `go run . eval <file>.json --runs 3`
 
 # Code Conventions
 Follow standard Go formatting. Use descriptive names for variables and functions. Separate core logic from user interface components. Maintain consistent naming for all tools. Add clear comments for complex operations.

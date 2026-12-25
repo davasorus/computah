@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -49,9 +50,15 @@ func parseInlineToolCalls(content string) []ToolCall {
 // concurrent turn could observe read-only mode (or lose it) depending on
 // timing. Carrying it as a value keeps each turn's tool policy isolated.
 type turnPolicy struct {
-	plan    bool
-	noTools bool
+	plan          bool
+	noTools       bool
+	maxModelTurns int
+	modelTurns    *int
 }
+
+// errMaxModelTurns stops a one-shot run before another model request would
+// exceed the caller's --max-turns budget.
+var errMaxModelTurns = errors.New("model turn limit reached")
 
 // interrupt receives SIGINT (Ctrl+C). During a turn it aborts the in-flight
 // request; at the prompt it does nothing (Ctrl+D exits).
@@ -93,6 +100,15 @@ func streamChatWithPolicy(baseURL, model string, messages []Message, policy turn
 }
 
 func streamChatContextWithPolicy(ctx context.Context, baseURL, model string, messages []Message, policy turnPolicy) (Message, string, bool, error) {
+	if policy.maxModelTurns > 0 {
+		if policy.modelTurns == nil {
+			return Message{}, "", false, errors.New("model turn budget is not initialized")
+		}
+		if *policy.modelTurns >= policy.maxModelTurns {
+			return Message{}, "", false, fmt.Errorf("%w (%d)", errMaxModelTurns, policy.maxModelTurns)
+		}
+		(*policy.modelTurns)++
+	}
 	maxAttempts := chatRetryAttempts
 	var reply Message
 	var finish string
@@ -100,8 +116,10 @@ func streamChatContextWithPolicy(ctx context.Context, baseURL, model string, mes
 	var err error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		streamed := false
-		mdw := md.NewMDWriterWithOptions(EngineWriter(), useColor, func(line string) {
-			core.EmitAssistant(line)
+		mdw := md.NewMDWriterWithOptions(EngineWriter(), useColor && !liveStreamSuppressed(), func(line string) {
+			if !liveStreamSuppressed() {
+				core.EmitAssistant(line)
+			}
 		})
 		sp := startSpinner(thinkingLabels[rand.Intn(len(thinkingLabels))])
 		// Surface tool-call generation on the spinner: without this, a long
@@ -199,6 +217,10 @@ func runTurnContextResultWithPolicy(ctx context.Context, baseURL, model string, 
 }
 
 func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, policy turnPolicy) ([]Message, error) {
+	if policy.maxModelTurns > 0 && policy.modelTurns == nil {
+		turns := 0
+		policy.modelTurns = &turns
+	}
 	lastCall := ""      // signature of the previous single tool call, to break retry loops
 	lastErr := false    // whether that call's result was an error
 	breakerFires := 0   // per-turn count of refused repeats (stage 1 redirects, stage 2 stops)

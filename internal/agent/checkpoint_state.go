@@ -5,9 +5,9 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/davasorus/computah/internal/core"
@@ -80,9 +80,13 @@ func takeCheckpoint(root, prompt string) {
 }
 
 // rewindFromCheckpoints implements /rewind: pick a checkpoint, confirm,
-// restore. Callers pass a snapshot so a session-scoped checkpoint list is
-// not read without its lock.
+// restore. It uses the process-level terminal interactor for compatibility.
+// Frontends must call rewindFromCheckpointsWith with their own Interactor.
 func rewindFromCheckpoints(root string, items []checkpoint) {
+	rewindFromCheckpointsWith(terminalInteractor{}, root, items)
+}
+
+func rewindFromCheckpointsWith(in Interactor, root string, items []checkpoint) {
 	if len(items) == 0 {
 		core.EmitStatus("no-checkpoints")
 		return
@@ -92,30 +96,30 @@ func rewindFromCheckpoints(root string, items []checkpoint) {
 	if len(items) > 20 {
 		start = len(items) - 20
 	}
+	options := make([]string, 0, len(items)-start)
 	for _, c := range items[start:] {
 		state := c.hash[:min(8, len(c.hash))]
 		if c.hash == "" {
 			state = "clean"
 		}
-		core.EmitStatus(fmt.Sprintf("  %2d) %s  %-8s  %q", c.turn, c.at.Format("15:04:05"), state, c.prompt))
+		options = append(options, fmt.Sprintf("%s  %-8s  %q", c.at.Format("15:04:05"), state, c.prompt))
 	}
-	ans, ok := askLine("rewind to which? (number, Enter to cancel) ")
-	if !ok || ans == "" {
+	idx, ok := in.Choose(context.Background(), "rewind to which? (Enter to cancel) ", options)
+	if !ok {
 		return
 	}
-	n, err := strconv.Atoi(ans)
-	if err != nil || n < 1 || n > len(items) {
-		core.EmitError(fmt.Sprintf("no checkpoint %q", ans))
-		return
-	}
-	restoreCheckpoint(root, items[n-1])
+	n := start + idx
+	restoreCheckpointWith(in, root, items[n])
 }
 
 // restoreCheckpoint restores the captured tree. A clean tree has no stash
 // commit, so restore its recorded HEAD instead of whatever HEAD is current.
 func restoreCheckpoint(root string, c checkpoint) {
-	confirm, _ := askLine(fmt.Sprintf("restore tracked files to the state before turn %d? Uncommitted changes since will be lost. [y/N] ", c.turn))
-	if s := strings.ToLower(confirm); s != "y" && s != "yes" {
+	restoreCheckpointWith(terminalInteractor{}, root, c)
+}
+
+func restoreCheckpointWith(in Interactor, root string, c checkpoint) {
+	if !in.Confirm(context.Background(), fmt.Sprintf("restore tracked files to the state before turn %d? Uncommitted changes since will be lost. [y/N] ", c.turn)) {
 		core.EmitStatus("(cancelled)")
 		return
 	}
