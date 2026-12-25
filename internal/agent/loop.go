@@ -44,7 +44,13 @@ func parseInlineToolCalls(content string) []ToolCall {
 	return calls
 }
 
-// ---------- Agent loop ----------
+// turnPolicy is the request-scoped execution policy for one turn. Plan mode
+// used to be a package global toggled around the planning call, so a
+// concurrent turn could observe read-only mode (or lose it) depending on
+// timing. Carrying it as a value keeps each turn's tool policy isolated.
+type turnPolicy struct {
+	plan bool
+}
 
 // interrupt receives SIGINT (Ctrl+C). During a turn it aborts the in-flight
 // request; at the prompt it does nothing (Ctrl+D exits).
@@ -53,10 +59,10 @@ var interrupt = make(chan os.Signal, 1)
 // interruptibleChat runs chat() with a context that Ctrl+C cancels. Returns
 // (message, finish reason, interrupted, err).
 func interruptibleChat(baseURL, model string, messages []Message, onToken func(string)) (Message, string, bool, error) {
-	return interruptibleChatWithCallbacks(baseURL, model, messages, onToken, streamCallbacks{})
+	return interruptibleChatWithCallbacks(baseURL, model, messages, onToken, streamCallbacks{}, turnPolicy{})
 }
 
-func interruptibleChatWithCallbacks(baseURL, model string, messages []Message, onToken func(string), cb streamCallbacks) (Message, string, bool, error) {
+func interruptibleChatWithCallbacks(baseURL, model string, messages []Message, onToken func(string), cb streamCallbacks, policy turnPolicy) (Message, string, bool, error) {
 	// Drain any stale Ctrl+C pressed at the prompt or during a command —
 	// otherwise it would instantly cancel this fresh request.
 	select {
@@ -74,7 +80,7 @@ func interruptibleChatWithCallbacks(baseURL, model string, messages []Message, o
 		case <-done:
 		}
 	}()
-	reply, finish, err := chatWithCallbacks(ctx, baseURL, model, messages, onToken, cb)
+	reply, finish, err := chatWithCallbacks(ctx, baseURL, model, messages, onToken, cb, policy)
 	if ctx.Err() == context.Canceled {
 		// Keep whatever streamed: the model's partial reply is often its
 		// CONCLUSION — interrupts land right when the user has seen enough,
@@ -87,6 +93,10 @@ func interruptibleChatWithCallbacks(baseURL, model string, messages []Message, o
 // streamChat wraps interruptibleChat with the spinner: an animated status
 // line runs until the first token (or the tool calls) arrive, then vanishes.
 func streamChat(baseURL, model string, messages []Message) (Message, string, bool, error) {
+	return streamChatWithPolicy(baseURL, model, messages, turnPolicy{})
+}
+
+func streamChatWithPolicy(baseURL, model string, messages []Message, policy turnPolicy) (Message, string, bool, error) {
 	maxAttempts := chatRetryAttempts
 	var reply Message
 	var finish string
@@ -113,7 +123,7 @@ func streamChat(baseURL, model string, messages []Message) (Message, string, boo
 			streamed = true
 			sp.Stop()
 			mdw.Write(tok)
-		}, cb)
+		}, cb, policy)
 		sp.Stop()
 		mdw.Flush()
 		// Retry only when: it failed, wasn't a user interrupt, nothing was
@@ -152,7 +162,11 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 }
 
 func runTurnResult(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) ([]Message, error) {
-	if contextV2 {
+	return runTurnResultWithPolicy(baseURL, model, sb, st, messages, turnPolicy{})
+}
+
+func runTurnResultWithPolicy(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, policy turnPolicy) ([]Message, error) {
+	if runtimeContextV2() {
 		// The model sees a rebuilt wire context, but callers always receive
 		// the canonical transcript back: the wire prefix is replaced with
 		// the original messages and only newly produced messages are
@@ -160,7 +174,7 @@ func runTurnResult(baseURL, model string, sb *Sandbox, st *SessionStore, message
 		wire := distill(messages, sb)
 		core.EmitStatusC(cDim, fmt.Sprintf("  (context v2: sending %s tokens distilled from %s)",
 			formatTokenEstimate(estimateTokens(wire)), formatTokenEstimate(estimateTokens(messages))))
-		out, err := runTurnLoop(baseURL, model, sb, &SessionStore{}, wire)
+		out, err := runTurnLoop(baseURL, model, sb, &SessionStore{}, wire, policy)
 		base := len(wire)
 		if base > len(out) {
 			base = len(out)
@@ -172,10 +186,10 @@ func runTurnResult(baseURL, model string, sb *Sandbox, st *SessionStore, message
 		copy(canonical, messages)
 		return append(canonical, out[base:]...), err
 	}
-	return runTurnLoop(baseURL, model, sb, st, messages)
+	return runTurnLoop(baseURL, model, sb, st, messages, policy)
 }
 
-func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) ([]Message, error) {
+func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, policy turnPolicy) ([]Message, error) {
 	emitBusy(true)
 	defer emitBusy(false)
 	lastCall := ""      // signature of the previous single tool call, to break retry loops
@@ -216,7 +230,7 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 		if iters > maxTurnIters {
 			core.EmitError(fmt.Sprintf("  (turn budget: %d tool calls — stopping)", maxTurnIters))
 			messages = append(messages, harnessUserMessage(promptTurnBudgetReached()))
-			final, _, intr, err := streamChat(baseURL, model, messages)
+			final, _, intr, err := streamChatWithPolicy(baseURL, model, messages, policy)
 			if err != nil {
 				return messages, err
 			}
@@ -235,7 +249,7 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 		// where auto-compact never gets a chance to run. manageContext is a
 		// no-op below the budget (see its KV-cache note).
 		messages = manageContext(messages)
-		reply, finish, interrupted, err := streamChat(baseURL, model, messages)
+		reply, finish, interrupted, err := streamChatWithPolicy(baseURL, model, messages, policy)
 		if interrupted {
 			// Half-assembled tool calls are dangerous and always dropped —
 			// but partial CONTENT is kept: the reply the user interrupted is
@@ -294,7 +308,7 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 						ToolCallID: reply.ToolCalls[0].ID,
 						Content:    promptIdenticalFailedCallStop(),
 					})
-					final, _, intr, err := streamChat(baseURL, model, messages)
+					final, _, intr, err := streamChatWithPolicy(baseURL, model, messages, policy)
 					if err != nil {
 						return messages, err
 					}
@@ -340,13 +354,13 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 					wg.Add(1)
 					go func(idx int, name string, a map[string]any) {
 						defer wg.Done()
-						results[idx] = sb.execute(name, a, false)
+						results[idx] = sb.execute(name, a, false, policy)
 					}(i, call.Function.Name, args)
 				} else {
 					// Wait for any in-flight parallel reads to finish before a
 					// side-effecting call, so ordering of effects is preserved.
 					wg.Wait()
-					results[i] = sb.execute(call.Function.Name, args, false)
+					results[i] = sb.execute(call.Function.Name, args, false, policy)
 				}
 			}
 			wg.Wait()
@@ -380,7 +394,7 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 			if sig == lastCall {
 				emitLineC(cRed, "\n(stopped: model repeated the same failed tool call)\n")
 				messages = append(messages, harnessUserMessage(promptInlineRepeatedCallStop()))
-				final, _, intr, err := streamChat(baseURL, model, messages)
+				final, _, intr, err := streamChatWithPolicy(baseURL, model, messages, policy)
 				if err != nil {
 					return messages, err
 				}
@@ -397,7 +411,7 @@ func runTurnLoop(baseURL, model string, sb *Sandbox, st *SessionStore, messages 
 				args = map[string]any{}
 			}
 			emitToolCallInline(call.Function.Name, toolCallDisplay(call.Function.Name, call.Function.Arguments))
-			result := sb.execute(call.Function.Name, args, false)
+			result := sb.execute(call.Function.Name, args, false, policy)
 			emitToolResultSummary(call.Function.Name, result)
 			lastErr = strings.HasPrefix(result, "ERROR")
 
@@ -484,20 +498,13 @@ var readOnlyTools = map[string]bool{
 
 // ---------- Plan mode ----------
 
-// planMode restricts a turn to read-only tools. For a 12B this matters more
-// than for frontier models: reviewing a plan is cheaper than reviewing
-// flailed edits. Enforced at BOTH ends — the request only advertises
-// read-only tools (currentTools), and Execute refuses anything else anyway
-// (belt and suspenders; a model can hallucinate a tool it wasn't offered).
-var planMode bool
-
-// currentTools returns the tool schemas for the next request, honoring plan
-// mode. Used by chat() instead of the raw global. The schema slice and all
-// classification reads are protected against MCP reconnect updates.
-func currentTools() []map[string]any {
+// currentTools returns the tool schemas for the next request, honoring the
+// turn's policy. Used by chat() instead of the raw global. The schema slice
+// and all classification reads are protected against MCP reconnect updates.
+func currentTools(policy turnPolicy) []map[string]any {
 	registryMu.RLock()
 	defer registryMu.RUnlock()
-	if !planMode {
+	if !policy.plan {
 		out := make([]map[string]any, len(tools))
 		copy(out, tools)
 		return out
@@ -519,11 +526,11 @@ func currentTools() []map[string]any {
 // executes it as a normal turn (verify loop applies via the caller's flow).
 // The approval question goes through the active frontend; it must never read
 // terminal input directly while the TUI or web frontend owns the session.
-func runPlanTurnResult(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, task string) ([]Message, error) {
-	planMode = true
+// The plan exploration and approved execution use separate models because
+// planning may route to a stronger model.
+func runPlanTurnResult(baseURL, planModelName, execModelName string, sb *Sandbox, st *SessionStore, messages []Message, task string) ([]Message, error) {
 	messages = append(messages, userMessage(promptPlanModeTask(task)))
-	messages, err := runTurnResult(baseURL, model, sb, st, messages)
-	planMode = false
+	messages, err := runTurnResultWithPolicy(baseURL, planModelName, sb, st, messages, turnPolicy{plan: true})
 	st.Append(messages)
 	if err != nil {
 		return messages, err
@@ -535,13 +542,13 @@ func runPlanTurnResult(baseURL, model string, sb *Sandbox, st *SessionStore, mes
 	switch strings.ToLower(strings.TrimSpace(ans)) {
 	case "y", "yes":
 		messages = append(messages, harnessUserMessage(promptPlanApproved()))
-		return runTurnResult(baseURL, model, sb, st, messages)
+		return runTurnResultWithPolicy(baseURL, execModelName, sb, st, messages, turnPolicy{})
 	case "edit":
 		note, nok := askPlanEdit()
 		if !nok || strings.TrimSpace(note) == "" {
 			return messages, nil
 		}
-		return runPlanTurnResult(baseURL, model, sb, st, messages, "Revise the previous plan: "+note)
+		return runPlanTurnResult(baseURL, planModelName, execModelName, sb, st, messages, "Revise the previous plan: "+note)
 	default:
 		emitLine("(plan kept in context, nothing executed — refine it or /plan again)")
 		return messages, nil
@@ -595,12 +602,13 @@ func RunVerifyLoop(baseURL, model string, sb *Sandbox, st *SessionStore, message
 }
 
 func runVerifyLoopResult(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, modifiedBefore int) ([]Message, error) {
-	if verifyCommand == "" || sb.ModifiedCount() == modifiedBefore {
+	verifyCmd := runtimeVerifyCommand()
+	if verifyCmd == "" || sb.ModifiedCount() == modifiedBefore {
 		return messages, nil
 	}
 	for attempt := 0; ; attempt++ {
-		emitLineC(cDim, "  $ "+verifyCommand+" (verify)")
-		out, code, err := execShell(verifyCommand, sb.Root, true)
+		emitLineC(cDim, "  $ "+verifyCmd+" (verify)")
+		out, code, err := execShell(verifyCmd, sb.Root, true)
 		if err == nil && code == 0 {
 			emitLineC(cGreen, "  ✓ verify passed")
 			return messages, nil
@@ -622,7 +630,7 @@ func runVerifyLoopResult(baseURL, model string, sb *Sandbox, st *SessionStore, m
 		if parsed != "" {
 			outputTail = tail(out, 2048)
 		}
-		feedback := promptVerifyFeedback(verifyCommand, detail, parsed, outputTail)
+		feedback := promptVerifyFeedback(verifyCmd, detail, parsed, outputTail)
 		messages = append(messages, harnessUserMessage(feedback))
 		before := sb.ModifiedCount()
 		messages = runTurn(baseURL, model, sb, st, messages)
@@ -663,7 +671,7 @@ func toolSpawnTask(s *Sandbox, a toolArgs) string {
 	spawnDepth++
 	defer func() { spawnDepth-- }()
 
-	subModel := curModel
+	subModel := runtimeModel()
 	rolePrompt := promptSubtaskRole()
 	label := "subtask"
 	if roleName := strings.TrimSpace(a.str("role")); roleName != "" {
@@ -685,7 +693,7 @@ func toolSpawnTask(s *Sandbox, a toolArgs) string {
 	// Subtask internals aren't persisted (disabled store) — the parent
 	// transcript records the spawn call and the returned summary, and file
 	// changes are visible in Modified/.bak as usual.
-	sub = runTurn(curBaseURL, subModel, s, &SessionStore{}, sub)
+	sub = runTurn(runtimeBaseURL(), subModel, s, &SessionStore{}, sub)
 	emitLineC(cCyan, "  ⧉ "+label+" finished")
 	for i := len(sub) - 1; i >= 0; i-- {
 		if sub[i].Role == "assistant" && strings.TrimSpace(sub[i].Content) != "" {

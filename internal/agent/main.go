@@ -93,12 +93,14 @@ import (
 // Set once in main (curModel also by /model). Package-level because tool
 // handlers (spawn_task) and the verify loop need the connection details but
 // the Tool handler signature is deliberately just (Sandbox, args).
+// Compatibility mirrors. Read through runtimeState accessors; writes go
+// through the setters in runtime_state.go.
 var (
 	curBaseURL    string
 	curModel      string
-	planModel     string // from config plan_model: used for plan-mode turns; empty falls back to curModel
-	fastModel     string // from config fast_model: used for trivial follow-up turns; empty falls back to curModel
-	verifyCommand string // from config: runs after any turn that modified files
+	planModel     string // config plan_model: used for plan-mode turns; empty falls back to main model
+	fastModel     string // config fast_model: used for trivial follow-up turns; empty falls back to main model
+	verifyCommand string // config: runs after any turn that modified files
 	assumeYes     bool   // -yes: auto-approve mutating commands (non-interactive modes)
 )
 
@@ -499,16 +501,16 @@ func Run(opts Options) int {
 	protectedPatterns = append(protectedPatterns, cfg.Protected...)
 	// The default is distilled per-turn context. A nil pointer means the
 	// config omitted the key; explicit false is the persistent opt-out.
-	contextV2 = cfg.ContextV2 == nil || *cfg.ContextV2
+	setRuntimeContextV2(cfg.ContextV2 == nil || *cfg.ContextV2)
 	budgetMinutes = cfg.BudgetMinutes
 	budgetKTokens = cfg.BudgetKTokens
-	verifyCommand = cfg.VerifyCommand
+	setRuntimeVerifyCommand(cfg.VerifyCommand)
 	assumeYes = *yesFlag
 	forceEval = *forceEvalFlag
 	if cfg.NotifySec != nil {
 		notifySec = *cfg.NotifySec
 	}
-	checkpointsOff = cfg.NoCheckpoints
+	setRuntimeCheckpointsOff(cfg.NoCheckpoints)
 	hooks = cfg.Hooks
 	if cfg.MaxFixAttempts > 0 {
 		maxFixAttempts = cfg.MaxFixAttempts
@@ -556,10 +558,11 @@ func Run(opts Options) int {
 	// COMPUTAH_API_KEY (env wins, matching the url/model precedence). Empty
 	// for local servers — no auth header is sent. Resolve it BEFORE model
 	// discovery: authenticated gateways also require auth on /v1/models.
-	apiKey = cfg.APIKey
+	resolvedKey := cfg.APIKey
 	if v := os.Getenv("COMPUTAH_API_KEY"); v != "" {
-		apiKey = v
+		resolvedKey = v
 	}
+	setRuntimeAPIKey(resolvedKey)
 
 	if model == "" {
 		m, err := firstModel(baseURL)
@@ -570,7 +573,8 @@ func Run(opts Options) int {
 		}
 		model = m
 	}
-	curBaseURL, curModel = baseURL, model
+	setRuntimeConnection(baseURL, model)
+	setRuntimeModelConfig(cfg.PlanModel, cfg.FastModel, cfg.AuxModel)
 
 	// Working directory: first positional arg, else cwd.
 	root, _ := os.Getwd()
@@ -585,9 +589,6 @@ func Run(opts Options) int {
 	completerRoot, curRoot = root, root // completion and hooks resolve against the workdir
 	loadCustomCommands(root)            // /<name> templates from .agent/commands/
 	loadAgentRoles(root)                // spawn_task roles from .agent/agents/
-	auxModel = cfg.AuxModel             // housekeeping model (compact/titles/commits)
-	planModel = cfg.PlanModel           // stronger model for plan-mode turns (empty = use main model)
-	fastModel = cfg.FastModel           // cheaper model for trivial follow-up turns (empty = use main model)
 	commandToolReadOnlyNames = append([]string(nil), cfg.ReadOnlyTools...)
 	commandToolAutoApproveNames = append([]string(nil), cfg.AutoApproveTools...)
 	priceInPerM, priceOutPerM = cfg.PriceInPerM, cfg.PriceOutPerM // cost estimation in /stats (0 = local/free, no cost shown)
@@ -762,11 +763,11 @@ func Run(opts Options) int {
 			continue // only reached when the rebuild failed
 		}
 		if input == "/rewind" {
-			handleRewind(root)
+			ctrl.Rewind(root)
 			continue
 		}
 		if input == "/commit" {
-			handleCommit(root)
+			ctrl.Commit(root)
 			continue
 		}
 		if input == "/diff" || strings.HasPrefix(input, "/diff ") {

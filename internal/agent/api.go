@@ -56,11 +56,14 @@ var (
 	planReasoningEffort string
 )
 
-func currentReasoningEffort() string {
-	if planMode && planReasoningEffort != "" {
-		return planReasoningEffort
+// currentReasoningEffort applies the request-scoped plan policy to the
+// process-level effort configuration.
+func currentReasoningEffort(policy turnPolicy) string {
+	normal, plan := runtimeEfforts()
+	if policy.plan && plan != "" {
+		return plan
 	}
-	return reasoningEffort
+	return normal
 }
 
 // maxGenTokens caps a single generation (config "max_tokens", default 8192).
@@ -178,8 +181,8 @@ var apiKey string
 // setAuth adds the Bearer header when an API key is configured. A no-op for
 // local servers, so unauthenticated endpoints see no new header.
 func setAuth(req *http.Request) {
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+	if key := runtimeAPIKey(); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
 	}
 }
 
@@ -211,17 +214,17 @@ var httpClient = &http.Client{
 // returned assembled on the final Message. Cancelling ctx aborts the request
 // mid-stream — the server sees the disconnect and stops generating.
 func chat(ctx context.Context, baseURL, model string, messages []Message, onToken func(string)) (Message, string, error) {
-	return chatWithCallbacks(ctx, baseURL, model, messages, onToken, streamCallbacks{})
+	return chatWithCallbacks(ctx, baseURL, model, messages, onToken, streamCallbacks{}, turnPolicy{})
 }
 
-func chatWithCallbacks(ctx context.Context, baseURL, model string, messages []Message, onToken func(string), cb streamCallbacks) (Message, string, error) {
+func chatWithCallbacks(ctx context.Context, baseURL, model string, messages []Message, onToken func(string), cb streamCallbacks, policy turnPolicy) (Message, string, error) {
 	req := ChatRequest{
 		Model:           model,
 		Messages:        wireMessages(messages),
-		Tools:           currentTools(),
+		Tools:           currentTools(policy),
 		Stream:          true,
 		MaxTokens:       maxGenTokens,
-		ReasoningEffort: currentReasoningEffort(),
+		ReasoningEffort: currentReasoningEffort(policy),
 	}
 	body, err := json.Marshal(req)
 	if err != nil {

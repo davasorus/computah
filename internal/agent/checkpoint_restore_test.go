@@ -9,9 +9,13 @@ import (
 
 func resetCheckpointRestoreTestState(t *testing.T) {
 	t.Helper()
-	oldCPs, oldOff := checkpoints, checkpointsOff
-	checkpoints, checkpointsOff = nil, false
-	t.Cleanup(func() { checkpoints, checkpointsOff = oldCPs, oldOff })
+	oldCPs, oldOff := checkpoints, runtimeCheckpointsOff()
+	checkpoints = nil
+	setRuntimeCheckpointsOff(false)
+	t.Cleanup(func() {
+		checkpoints = oldCPs
+		setRuntimeCheckpointsOff(oldOff)
+	})
 }
 
 func writeCheckpointRestoreTestFile(t *testing.T, root, name, content string) {
@@ -41,7 +45,9 @@ func driveCheckpointRestore(t *testing.T, root string) {
 	lines <- "y"
 	forceTTY, stdinTTY = false, false
 	defer func() { lines, forceTTY, stdinTTY = oldLines, oldForceTTY, oldStdinTTY }()
-	handleRewind(root)
+	ctrl := NewSessionController("http://example.invalid", "test-model", &Sandbox{Root: root}, &SessionStore{}, nil)
+	ctrl.cp.items = append([]checkpoint(nil), checkpoints...)
+	ctrl.Rewind(root)
 }
 
 func TestCheckpointRestoreRecoversModifiedTrackedFile(t *testing.T) {

@@ -83,9 +83,9 @@ func staleToolConversation() []Message {
 
 func preserveContextV2(t *testing.T) {
 	t.Helper()
-	old := contextV2
-	contextV2 = true
-	t.Cleanup(func() { contextV2 = old })
+	old := runtimeContextV2()
+	setRuntimeContextV2(true)
+	t.Cleanup(func() { setRuntimeContextV2(old) })
 }
 
 func TestRunTurnResultDistillsWireRequestButReturnsCanonical(t *testing.T) {
@@ -167,12 +167,10 @@ func TestPlanRequestsAreDistilledAndApprovalIsLiveInstruction(t *testing.T) {
 	StartRuntime()
 	t.Cleanup(CancelRuntime)
 	preserveContextV2(t)
-	oldVerify := verifyCommand
-	verifyCommand = ""
-	t.Cleanup(func() { verifyCommand = oldVerify })
+	oldVerify := runtimeVerifyCommand()
+	setRuntimeVerifyCommand("")
+	t.Cleanup(func() { setRuntimeVerifyCommand(oldVerify) })
 
-	oldPlan := planMode
-	t.Cleanup(func() { planMode = oldPlan })
 	approvals.mu.Lock()
 	oldMode, oldHandler := approvals.mode, approvals.tuiHandler
 	approvals.mu.Unlock()

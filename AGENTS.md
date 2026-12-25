@@ -35,3 +35,6 @@ Keep sentences under 25 words.
 Use one term for each concept.
 Do not use vague words or -ing forms.
 Limit paragraphs to six sentences on one topic.
+
+# State Ownership
+Read `internal/agent/AGENTS.md` before you change runtime, session, or turn state. It defines process scope, session scope, and turn scope. It also defines the approved accessors.

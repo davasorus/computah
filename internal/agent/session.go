@@ -541,7 +541,7 @@ func (st *SessionStore) generateTitle(messages []Message) {
 	}
 	ctx, cancel := context.WithTimeout(RuntimeContext(), 30*time.Second)
 	defer cancel()
-	reply, _, err := chat(ctx, curBaseURL, auxModelFor(), req, func(string) {})
+	reply, _, err := chat(ctx, runtimeBaseURL(), auxModelFor(), req, func(string) {})
 	if err != nil {
 		return
 	}

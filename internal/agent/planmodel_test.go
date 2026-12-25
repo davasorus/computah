@@ -3,14 +3,15 @@ package agent
 import "testing"
 
 func TestModelForTurn(t *testing.T) {
-	// Save/restore globals so the test is isolated.
-	cm, pm, fm, plan := curModel, planModel, fastModel, planMode
-	defer func() { curModel, planModel, fastModel, planMode = cm, pm, fm, plan }()
+	oldPlan, oldFast, oldAux := runtimeModelConfig()
+	oldCur := runtimeModel()
+	t.Cleanup(func() {
+		setRuntimeModelConfig(oldPlan, oldFast, oldAux)
+		setRuntimeModel(oldCur)
+	})
 
-	curModel = "main-model"
-	planModel = ""
-	fastModel = ""
-	planMode = false
+	setRuntimeModel("main-model")
+	setRuntimeModelConfig("", "", "")
 
 	// Nothing configured: every turn uses the main model.
 	if got := modelForTurn("do a big refactor"); got != "main-model" {
@@ -19,20 +20,18 @@ func TestModelForTurn(t *testing.T) {
 
 	// Plan mode with a plan model: use it (even for a trivial-looking input —
 	// planning is never trivial).
-	planMode = true
-	planModel = "big-plan-model"
-	if got := modelForTurn("yes"); got != "big-plan-model" {
+	setRuntimeModelConfig("big-plan-model", "", "")
+	if got := modelForTurnPolicy(turnPolicy{plan: true}, "main-model", "yes"); got != "big-plan-model" {
 		t.Errorf("plan turn should use planModel, got %q", got)
 	}
 	// Plan mode, no plan model: fall back to main.
-	planModel = ""
-	if got := modelForTurn("yes"); got != "main-model" {
+	setRuntimeModelConfig("", "", "")
+	if got := modelForTurnPolicy(turnPolicy{plan: true}, "main-model", "yes"); got != "main-model" {
 		t.Errorf("plan turn w/o planModel should fall back, got %q", got)
 	}
 
 	// Execution mode with a fast model configured.
-	planMode = false
-	fastModel = "fast-model"
+	setRuntimeModelConfig("", "fast-model", "")
 	// Trivial follow-up → fast model.
 	if got := modelForTurn("continue"); got != "fast-model" {
 		t.Errorf("trivial turn should use fastModel, got %q", got)
@@ -42,7 +41,7 @@ func TestModelForTurn(t *testing.T) {
 		t.Errorf("substantive turn should use main model, got %q", got)
 	}
 	// Fast model unset → trivial turn still uses main.
-	fastModel = ""
+	setRuntimeModelConfig("", "", "")
 	if got := modelForTurn("continue"); got != "main-model" {
 		t.Errorf("no fastModel means main model, got %q", got)
 	}

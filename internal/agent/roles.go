@@ -41,10 +41,11 @@ var auxModel string
 
 // auxModelFor returns the model for background/housekeeping calls.
 func auxModelFor() string {
-	if auxModel != "" {
-		return auxModel
+	_, _, aux := runtimeModelConfig()
+	if aux != "" {
+		return aux
 	}
-	return curModel
+	return runtimeModel()
 }
 
 // modelForTurn returns the model a turn should use. Precedence:
@@ -56,25 +57,33 @@ func auxModelFor() string {
 // Each tier falls back to curModel when its model isn't configured, so the
 // default (nothing set) is unchanged: every turn uses the main model.
 func modelForTurn(userInput string) string {
-	return modelForTurnWith(curModel, userInput)
+	return modelForTurnWith(runtimeModel(), userInput)
 }
 
 // modelForTurnWith is the controller-safe form of modelForTurn. Frontends
 // carry their own model selection, so a turn must not fall back to a stale
 // package global.
 func modelForTurnWith(base, userInput string) string {
+	return modelForTurnPolicy(turnPolicy{}, base, userInput)
+}
+
+// modelForTurnPolicy applies the request-scoped turn policy. Plan mode never
+// reads a mutable global, so a concurrent normal turn cannot inherit the plan
+// model or reasoning policy.
+func modelForTurnPolicy(policy turnPolicy, base, userInput string) string {
+	planModelCfg, fastModelCfg, _ := runtimeModelConfig()
 	fallback := base
 	if fallback == "" {
-		fallback = curModel
+		fallback = runtimeModel()
 	}
-	if planMode {
-		if planModel != "" {
-			return planModel
+	if policy.plan {
+		if planModelCfg != "" {
+			return planModelCfg
 		}
 		return fallback
 	}
-	if fastModel != "" && isTrivialTurn(userInput) {
-		return fastModel
+	if fastModelCfg != "" && isTrivialTurn(userInput) {
+		return fastModelCfg
 	}
 	return fallback
 }

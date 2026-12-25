@@ -85,11 +85,16 @@ func helpText() string {
 
 // renderEffort reports the current reasoning-effort configuration.
 func renderEffort() string {
-	normal := reasoningEffort
+	normal, plan := runtimeEfforts()
+	if normal == "" {
+		normal = reasoningEffort
+	}
+	if plan == "" {
+		plan = planReasoningEffort
+	}
 	if normal == "" {
 		normal = "(model default)"
 	}
-	plan := planReasoningEffort
 	if plan == "" {
 		plan = "(same as normal)"
 	}
