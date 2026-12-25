@@ -49,7 +49,8 @@ func parseInlineToolCalls(content string) []ToolCall {
 // concurrent turn could observe read-only mode (or lose it) depending on
 // timing. Carrying it as a value keeps each turn's tool policy isolated.
 type turnPolicy struct {
-	plan bool
+	plan    bool
+	noTools bool
 }
 
 // interrupt receives SIGINT (Ctrl+C). During a turn it aborts the in-flight
@@ -198,8 +199,6 @@ func runTurnContextResultWithPolicy(ctx context.Context, baseURL, model string, 
 }
 
 func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, policy turnPolicy) ([]Message, error) {
-	emitBusy(true)
-	defer emitBusy(false)
 	lastCall := ""      // signature of the previous single tool call, to break retry loops
 	lastErr := false    // whether that call's result was an error
 	breakerFires := 0   // per-turn count of refused repeats (stage 1 redirects, stage 2 stops)
@@ -361,9 +360,11 @@ func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox,
 			results := make([]string, len(reply.ToolCalls))
 			var wg sync.WaitGroup
 			for i, call := range reply.ToolCalls {
-				var args map[string]any
-				if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
-					args = map[string]any{}
+				args, argErr := decodeToolArguments(call.Function.Name, call.Function.Arguments)
+				if argErr != nil {
+					emitToolCall(call.Function.Name, toolCallDisplay(call.Function.Name, call.Function.Arguments))
+					results[i] = argErr.Error()
+					continue
 				}
 				emitToolCall(call.Function.Name, toolCallDisplay(call.Function.Name, call.Function.Arguments))
 				if toolIsReadOnly(call.Function.Name) {
@@ -422,14 +423,16 @@ func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox,
 			}
 			lastCall = sig
 
-			var args map[string]any
-			if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
-				args = map[string]any{}
-			}
 			emitToolCallInline(call.Function.Name, toolCallDisplay(call.Function.Name, call.Function.Arguments))
+			args, argErr := decodeToolArguments(call.Function.Name, call.Function.Arguments)
+			if argErr != nil {
+				result := argErr.Error()
+				emitToolResultSummary(call.Function.Name, result)
+				lastErr = true
+				messages = append(messages, harnessUserMessage(promptInlineToolResult(call.Function.Name, result, len(inline) > 1)))
+				continue
+			}
 			result := sb.executeContext(ctx, call.Function.Name, args, false, policy)
-			emitToolResultSummary(call.Function.Name, result)
-			lastErr = strings.HasPrefix(result, "ERROR")
 
 			// No real tool_call_id exists on the assistant message, so feed
 			// the result back as a user message; a role=tool message without
@@ -520,6 +523,9 @@ var readOnlyTools = map[string]bool{
 func currentTools(policy turnPolicy) []map[string]any {
 	registryMu.RLock()
 	defer registryMu.RUnlock()
+	if policy.noTools {
+		return nil
+	}
 	if !policy.plan {
 		out := make([]map[string]any, len(tools))
 		copy(out, tools)

@@ -172,9 +172,11 @@ func TestEmitBusyLifecycle(t *testing.T) {
 }
 
 func TestRunTurnEmitsBusyEvents(t *testing.T) {
-	// Drive the actual loop with a minimal SSE model response. Busy is a
-	// lifecycle signal, so assert its order relative to the assistant event
-	// emitted by mdWriter while processing the same turn.
+	// Busy belongs to the complete controller operation. Nested model calls
+	// must not emit an idle event while the operation is still running.
+	preserveRuntime(t)
+	StartRuntime()
+	t.Cleanup(CancelRuntime)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n"))
@@ -202,9 +204,12 @@ func TestRunTurnEmitsBusyEvents(t *testing.T) {
 		setRuntimeVerifyCommand(oldVerify)
 	})
 
-	out, err := runTurnResult(srv.URL, "test-model", &Sandbox{Root: t.TempDir()}, &SessionStore{}, []Message{{Role: "user", Content: "hi"}})
-	if err != nil {
-		t.Fatal(err)
+	setTestHome(t, t.TempDir())
+	st := newTestSessionStore(t, t.TempDir())
+	ctrl := NewSessionController(srv.URL, "test-model", &Sandbox{Root: t.TempDir()}, st, []Message{{Role: "system", Content: "test"}})
+	result := ctrl.RunPrompt("hi")
+	if result.Err != nil {
+		t.Fatal(result.Err)
 	}
 	mu.Lock()
 	got := append([]string(nil), seq...)
@@ -212,8 +217,9 @@ func TestRunTurnEmitsBusyEvents(t *testing.T) {
 	if len(got) != 2 || got[0] != "1" || got[1] != "0" {
 		t.Fatalf("busy lifecycle = %v, want [1 0]", got)
 	}
-	if len(out) == 0 || out[len(out)-1].Content != "done" {
-		t.Fatalf("turn did not complete through the real loop: %+v", out)
+	msgs := result.Messages
+	if len(msgs) == 0 || msgs[len(msgs)-1].Content != "done" {
+		t.Fatalf("turn did not complete through the real loop: %+v", msgs)
 	}
 }
 

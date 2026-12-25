@@ -144,6 +144,19 @@ func (c *SessionController) Persist() {
 	c.st.Append(c.Snapshot())
 }
 
+// PersistMessage appends one message to the canonical transcript and persists
+// it immediately. This preserves the prompt before the model request starts.
+func (c *SessionController) PersistMessage(m Message) {
+	if c.st == nil {
+		return
+	}
+	c.mu.Lock()
+	c.messages = append(c.messages, m)
+	messages := append([]Message(nil), c.messages...)
+	c.mu.Unlock()
+	c.st.Append(messages)
+}
+
 // Checkpoint records the tree before a prompt turn.
 func (c *SessionController) Checkpoint(prompt string) {
 	c.mu.Lock()
@@ -222,6 +235,16 @@ func (c *SessionController) SubmitInput(input string, source InputSource) TurnRe
 	}
 }
 
+// beginBusy marks one controller operation as active. Busy is owned by the
+// controller because nested model calls (subtasks, verify, compact) run
+// inside the same operation; the frontend must not see idle until the
+// complete operation ends.
+func (c *SessionController) beginBusy() func() {
+	emitBusy(true)
+	var once sync.Once
+	return func() { once.Do(func() { emitBusy(false) }) }
+}
+
 // RunPrompt executes a full model turn with the shared lifecycle.
 func (c *SessionController) RunPrompt(text string) TurnResult {
 	return c.runPromptFrom(text, InputFromKeyboard)
@@ -253,6 +276,7 @@ func (c *SessionController) runPlanLocked(task string) TurnResult {
 	if c.isStopped() {
 		return TurnResult{Handled: true, Err: context.Canceled}
 	}
+	defer c.beginBusy()()
 	ctx, stop := withTurnInterrupt(RuntimeContext())
 	defer stop()
 	c.Checkpoint("plan: " + task)
@@ -273,6 +297,7 @@ func (c *SessionController) runPlanLocked(task string) TurnResult {
 	notifyTurnDone(time.Since(turnStart))
 	checkBudget()
 	c.runPostTurnHook(ctx)
+	c.autoCompact(ctx)
 	if fn := c.observer(); fn != nil {
 		fn()
 	}
@@ -333,6 +358,7 @@ func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, sour
 	if c.isStopped() {
 		return TurnResult{Handled: true, Err: context.Canceled}
 	}
+	defer c.beginBusy()()
 	ctx, stop := withTurnInterrupt(RuntimeContext())
 	defer stop()
 
@@ -355,6 +381,7 @@ func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, sour
 		c.mu.Lock()
 		c.messages = append(c.messages, userMessage(expanded))
 		c.mu.Unlock()
+		c.Persist()
 		core.EmitUser(expanded)
 	}
 
@@ -396,18 +423,39 @@ func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, sour
 	notifyTurnDone(time.Since(turnStart))
 	checkBudget()
 	c.runPostTurnHook(ctx)
+	c.autoCompact(ctx)
 	if fn := c.observer(); fn != nil {
 		fn()
 	}
 	return TurnResult{Messages: c.Snapshot(), Handled: true, Err: c.stopErr()}
 }
 
+// stopErr returns a cancellation error when the runtime is shutting down.
+// A turn that completed normally during runtime shutdown must not be reported
+// as a failed turn. This keeps the CLI exit status meaningful while still
+// allowing the caller to observe the shutdown signal.
 func (c *SessionController) stopErr() error {
 	if RuntimeStopped() {
 		c.setExitCode(1)
 		return context.Canceled
 	}
 	return nil
+}
+
+// autoCompact applies the configured soft context budget after a successful
+// turn. Compact keeps the canonical transcript unchanged when the summary is
+// unusable, so a failed housekeeping call cannot erase the session.
+func (c *SessionController) autoCompact(ctx context.Context) {
+	if c.st == nil || autoCompactTokens <= 0 || ctx.Err() != nil {
+		return
+	}
+	messages := c.Snapshot()
+	if len(messages) <= 1 || estimateTokens(messages) <= autoCompactTokens {
+		return
+	}
+	fresh := Compact(c.baseURL, auxModelFor(), messages, c.st)
+	c.Replace(fresh)
+	c.Persist()
 }
 
 func (c *SessionController) turnModel(input string) string {
@@ -588,11 +636,14 @@ func (c *SessionController) RunCommand(command string) TurnResult {
 		path := ""
 		var err error
 		if len(fields) == 1 {
-			out := "usage: /resume <name> — /sessions lists saved sessions"
-			core.EmitStatus(out)
-			return TurnResult{Handled: true, Output: out, Messages: c.Snapshot()}
+			path, err = c.st.pickSession()
+			if err != nil {
+				core.EmitError("resume: " + core.LogSafe(err.Error()))
+				return TurnResult{Handled: true, Err: err, Messages: c.Snapshot()}
+			}
+		} else {
+			path, err = c.st.resolveSession(fields[1])
 		}
-		path, err = c.st.resolveSession(fields[1])
 		if err != nil {
 			core.EmitError("resume: " + core.LogSafe(err.Error()))
 			return TurnResult{Handled: true, Err: err, Messages: c.Snapshot()}

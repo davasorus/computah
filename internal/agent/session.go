@@ -272,11 +272,17 @@ func hardenSessionDirectory(dir string) {
 	}
 }
 
-// Append persists any messages beyond what's already on disk.
+// Append persists any messages beyond what's already on disk. A session
+// that contains only its system prompt is not a conversation yet, so it
+// does not create a transcript. The first user, assistant, or tool message
+// opens the file and writes the complete prefix, including the prompt.
 func (st *SessionStore) Append(messages []Message) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.dir == "" {
+		return
+	}
+	if st.file == nil && !hasConversationMessage(messages) {
 		return
 	}
 	if st.file == nil {
@@ -296,6 +302,15 @@ func (st *SessionStore) Append(messages []Message) {
 			return
 		}
 	}
+}
+
+func hasConversationMessage(messages []Message) bool {
+	for _, m := range messages {
+		if m.Role != "system" {
+			return true
+		}
+	}
+	return false
 }
 
 // Rotate closes the current file so the next Append starts a fresh session
@@ -760,18 +775,33 @@ func Compact(baseURL, model string, messages []Message, st *SessionStore) []Mess
 		return messages
 	}
 	messages = append(messages, harnessUserMessage(promptCompactRequest()))
-	reply, _, intr, err := streamChat(baseURL, model, messages)
+	req := append([]Message(nil), messages...)
+	reply, finish, intr, err := streamChatWithPolicy(baseURL, model, req, turnPolicy{noTools: true})
+	messages = messages[:len(messages)-1]
 	if intr {
 		emitLine("\n(compact interrupted — session unchanged)")
-		return messages[:len(messages)-1] // drop the summary request
+		return messages
 	}
 	if err != nil {
 		emitLine(fmt.Sprintf("compact failed: %v", err))
-		return messages[:len(messages)-1] // drop the summary request, keep the session
+		return messages
+	}
+	if len(reply.ToolCalls) > 0 {
+		emitLine("compact failed: the model requested tools; session unchanged")
+		return messages
+	}
+	if finish == "length" {
+		emitLine("compact failed: the summary was truncated; session unchanged")
+		return messages
+	}
+	summary := strings.TrimSpace(reply.Content)
+	if summary == "" {
+		emitLine("compact failed: the model produced an empty summary; session unchanged")
+		return messages
 	}
 	fresh := []Message{
 		messages[0], // the system prompt
-		{Role: "user", Content: promptCompactCarryOver(reply.Content), Origin: OriginHarness},
+		{Role: "user", Content: promptCompactCarryOver(summary), Origin: OriginHarness},
 		{Role: "assistant", Content: "Understood — continuing from that context."},
 	}
 	st.Rotate()

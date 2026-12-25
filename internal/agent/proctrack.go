@@ -10,35 +10,33 @@ import (
 // not directly derived from the runtime.
 var activeProcesses = struct {
 	sync.Mutex
-	cmds map[*trackedProcess]struct{}
-}{cmds: map[*trackedProcess]struct{}{}}
-
-type trackedProcess struct {
-	cancel context.CancelFunc
-}
+	cancels map[uint64]context.CancelFunc
+	next    uint64
+}{cancels: map[uint64]context.CancelFunc{}}
 
 func trackProcessTree(cancel context.CancelFunc) func() {
-	p := &trackedProcess{cancel: cancel}
 	activeProcesses.Lock()
-	activeProcesses.cmds[p] = struct{}{}
+	activeProcesses.next++
+	id := activeProcesses.next
+	activeProcesses.cancels[id] = cancel
 	activeProcesses.Unlock()
 	return func() {
 		activeProcesses.Lock()
-		delete(activeProcesses.cmds, p)
+		delete(activeProcesses.cancels, id)
 		activeProcesses.Unlock()
 	}
 }
 
 func terminateActiveProcessTrees() {
 	activeProcesses.Lock()
-	processes := make([]*trackedProcess, 0, len(activeProcesses.cmds))
-	for p := range activeProcesses.cmds {
-		processes = append(processes, p)
+	cancels := make([]context.CancelFunc, 0, len(activeProcesses.cancels))
+	for _, cancel := range activeProcesses.cancels {
+		cancels = append(cancels, cancel)
 	}
 	activeProcesses.Unlock()
-	for _, p := range processes {
-		if p.cancel != nil {
-			p.cancel()
+	for _, cancel := range cancels {
+		if cancel != nil {
+			cancel()
 		}
 	}
 }

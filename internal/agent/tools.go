@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1014,6 +1015,9 @@ func (s *Sandbox) executeContext(ctx context.Context, name string, args map[stri
 		emitLineC(cYellow, "  ✗ blocked (plan mode): "+core.LogSafe(name))
 		return "ERROR: plan mode is read-only — no modifications until the user approves the plan. Include this step in the plan instead."
 	}
+	if refusal := validateRequiredToolArgs(t, args); refusal != "" {
+		return refusal
+	}
 	result = t.Handler(s, withToolContext(toolArgs(args), ctx))
 	return capToolResult(result)
 }
@@ -1028,6 +1032,46 @@ func capToolResult(s string) string {
 	return s[:limit] + "\n...[tool result truncated at 100KB]"
 }
 
+func decodeToolArguments(name, raw string) (map[string]any, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf("ERROR: %s arguments are not valid JSON: empty arguments. Re-send the tool call with a complete JSON object.", name)
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
+		return nil, fmt.Errorf("ERROR: %s arguments are not valid JSON: %v. Re-send the tool call with a complete JSON object.", name, err)
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	return args, nil
+}
+
+func validateRequiredToolArgs(t Tool, args map[string]any) string {
+	for _, name := range t.Required {
+		if _, ok := args[name]; !ok {
+			return "ERROR: " + t.Name + " missing required argument " + strconv.Quote(name) + " (requires parameter)"
+		}
+	}
+	if t.RawSchema != nil {
+		required, _ := t.RawSchema["required"].([]string)
+		if required == nil {
+			if vals, ok := t.RawSchema["required"].([]any); ok {
+				for _, v := range vals {
+					if s, ok := v.(string); ok {
+						required = append(required, s)
+					}
+				}
+			}
+		}
+		for _, name := range required {
+			if _, ok := args[name]; !ok {
+				return "ERROR: " + t.Name + " missing required argument " + strconv.Quote(name) + " (requires parameter)"
+			}
+		}
+	}
+	return ""
+}
 func emitToolResultSummary(name, result string) {
 	if summary := summarizeToolResult(name, result); summary != "" {
 		emitToolDone(name, summary)
@@ -1120,7 +1164,7 @@ func (s *Sandbox) toolWriteFile(a toolArgs) string {
 		emitLineC(cGreen, fmt.Sprintf("  ✏ created %s (%d bytes)", path, len(content)))
 	}
 	result := fmt.Sprintf("OK: wrote %d bytes to %s%s", len(content), rel, overwriteDiff)
-	if out, ok := runHook("post_edit", map[string]string{"file": path}); !ok {
+	if out, ok := runHookContext(a.context(), "post_edit", map[string]string{"file": path}); !ok {
 		result += "\nWARNING — post_edit hook failed:\n" + tail(out, 2048)
 	}
 	return result
@@ -1195,7 +1239,7 @@ func (s *Sandbox) toolEditFile(a toolArgs) string {
 	if d := renderDiff(hunks, false, 40); d != "" {
 		result += "\nDiff of the change:\n" + tail(d, 2048)
 	}
-	if out, ok := runHook("post_edit", map[string]string{"file": path}); !ok {
+	if out, ok := runHookContext(a.context(), "post_edit", map[string]string{"file": path}); !ok {
 		result += "\nWARNING — post_edit hook failed:\n" + tail(out, 2048)
 	}
 	return result

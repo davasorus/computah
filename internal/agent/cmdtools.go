@@ -411,7 +411,7 @@ func runCommandTool(s *Sandbox, m cmdToolManifest, root string, timeout time.Dur
 	argv := append([]string{}, m.Command...)
 	// Deterministic flag order so calls are reproducible / cache-friendly.
 	var keys []string
-	for k := range args {
+	for k := range args.public() {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
