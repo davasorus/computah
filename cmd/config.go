@@ -17,6 +17,23 @@ import (
 	"github.com/davasorus/computah/internal/agent"
 )
 
+func writeConfigOut(cmd *cobra.Command, format string, args ...any) error {
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), format, args...)
+	return err
+}
+
+func writeConfigLine(cmd *cobra.Command, args ...any) error {
+	_, err := fmt.Fprintln(cmd.OutOrStdout(), args...)
+	return err
+}
+
+func configBackupNotice(cmd *cobra.Command, backup string) error {
+	if backup == "" {
+		return nil
+	}
+	return writeConfigOut(cmd, "backed up previous config to %s\n", backup)
+}
+
 var configCmd = &cobra.Command{
 	Use:   "config",
 	Short: "Inspect and edit ~/.agent/config.json",
@@ -39,8 +56,7 @@ var configPathCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(cmd.OutOrStdout(), p)
-		return nil
+		return writeConfigLine(cmd, p)
 	},
 }
 
@@ -61,8 +77,7 @@ var configShowCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(cmd.OutOrStdout(), string(out))
-		return nil
+		return writeConfigLine(cmd, string(out))
 	},
 }
 
@@ -89,11 +104,10 @@ var configInitCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "wrote %s\n", p)
-		if backup != "" {
-			fmt.Fprintf(cmd.OutOrStdout(), "backed up previous config to %s\n", backup)
+		if err := writeConfigOut(cmd, "wrote %s\n", p); err != nil {
+			return err
 		}
-		return nil
+		return configBackupNotice(cmd, backup)
 	},
 }
 
@@ -119,8 +133,7 @@ var configGetCmd = &cobra.Command{
 			return fmt.Errorf("key %q is unset (using its default)", args[0])
 		}
 		b, _ := json.Marshal(v)
-		fmt.Fprintln(cmd.OutOrStdout(), string(b))
-		return nil
+		return writeConfigLine(cmd, string(b))
 	},
 }
 
@@ -149,11 +162,10 @@ var configSetCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "set %s = %s\n", key, displayConfigValue(key, val))
-		if backup != "" {
-			fmt.Fprintf(cmd.OutOrStdout(), "backed up previous config to %s\n", backup)
+		if err := writeConfigOut(cmd, "set %s = %s\n", key, displayConfigValue(key, val)); err != nil {
+			return err
 		}
-		return nil
+		return configBackupNotice(cmd, backup)
 	},
 }
 
@@ -174,11 +186,10 @@ var configUnsetCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "unset %s\n", args[0])
-		if backup != "" {
-			fmt.Fprintf(cmd.OutOrStdout(), "backed up previous config to %s\n", backup)
+		if err := writeConfigOut(cmd, "unset %s\n", args[0]); err != nil {
+			return err
 		}
-		return nil
+		return configBackupNotice(cmd, backup)
 	},
 }
 
@@ -192,14 +203,12 @@ var configValidateCmd = &cobra.Command{
 			return err
 		}
 		if !found {
-			fmt.Fprintln(cmd.OutOrStdout(), "no config file; defaults are valid")
-			return nil
+			return writeConfigLine(cmd, "no config file; defaults are valid")
 		}
 		if err := agent.ValidateConfig(cfg); err != nil {
 			return err
 		}
-		fmt.Fprintln(cmd.OutOrStdout(), "config is valid")
-		return nil
+		return writeConfigLine(cmd, "config is valid")
 	},
 }
 
@@ -329,11 +338,10 @@ var configAddMCPCmd = &cobra.Command{
 		if replacing {
 			verb = "replaced"
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "%s MCP server %q\n", verb, name)
-		if backup != "" {
-			fmt.Fprintf(cmd.OutOrStdout(), "backed up previous config to %s\n", backup)
+		if err := writeConfigOut(cmd, "%s MCP server %q\n", verb, name); err != nil {
+			return err
 		}
-		return nil
+		return configBackupNotice(cmd, backup)
 	},
 }
 
@@ -355,11 +363,10 @@ var configRemoveMCPCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "removed MCP server %q\n", name)
-		if backup != "" {
-			fmt.Fprintf(cmd.OutOrStdout(), "backed up previous config to %s\n", backup)
+		if err := writeConfigOut(cmd, "removed MCP server %q\n", name); err != nil {
+			return err
 		}
-		return nil
+		return configBackupNotice(cmd, backup)
 	},
 }
 
@@ -392,11 +399,10 @@ var configSetHookCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "set hook %s = %q\n", name, command)
-		if backup != "" {
-			fmt.Fprintf(cmd.OutOrStdout(), "backed up previous config to %s\n", backup)
+		if err := writeConfigOut(cmd, "set hook %s = %q\n", name, command); err != nil {
+			return err
 		}
-		return nil
+		return configBackupNotice(cmd, backup)
 	},
 }
 
@@ -418,11 +424,10 @@ var configRemoveHookCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "removed hook %q\n", name)
-		if backup != "" {
-			fmt.Fprintf(cmd.OutOrStdout(), "backed up previous config to %s\n", backup)
+		if err := writeConfigOut(cmd, "removed hook %q\n", name); err != nil {
+			return err
 		}
-		return nil
+		return configBackupNotice(cmd, backup)
 	},
 }
 

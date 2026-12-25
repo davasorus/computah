@@ -130,14 +130,15 @@ func withTurnInterrupt(parent context.Context) (context.Context, context.CancelF
 		return context.WithCancel(parent)
 	}
 	select {
-	case <-interrupt:
+	case <-interruptChan():
 	default:
 	}
 	ctx, cancel := context.WithCancel(context.WithValue(parent, turnInterruptKey{}, true))
 	done := make(chan struct{})
+	ch := interruptChan()
 	go func() {
 		select {
-		case <-interrupt:
+		case <-ch:
 			cancel()
 		case <-ctx.Done():
 		case <-done:

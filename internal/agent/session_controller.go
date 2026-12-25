@@ -59,6 +59,13 @@ type SessionController struct {
 	retry    retryTurn
 	cp       checkpointState
 
+	// opCancel cancels the operation that currently owns opMu. It is
+	// separate from runtime shutdown so a frontend can interrupt one turn
+	// and keep the session alive. opSeq prevents a finishing operation from
+	// clearing a newer operation's cancel function.
+	opCancel context.CancelFunc
+	opSeq    uint64
+
 	turnObserver func()
 }
 
@@ -105,6 +112,43 @@ func (c *SessionController) interaction() Interactor {
 
 // Interaction returns the frontend interactor installed on the controller.
 func (c *SessionController) Interaction() Interactor { return c.interaction() }
+
+// withOperationContext creates the context for one controller operation and
+// registers its cancellation. Frontends call CancelOperation to interrupt the
+// active turn, command, shell command, or verification without ending the
+// process. The returned stop function must be called by the operation.
+func (c *SessionController) withOperationContext() (context.Context, func()) {
+	ctx, stop := withTurnInterrupt(RuntimeContext())
+	c.mu.Lock()
+	c.opSeq++
+	seq := c.opSeq
+	c.opCancel = stop
+	c.mu.Unlock()
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() {
+			c.mu.Lock()
+			if c.opSeq == seq {
+				c.opCancel = nil
+			}
+			c.mu.Unlock()
+			stop()
+		})
+	}
+}
+
+// CancelOperation interrupts the active controller operation. It returns
+// false when the controller is idle. Runtime shutdown is a separate action.
+func (c *SessionController) CancelOperation() bool {
+	c.mu.RLock()
+	cancel := c.opCancel
+	c.mu.RUnlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	return true
+}
 
 // SetTurnObserver installs a test or frontend observer that runs after each
 // successful prompt lifecycle. It does not replace the lifecycle.
@@ -309,7 +353,7 @@ func (c *SessionController) runPlanLocked(task string) TurnResult {
 		return TurnResult{Handled: true, Err: context.Canceled}
 	}
 	defer c.beginBusy()()
-	ctx, stop := withTurnInterrupt(RuntimeContext())
+	ctx, stop := c.withOperationContext()
 	defer stop()
 	c.Checkpoint("plan: " + task)
 	turnStart := time.Now()
@@ -403,7 +447,7 @@ func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, sour
 		return TurnResult{Handled: true, Err: context.Canceled}
 	}
 	defer c.beginBusy()()
-	ctx, stop := withTurnInterrupt(RuntimeContext())
+	ctx, stop := c.withOperationContext()
 	defer stop()
 
 	expanded := text
@@ -512,22 +556,8 @@ func planModelFor(base string) string {
 	return modelForTurnPolicy(turnPolicy{plan: true}, base, "")
 }
 
-// runTurnResult is the isolation seam for distilled context. The wire
-// transcript must never be appended to the canonical session store.
-func (c *SessionController) runTurnResult(model string, messages []Message, st *SessionStore) ([]Message, error) {
-	return c.runTurnResultContext(RuntimeContext(), model, messages, st)
-}
-
-func (c *SessionController) runTurnResultContext(ctx context.Context, model string, messages []Message, st *SessionStore) ([]Message, error) {
-	return c.runTurnResultPolicyContext(ctx, model, messages, st, turnPolicy{})
-}
-
 func (c *SessionController) runTurnResultPolicyContext(ctx context.Context, model string, messages []Message, st *SessionStore, policy turnPolicy) ([]Message, error) {
 	return runTurnContextResultWithPolicy(ctx, c.baseURL, model, c.sb, st, messages, policy)
-}
-
-func (c *SessionController) runVerifyResult(model string, messages []Message, st *SessionStore, modifiedBefore int) ([]Message, error) {
-	return c.runVerifyResultContext(RuntimeContext(), model, messages, st, modifiedBefore)
 }
 
 func (c *SessionController) runVerifyResultContext(ctx context.Context, model string, messages []Message, st *SessionStore, modifiedBefore int) ([]Message, error) {
@@ -545,7 +575,7 @@ func (c *SessionController) RunShell(command string) TurnResult {
 	if strings.TrimSpace(command) == "" {
 		return TurnResult{Handled: true}
 	}
-	ctx, stop := withTurnInterrupt(RuntimeContext())
+	ctx, stop := c.withOperationContext()
 	defer stop()
 	out, code, err := ExecShellContext(ctx, command, c.sb.Root, true)
 	if ctx.Err() != nil {
@@ -625,7 +655,7 @@ func (c *SessionController) runCommandWithCapability(in Interactor, command stri
 	if cmd, ok := LookupCommand(name); ok && cmd.Needs > cap {
 		return TurnResult{Handled: true, Output: "/" + name + " is not available in this frontend", Err: fmt.Errorf("command requires a terminal"), Messages: c.Snapshot()}
 	}
-	ctx, stop := context.WithCancel(RuntimeContext())
+	ctx, stop := c.withOperationContext()
 	defer stop()
 	out, handled, err := DispatchCommand(ctx, c, in, command)
 	if !handled {
@@ -658,7 +688,7 @@ func (c *SessionController) verifyLocked() TurnResult {
 		core.EmitStatus(out)
 		return TurnResult{Handled: true, Output: out}
 	}
-	ctx, stop := withTurnInterrupt(RuntimeContext())
+	ctx, stop := c.withOperationContext()
 	defer stop()
 	out, code, err := ExecShellContext(ctx, verifyCmd, c.sb.Root, true)
 	switch {

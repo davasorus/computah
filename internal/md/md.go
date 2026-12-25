@@ -38,6 +38,12 @@ type Writer struct {
 	out   io.Writer
 	color *bool
 	emit  func(string)
+	// width optionally overrides terminal-width wrapping for alternate
+	// surfaces (the TUI viewport). Zero uses core.TermWidth().
+	width int
+	// wrap applies to no-color BlockRenderer output too. Terminal pipes keep
+	// byte-exact markdown, so Writer leaves it false.
+	wrap bool
 }
 
 func NewMDWriter() *Writer { return &Writer{} }
@@ -62,6 +68,13 @@ func (m *Writer) useColor() bool {
 	return core.UseColor
 }
 
+func (m *Writer) lineWidth() int {
+	if m.width > 0 {
+		return m.width
+	}
+	return core.TermWidth()
+}
+
 func (m *Writer) emitAssistant(line string) {
 	if m.emit != nil {
 		m.emit(line)
@@ -70,7 +83,127 @@ func (m *Writer) emitAssistant(line string) {
 	core.EmitAssistant(line)
 }
 
-// Write consumes a streamed token, printing every completed line.
+// BlockRenderer incrementally renders a complete markdown answer for a
+// fixed-width surface. It retains fence and table state, so a 2,000-line
+// answer costs O(n) rather than re-rendering the whole answer per line.
+type BlockRenderer struct {
+	w   *Writer
+	out *blockLineBuffer
+	// source is the exact source consumed so far. AppendText resets when the
+	// caller replaces or truncates it.
+	source string
+	// sourceLen is the number of bytes already consumed from source.
+	sourceLen int
+	partial   string
+}
+
+type blockLineBuffer struct {
+	b strings.Builder
+}
+
+func (b *blockLineBuffer) Write(p []byte) (int, error) { return b.b.Write(p) }
+
+func (b *blockLineBuffer) String() string {
+	return strings.TrimSuffix(b.b.String(), "\n")
+}
+
+// NewBlockRenderer returns an incremental renderer. color selects ANSI
+// styling; width is the surface width in terminal cells.
+func NewBlockRenderer(color bool, width int) *BlockRenderer {
+	out := &blockLineBuffer{}
+	w := &Writer{out: out, color: &color, emit: func(string) {}, width: width, wrap: true}
+	return &BlockRenderer{w: w, out: out}
+}
+
+// AppendLine feeds one completed source line to the renderer.
+func (r *BlockRenderer) AppendLine(line string) { r.w.handleLine(line) }
+
+// AppendText consumes only the newly appended part of the complete source.
+// The caller passes the full source on each update. The renderer retains the
+// incomplete tail until a newline arrives. Replacing or truncating source
+// resets the renderer.
+func (r *BlockRenderer) AppendText(src string) {
+	if !strings.HasPrefix(src, r.source) {
+		r.Reset()
+	}
+	chunk := src[len(r.source):]
+	r.source = src
+	r.sourceLen = len(src)
+	for {
+		i := strings.IndexByte(chunk, '\n')
+		if i < 0 {
+			r.partial += chunk
+			return
+		}
+		r.w.handleLine(r.partial + chunk[:i])
+		r.partial = ""
+		chunk = chunk[i+1:]
+	}
+}
+
+// AppendFinalLine renders a final partial source line in one-shot callers.
+func (r *BlockRenderer) AppendFinalLine(line string) {
+	if line != "" {
+		r.w.handleLine(line)
+	}
+}
+
+// RenderParts returns committed output and the current partial-line output.
+// Committed output only grows by appending. The partial output is rendered
+// against a copy of the state so tables and fences keep their context.
+func (r *BlockRenderer) RenderParts(src string) (string, string) {
+	r.AppendText(src)
+	stable := r.out.String()
+	if r.partial == "" {
+		return stable, ""
+	}
+	w := *r.w
+	tmp := &blockLineBuffer{}
+	w.out = tmp
+	w.pending = r.w.pending
+	w.tableBuf = append([]string(nil), r.w.tableBuf...)
+	w.handleLine(r.partial)
+	return stable, tmp.String()
+}
+
+// Render returns committed output plus the current partial line.
+func (r *BlockRenderer) Render(src string) string {
+	stable, tail := r.RenderParts(src)
+	if stable == "" {
+		return tail
+	}
+	if tail == "" {
+		return stable
+	}
+	return stable + "\n" + tail
+}
+
+// String returns the committed rendered output.
+func (r *BlockRenderer) String() string { return r.out.String() }
+
+// Flush resolves held table state and renders the final partial line.
+func (r *BlockRenderer) Flush() {
+	if r.partial != "" {
+		r.w.handleLine(r.partial)
+		r.partial = ""
+	}
+	r.w.Flush()
+}
+
+// Reset clears all incremental state.
+func (r *BlockRenderer) Reset() {
+	r.out = &blockLineBuffer{}
+	r.w.out = r.out
+	r.w.buf = nil
+	r.w.scan = 0
+	r.w.inFence = false
+	r.w.pending = ""
+	r.w.tableBuf = nil
+	r.w.inTable = false
+	r.sourceLen = 0
+	r.source = ""
+	r.partial = ""
+}
 func (m *Writer) Write(tok string) {
 	m.buf = append(m.buf, tok...)
 	// Scan only bytes that arrived since the last call. lineStart tracks
@@ -159,9 +292,13 @@ func (m *Writer) emitLine(line string) {
 			skip = hadContent && rendered == ""
 		}
 		if !skip {
-			_, _ = fmt.Fprintln(m.output(), WrapANSI(m.renderLine(rendered), core.TermWidth()))
+			_, _ = fmt.Fprintln(m.output(), WrapANSI(m.renderLine(rendered), m.lineWidth()))
 		}
 	} else {
+		line := m.renderLine(line)
+		if m.wrap {
+			line = WrapANSI(line, m.lineWidth())
+		}
 		_, _ = fmt.Fprintln(m.output(), line) // byte-exact markdown for pipes/NO_COLOR
 	}
 	// The dashboard has a DOM-safe markdown renderer and needs the original
@@ -190,9 +327,9 @@ func (m *Writer) flushTable() {
 	t, _ := parseTable(m.tableBuf, 0)
 	var rendered string
 	if m.useColor() {
-		rendered = renderTableANSI(t, RenderInline, StripMarkdown, core.TermWidth())
+		rendered = renderTableANSI(t, RenderInline, StripMarkdown, m.lineWidth())
 	} else {
-		rendered = renderTablePlain(t, StripMarkdown, core.TermWidth())
+		rendered = renderTablePlain(t, StripMarkdown, m.lineWidth())
 	}
 	_, _ = fmt.Fprintln(m.output(), rendered)
 	// The dashboard gets the RAW markdown lines (it renders its own HTML).

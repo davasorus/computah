@@ -9,11 +9,13 @@ import (
 // controller owns canonical messages, serializes operations, and runs the
 // complete turn lifecycle. The TUI only supplies input and renders events.
 type tuiOwner struct {
-	ctrl *agent.SessionController
+	ctrl  *agent.SessionController
+	root  string
+	model string
 }
 
 func newTUIOwner(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, messages []core.Message) *tuiOwner {
-	return &tuiOwner{ctrl: agent.NewSessionController(baseURL, model, sb, st, messages)}
+	return &tuiOwner{ctrl: agent.NewSessionController(baseURL, model, sb, st, messages), root: sb.Root, model: model}
 }
 
 func (o *tuiOwner) snapshot() []core.Message {
@@ -60,11 +62,20 @@ func (o *tuiOwner) attachFile(path string) {
 	o.ctrl.AttachFile(path)
 }
 
-func (o *tuiOwner) runCommand(command string) {
+func (o *tuiOwner) runCommand(command string) error {
 	result := o.ctrl.RunCommandCapability(o.ctrl.Interaction(), command, agent.CapNone)
 	if !result.Handled {
 		core.EmitStatus("  " + command + " — this command is not available in the TUI")
+		return nil
 	}
+	return result.Err
+}
+
+// cancelOperation interrupts the active turn, shell command, or slash command
+// without shutting down the session. The caller decides whether a second
+// interrupt within the exit window should terminate the TUI.
+func (o *tuiOwner) cancelOperation() bool {
+	return o.ctrl.CancelOperation()
 }
 
 // shutdown waits for an in-flight operation to observe cancellation, then

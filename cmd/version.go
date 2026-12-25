@@ -16,8 +16,9 @@ var versionCmd = &cobra.Command{
 	Use:   "version",
 	Short: "Print the computah version",
 	Args:  cobra.NoArgs,
-	Run: func(cmd *cobra.Command, args []string) {
-		fmt.Fprintln(cmd.OutOrStdout(), "computah", resolveVersion())
+	RunE: func(cmd *cobra.Command, args []string) error {
+		_, err := fmt.Fprintln(cmd.OutOrStdout(), "computah", resolveVersion())
+		return err
 	},
 }
 

@@ -104,8 +104,9 @@ func TestSessionControllerInterruptCancelsRunningShell(t *testing.T) {
 	setHelperProcessEnv(t)
 	root := t.TempDir()
 	ctrl, _ := newTestController(t, "http://unused", root, nil)
-	interrupt = make(chan os.Signal, 1)
-	t.Cleanup(func() { interrupt = make(chan os.Signal, 1) })
+	interrupt := make(chan os.Signal, 1)
+	setInterruptChanForTest(interrupt)
+	t.Cleanup(func() { setInterruptChanForTest(make(chan os.Signal, 1)) })
 
 	done := make(chan TurnResult, 1)
 	go func() { done <- ctrl.RunShell(shellJoin(helperProcessArgs("spawn", filepath.Join(root, "child.pid")))) }()

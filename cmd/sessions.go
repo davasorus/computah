@@ -41,15 +41,16 @@ var sessionsListCmd = &cobra.Command{
 			return enc.Encode(sessions)
 		}
 		if len(sessions) == 0 {
-			fmt.Fprintln(cmd.OutOrStdout(), "no sessions for this directory")
-			return nil
+			return writeConfigLine(cmd, "no sessions for this directory")
 		}
 		for _, s := range sessions {
 			marker := ""
 			if s.Latest {
 				marker = "  latest"
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "%-24s %4d msgs  %q%s\n", s.Name, s.Messages, s.Title, marker)
+			if err := writeConfigOut(cmd, "%-24s %4d msgs  %q%s\n", s.Name, s.Messages, s.Title, marker); err != nil {
+				return err
+			}
 		}
 		return nil
 	},
@@ -75,7 +76,9 @@ var sessionsShowCmd = &cobra.Command{
 			if text == "" && len(m.ToolCalls) > 0 {
 				text = "[tool calls]"
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", m.Role, text)
+			if err := writeConfigOut(cmd, "%s: %s\n", m.Role, text); err != nil {
+				return err
+			}
 		}
 		return nil
 	},
@@ -93,8 +96,7 @@ var sessionsRemoveCmd = &cobra.Command{
 		if err := agent.DeleteSession(root, args[0]); err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "removed session %s\n", strings.TrimSuffix(args[0], ".jsonl"))
-		return nil
+		return writeConfigOut(cmd, "removed session %s\n", strings.TrimSuffix(args[0], ".jsonl"))
 	},
 }
 

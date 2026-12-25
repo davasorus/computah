@@ -107,7 +107,9 @@ var doctorCmd = &cobra.Command{
 						mark = "warn"
 					}
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "%-5s %-16s %s\n", mark, check.Name, check.Detail)
+				if err := writeConfigOut(cmd, "%-5s %-16s %s\n", mark, check.Name, check.Detail); err != nil {
+					return err
+				}
 			}
 		}
 		if !allOK {

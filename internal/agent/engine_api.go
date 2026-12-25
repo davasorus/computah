@@ -45,6 +45,28 @@ func Stats() StatsSnapshot {
 // TodoItem is one entry in the agent's working todo list.
 type TodoItem = todoItem
 
+// ContextSnapshot returns the estimated token use of messages and the
+// configured auto-compact budget.
+func ContextSnapshot(messages []Message) (int, int) {
+	return estimateTokens(messages), autoCompactTokens
+}
+
+// BranchStatus returns the current branch and dirty marker for a workdir. It
+// returns an empty string outside a Git repository.
+func BranchStatus(root string) string {
+	r := ExecGitReadResult(root, "rev-parse", "--abbrev-ref", "HEAD")
+	if !r.OK() {
+		return ""
+	}
+	branch := strings.TrimSpace(r.Output)
+	status := ExecGitReadResult(root, "status", "--porcelain")
+	dirty := ""
+	if status.OK() && strings.TrimSpace(status.Output) != "" {
+		dirty = "*"
+	}
+	return branch + dirty
+}
+
 // Todos returns a copy of the current todo list.
 func Todos() []TodoItem {
 	return currentTodos()
@@ -101,6 +123,39 @@ func NewSessionStore(root string) *SessionStore { return newSessionStore(root) }
 func CompleteLine(line string, pos int, key rune) (string, int, bool) {
 	return completeLine(line, pos, key)
 }
+
+// CompletionChoices returns ambiguous candidates for a TUI completion request.
+// It uses the same command and path resolution as CompleteLine, but never
+// writes to the REPL's terminal.
+func CompletionChoices(line string, pos int) []string {
+	if pos < 0 || pos > len(line) {
+		return nil
+	}
+	head := line[:pos]
+	start := strings.LastIndexAny(head, " \t") + 1
+	word := head[start:]
+	if word == "" {
+		return nil
+	}
+	command := strings.HasPrefix(word, "/") && start == 0
+	cands := completionCandidates(word, command)
+	if len(cands) == 0 && command && filepath.IsAbs(word) {
+		cands = completionCandidates(word, false)
+	}
+	if len(cands) < 2 {
+		return nil
+	}
+	return append([]string(nil), cands...)
+}
+
+// HistoryEntries returns the shared REPL/TUI history, oldest first.
+func HistoryEntries() []string {
+	h := newFileHistory()
+	return append([]string(nil), h.entries...)
+}
+
+// AppendHistory persists one submitted line in the shared history file.
+func AppendHistory(entry string) { newFileHistory().Add(entry) }
 
 // SilenceStdout tells the stdout subscriber whether to suppress output (the
 // TUI owns the screen and silences it).

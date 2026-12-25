@@ -48,7 +48,7 @@ func TestTUIApprovalDecisionFlow(t *testing.T) {
 	}
 }
 
-func TestTUIApprovalCancelDeniesAndStops(t *testing.T) {
+func TestTUIApprovalCancelDeniesAndInterrupts(t *testing.T) {
 	agent.StartRuntime()
 	defer agent.CancelRuntime()
 	m := newTUIModel(func(string) {}, nil, nil)
@@ -66,8 +66,11 @@ func TestTUIApprovalCancelDeniesAndStops(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cancellation did not answer approval")
 	}
-	if !nm.stopping || !agent.RuntimeStopped() {
-		t.Fatal("ctrl+c during approval must stop the runtime")
+	if nm.stopping || agent.RuntimeStopped() {
+		t.Fatal("first ctrl+c during approval must interrupt the turn, not stop the session")
+	}
+	if nm.lastInterrupt.IsZero() {
+		t.Fatal("ctrl+c during approval must start the exit window")
 	}
 }
 

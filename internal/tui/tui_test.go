@@ -46,8 +46,8 @@ func TestTUIApplyEventBuildsTranscript(t *testing.T) {
 func TestTUIOverwriteReplacesInPlace(t *testing.T) {
 	m := newTUIModel(func(string) {}, nil, nil)
 	m.applyEvent(core.Event{Kind: core.EvLine, Text: "before"})
-	m.applyEvent(core.Event{Kind: core.EvOverwrite, Key: "spinner", Text: "thinking…"})
-	m.applyEvent(core.Event{Kind: core.EvOverwrite, Key: "spinner", Text: "thinking harder…"})
+	m.applyEvent(core.Event{Kind: core.EvOverwrite, Key: "job", Text: "thinking…"})
+	m.applyEvent(core.Event{Kind: core.EvOverwrite, Key: "job", Text: "thinking harder…"})
 
 	owCount := 0
 	var lastBody string
@@ -68,7 +68,7 @@ func TestTUIOverwriteReplacesInPlace(t *testing.T) {
 	}
 
 	// Clear removes the line entirely.
-	m.applyEvent(core.Event{Kind: core.EvOverwrite, Key: "spinner", Meta: map[string]string{"clear": "1"}})
+	m.applyEvent(core.Event{Kind: core.EvOverwrite, Key: "job", Meta: map[string]string{"clear": "1"}})
 	for _, l := range m.lines {
 		if _, ok := cutOverwritePrefix(l); ok {
 			t.Fatalf("clear should remove the overwrite line, still present: %v", m.lines)

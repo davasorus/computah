@@ -61,8 +61,29 @@ type turnPolicy struct {
 var errMaxModelTurns = errors.New("model turn limit reached")
 
 // interrupt receives SIGINT (Ctrl+C). During a turn it aborts the in-flight
-// request; at the prompt it does nothing (Ctrl+D exits).
-var interrupt = make(chan os.Signal, 1)
+// request; at the prompt it does nothing (Ctrl+D exits). Access goes through
+// interruptChan so tests can install an isolated channel without racing a
+// watcher that is finishing a prior turn.
+var interruptState struct {
+	sync.RWMutex
+	ch chan os.Signal
+}
+
+func init() {
+	interruptState.ch = make(chan os.Signal, 1)
+}
+
+func interruptChan() chan os.Signal {
+	interruptState.RLock()
+	defer interruptState.RUnlock()
+	return interruptState.ch
+}
+
+func setInterruptChanForTest(ch chan os.Signal) {
+	interruptState.Lock()
+	interruptState.ch = ch
+	interruptState.Unlock()
+}
 
 // interruptibleChat runs chat() with a context that Ctrl+C cancels. Returns
 // (message, finish reason, interrupted, err).
@@ -566,16 +587,12 @@ func currentTools(policy turnPolicy) []map[string]any {
 	return ro
 }
 
-// runPlanTurnResult explores read-only, produces a plan, and on approval
+// runPlanContextTurnResult explores read-only, produces a plan, and on approval
 // executes it as a normal turn (verify loop applies via the caller's flow).
 // The approval question goes through the active frontend; it must never read
 // terminal input directly while the TUI or web frontend owns the session.
 // The plan exploration and approved execution use separate models because
 // planning may route to a stronger model.
-func runPlanTurnResult(baseURL, planModelName, execModelName string, sb *Sandbox, st *SessionStore, messages []Message, task string) ([]Message, error) {
-	return runPlanContextTurnResult(RuntimeContext(), baseURL, planModelName, execModelName, sb, st, messages, task)
-}
-
 func runPlanContextTurnResult(ctx context.Context, baseURL, planModelName, execModelName string, sb *Sandbox, st *SessionStore, messages []Message, task string) ([]Message, error) {
 	messages = append(messages, userMessage(promptPlanModeTask(task)))
 	messages, err := runTurnContextResultWithPolicy(ctx, baseURL, planModelName, sb, st, messages, turnPolicy{plan: true})

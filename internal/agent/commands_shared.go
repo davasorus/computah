@@ -7,7 +7,10 @@
 // SessionController.RunCommand or DispatchCommand for the full table.
 package agent
 
-import "strings"
+import (
+	"context"
+	"strings"
+)
 
 // infoCommands is the read-only subset that keeps its historical signature.
 var infoCommands = map[string]bool{
@@ -38,15 +41,12 @@ func RunInfoCommand(cmd, baseURL, model string, messages []Message, st *SessionS
 		return "", false
 	}
 	ctrl := NewSessionController(baseURL, model, &Sandbox{}, st, messages)
-	out, handled, err := DispatchCommand(nil, ctrl, DeclinedInteractor{}, cmd)
+	out, handled, err := DispatchCommand(context.TODO(), ctrl, DeclinedInteractor{}, cmd)
 	if err != nil {
 		return "", true
 	}
 	return out, handled
 }
-
-// helpText is retained for tests that assert the old call shape.
-func helpText() string { return HelpText() }
 
 // renderEffort reports the current reasoning-effort configuration.
 func renderEffort() string {

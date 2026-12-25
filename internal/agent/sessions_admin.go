@@ -25,12 +25,7 @@ func ListSessions(workdir string) ([]SessionInfo, error) {
 	summaries := st.SessionSummaries()
 	out := make([]SessionInfo, 0, len(summaries))
 	for _, s := range summaries {
-		out = append(out, SessionInfo{
-			Name:     s.Name,
-			Title:    s.Title,
-			Messages: s.Messages,
-			Latest:   s.Latest,
-		})
+		out = append(out, SessionInfo(s))
 	}
 	return out, nil
 }

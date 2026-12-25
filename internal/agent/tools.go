@@ -55,7 +55,9 @@ type toolArgs map[string]any
 const toolContextArgKey = "\x00computah_turn_context"
 
 func withToolContext(args toolArgs, ctx context.Context) toolArgs {
-	out := make(toolArgs, len(args)+1)
+	// Avoid a len(args)+1 capacity: a map can have at most max int entries,
+	// so the increment can overflow and make the allocation size invalid.
+	out := make(toolArgs)
 	for k, v := range args {
 		out[k] = v
 	}
@@ -1035,11 +1037,11 @@ func capToolResult(s string) string {
 func decodeToolArguments(name, raw string) (map[string]any, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return nil, fmt.Errorf("ERROR: %s arguments are not valid JSON: empty arguments. Re-send the tool call with a complete JSON object.", name)
+		return nil, fmt.Errorf("ERROR: %s arguments are not valid JSON: empty arguments. Re-send the tool call with a complete JSON object", name)
 	}
 	var args map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
-		return nil, fmt.Errorf("ERROR: %s arguments are not valid JSON: %v. Re-send the tool call with a complete JSON object.", name, err)
+		return nil, fmt.Errorf("ERROR: %s arguments are not valid JSON: %v. Re-send the tool call with a complete JSON object", name, err)
 	}
 	if args == nil {
 		args = map[string]any{}

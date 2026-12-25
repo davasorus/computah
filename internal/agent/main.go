@@ -749,7 +749,9 @@ func Run(opts Options) int {
 	// Stdin ownership and Ctrl+C handling start before ANY mode runs: a -p
 	// run without -yes still prompts y/N on mutating commands, and that
 	// prompt reads from the lines channel — no reader, deadlock.
-	signal.Notify(interrupt, os.Interrupt)
+	interruptCh := interruptChan()
+	signal.Notify(interruptCh, os.Interrupt)
+	defer signal.Stop(interruptCh)
 	initInput()
 
 	// Non-interactive modes exit before the REPL. os.Exit skips defers, so
