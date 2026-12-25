@@ -12,11 +12,7 @@ timeout="${2:-1800}"
 : "${GITHUB_REPOSITORY:?set GITHUB_REPOSITORY, for example owner/repo}"
 
 required=(
-  "build & test (ubuntu-latest)"
-  "build & test (windows-latest)"
-  "go mod tidy"
-  "coverage floors"
-  "golangci-lint"
+  "required"
   "Analyze (go)"
 )
 

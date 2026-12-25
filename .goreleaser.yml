@@ -11,7 +11,7 @@ builds:
       - CGO_ENABLED=0
     flags:
       - -trimpath
-    goos: [linux, darwin, windows]
+    goos: [linux, windows]
     goarch: [amd64, arm64]
     ldflags:
       - -s -w -X github.com/davasorus/computah/cmd.version={{.Version}}
@@ -24,7 +24,7 @@ archives:
         formats: [zip]
     name_template: >-
       {{ .ProjectName }}_{{ .Version }}_
-      {{- if eq .Os "darwin" }}macos{{ else }}{{ .Os }}{{ end }}_{{ .Arch }}
+      {{ .Os }}_{{ .Arch }}
 
 checksum:
   name_template: checksums.txt

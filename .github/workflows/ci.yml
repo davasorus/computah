@@ -9,12 +9,48 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  static:
+    name: static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check go.mod and go.sum are tidy
+        run: go mod tidy -diff
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16.0
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - name: actionlint and shellcheck
+        run: |
+          go run github.com/rhysd/actionlint/cmd/actionlint@latest
+          shellcheck scripts/*.sh
+      - name: Dashboard script syntax
+        run: node --check internal/web/dashboard.js
+      - name: Compile every release target
+        run: |
+          for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+            echo "== $target"
+            GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 go vet ./...
+          done
+
   test:
-    name: build & test (${{ matrix.os }})
+    name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -23,53 +59,30 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: 'go.mod'
+          go-version-file: go.mod
           cache: true
-      - name: Build
-        run: go build ./...
-      - name: Vet
-        run: go vet ./...
       - name: Test
-        run: go test -race -shuffle=on -count=1 ./...
+        shell: bash
+        run: go test -race -shuffle=on -count=1 -covermode=atomic -coverprofile=cover.out ./...
+      - name: Coverage floors
+        if: runner.os == 'Linux'
+        run: sh scripts/check-coverage.sh cover.out
 
-  tidy:
-    name: go mod tidy
+  required:
+    name: required
+    if: always()
+    needs: [static, test]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 2
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: 'go.mod'
-          cache: true
-      - name: Check go.mod and go.sum are tidy
-        run: go mod tidy -diff
-
-  coverage:
-    name: coverage floors
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: 'go.mod'
-          cache: true
-      - name: Check security-sensitive package coverage
-        run: sh scripts/check-coverage.sh
-
-  lint:
-    name: golangci-lint
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: 'go.mod'
-          cache: true
-      - uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.16.0
+      - name: Fail unless every job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "a required job ended with: $r" >&2; exit 1; }
+          done
