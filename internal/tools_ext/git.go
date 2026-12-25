@@ -15,6 +15,7 @@
 package toolsext
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -35,8 +36,8 @@ const (
 // a shell), isolated config, and repository-selected diff/filter/fsmonitor
 // helpers disabled. Git reads are only read-only when those helpers cannot
 // execute.
-func runGit(s *agent.Sandbox, args ...string) (string, int, error) {
-	return agent.ExecGitRead(s.Root, args...)
+func runGit(ctx context.Context, s *agent.Sandbox, args ...string) (string, int, error) {
+	return agent.ExecGitReadContext(ctx, s.Root, args...)
 }
 
 func toolGitLog(s *agent.Sandbox, a agent.ToolArgs) string {
@@ -62,7 +63,7 @@ func toolGitLog(s *agent.Sandbox, a agent.ToolArgs) string {
 		args = append(args, "--", abs)
 	}
 
-	out, code, err := runGit(s, args...)
+	out, code, err := runGit(a.Context(), s, args...)
 	if err != nil {
 		return "ERROR running git log: " + err.Error() + "\n" + agent.Tail(out, 1024)
 	}
@@ -119,7 +120,7 @@ func toolGitBlame(s *agent.Sandbox, a agent.ToolArgs) string {
 	}
 	args = append(args, "--", abs)
 
-	out, code, err := runGit(s, args...)
+	out, code, err := runGit(a.Context(), s, args...)
 	if err != nil {
 		return "ERROR running git blame: " + err.Error() + "\n" + agent.Tail(out, 1024)
 	}
@@ -146,7 +147,7 @@ func toolGitShow(s *agent.Sandbox, a agent.ToolArgs) string {
 	}
 	// --stat gives a change summary before the diff; cap the diff so a huge
 	// commit doesn't blow the context.
-	out, code, err := runGit(s, "show", "--stat", "--patch", ref)
+	out, code, err := runGit(a.Context(), s, "show", "--stat", "--patch", ref)
 	if err != nil {
 		return "ERROR running git show: " + err.Error() + "\n" + agent.Tail(out, 1024)
 	}

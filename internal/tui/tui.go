@@ -12,10 +12,8 @@
 // turn completion flow back into the model as tea.Msgs via Program.Send.
 //
 // Known gaps (deliberate, to keep this shippable — see the plan):
-//   - Input is a plain bubbles/textinput: no Tab-completion, history, !shell,
-//     @file, or """ multi-line yet. The REPL keeps those; the TUI gets them
-//     in a follow-up. Core loop (type prompt → watch panes stream) works.
-//   - Slash commands aren't routed through the TUI yet (they run in the REPL).
+//   - Transcript rendering is incremental for streaming blocks, but the
+//     TUI does not yet split Update into submodels.
 package tui
 
 import (
@@ -29,7 +27,6 @@ import (
 	"github.com/davasorus/computah/internal/md"
 
 	"github.com/charmbracelet/bubbles/textarea"
-	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -45,6 +42,26 @@ type resizeMsg struct {
 	gen int
 }
 type browserPromptMsg struct{ text string }
+
+type queuedInput struct {
+	text   string
+	source agent.InputSource
+}
+
+// interactionRequestMsg asks the user a question from a command. The TUI
+// renders it as a modal and sends the answer back on resp.
+type interactionRequestMsg struct {
+	kind    string // "text", "confirm", "choose"
+	prompt  string
+	options []string
+	resp    chan interactionAnswer
+}
+
+type interactionAnswer struct {
+	text string
+	ok   bool
+	idx  int
+}
 
 type approvalRequestMsg struct {
 	id          string
@@ -63,16 +80,19 @@ func tickCmd() tea.Cmd {
 
 // tuiModel is the bubbletea model.
 type tuiModel struct {
-	vp        viewport.Model
-	input     textarea.Model
-	width     int
-	height    int
-	lines     []string // rendered conversation lines (the transcript)
-	todos     []agent.TodoItem
-	thinking  string
-	statusReq int
-	busy      bool // a turn is running; input disabled
-	stopping  bool // runtime cancellation started; wait for owner
+	vp       transcriptViewport
+	input    textarea.Model
+	width    int
+	height   int
+	lines    []string // rendered conversation lines (the transcript)
+	todos    []agent.TodoItem
+	thinking string
+	busy     bool // a turn is running; input disabled
+	stopping bool // runtime cancellation started; wait for owner
+	// lastInterrupt records the first Ctrl+C during a busy turn. A second
+	// press within the exit window terminates the TUI; the first cancels the
+	// turn only.
+	lastInterrupt time.Time
 
 	// submit callback: hands a prompt to the turn runner. Set by runTUI.
 	submit func(string)
@@ -91,12 +111,17 @@ type tuiModel struct {
 	// browserQueued holds dashboard submissions that arrive while a turn
 	// is active. It is drained when the owner becomes idle.
 	browserQueued []string
-	onShell       func(string) // run a !shell command
-	onFile        func(string) // attach an @file
-	onCommand     func(string) // handle a /command
+	// userQueued holds keyboard submissions made while a turn is active.
+	// Enter never edits the composer during a turn.
+	userQueued []queuedInput
+	onShell    func(string) // run a !shell command
+	onFile     func(string) // attach an @file
+	onCommand  func(string) // handle a /command
 
 	// approval is non-nil while a tool waits for a Bubble Tea decision.
 	approval *approvalRequestMsg
+	// interaction is non-nil while a command waits for a user answer.
+	interaction *interactionRequestMsg
 	// owner serializes turns, shell, file, and command operations.
 	owner *tuiOwner
 
@@ -111,6 +136,23 @@ type tuiModel struct {
 	// signature detects content changes (assistant lines append in place).
 	blockCache map[int]string
 	blockSig   map[int]string
+	// assistantRender is the incremental markdown renderer for the active
+	// streaming block. It keeps fence and table state across events.
+	assistantRender map[int]*md.BlockRenderer
+	assistantSource map[int]string
+	// assistantRenderWidth/color invalidate incremental state on resize.
+	assistantRenderWidth int
+	assistantRenderColor bool
+	renderedLines        [][]string
+	renderWidth          int
+	renderColor          bool
+	renderInit           bool
+	// statusText holds transient spinner/progress output in the status bar.
+	// It is not part of the transcript and never triggers a reflow.
+	statusText string
+	statusCtx  string
+	statusGit  string
+	statusPoll int
 }
 
 // styleForRole maps a canonical core.Role to the TUI's lipgloss style, so the
@@ -155,10 +197,11 @@ func newTUIModel(submit func(string), messages []core.Message, _ *agent.SessionS
 	tia.SetHeight(1)
 	tia.MaxHeight = 8
 	tia.Focus()
-	vp := viewport.New(80, 20)
+	vp := newTranscriptViewport(80, 20)
 	m := &tuiModel{
 		input: tia, vp: vp, submit: submit, hist: newTUIHistory(),
 		blockCache: map[int]string{}, blockSig: map[int]string{},
+		assistantRender: map[int]*md.BlockRenderer{}, assistantSource: map[int]string{},
 	}
 	m.loadTranscript(messages)
 	return m
@@ -243,6 +286,54 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
+		if m.interaction != nil {
+			req := m.interaction
+			switch req.kind {
+			case "confirm":
+				if msg.String() == "ctrl+c" || msg.String() == "esc" {
+					m.resolveInteraction(interactionAnswer{})
+					return m, nil
+				}
+				if msg.Paste {
+					return m, nil
+				}
+				switch msg.String() {
+				case "y":
+					m.resolveInteraction(interactionAnswer{ok: true})
+					return m, nil
+				case "n", "ctrl+d":
+					m.resolveInteraction(interactionAnswer{})
+					return m, nil
+				default:
+					return m, nil
+				}
+			case "choose", "text":
+				if msg.String() == "ctrl+c" || msg.String() == "esc" {
+					m.resolveInteraction(interactionAnswer{})
+					return m, nil
+				}
+				if msg.String() == "enter" {
+					text := strings.TrimSpace(m.input.Value())
+					m.input.Reset()
+					m.applySize()
+					if text == "" {
+						m.resolveInteraction(interactionAnswer{})
+						return m, nil
+					}
+					ans := interactionAnswer{text: text, ok: true}
+					if req.kind == "choose" {
+						n := 0
+						if _, err := fmt.Sscanf(text, "%d", &n); err != nil || n < 1 || n > len(req.options) {
+							m.appendLine(stErr.Render("choose a number from the list"))
+							return m, nil
+						}
+						ans.idx = n - 1
+					}
+					m.resolveInteraction(ans)
+					return m, nil
+				}
+			}
+		}
 		if m.approval != nil {
 			// A pasted "y" is data, never approval. Ignore paste while a
 			// decision is pending.
@@ -260,7 +351,15 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				d = agent.ApproveAlways
 			case "n", "esc":
 				d = agent.ApproveDeny
-			case "ctrl+c", "ctrl+d":
+			case "ctrl+c":
+				d = agent.ApproveDeny
+				m.resolveApproval(d)
+				m.lastInterrupt = time.Now()
+				if m.owner != nil {
+					m.owner.cancelOperation()
+				}
+				return m, nil
+			case "ctrl+d":
 				d = agent.ApproveDeny
 				m.resolveApproval(d)
 				m.stopping = true
@@ -283,8 +382,29 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch msg.String() {
 		case "ctrl+c", "ctrl+d":
-			// Ask the owner to cancel and persist. Bubble Tea quits only
-			// after the owner's operation has unwound.
+			if m.busy && !m.stopping {
+				// First Ctrl+C interrupts the active turn and leaves the
+				// session usable. A second press within two seconds exits.
+				now := time.Now()
+				if now.Sub(m.lastInterrupt) <= 2*time.Second {
+					m.stopping = true
+					if m.owner == nil {
+						return m, tea.Quit
+					}
+					return m, func() tea.Msg {
+						m.owner.shutdown()
+						return shutdownDoneMsg{}
+					}
+				}
+				m.lastInterrupt = now
+				if m.owner != nil {
+					m.owner.cancelOperation()
+				}
+				m.thinking = "cancelling…"
+				m.appendLine(stDim.Render("  (interrupting turn — press Ctrl+C again to quit)"))
+				return m, nil
+			}
+			// Idle: preserve the established quit gesture.
 			m.stopping = true
 			agent.CancelRuntime()
 			if m.owner == nil {
@@ -294,19 +414,49 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.owner.shutdown()
 				return shutdownDoneMsg{}
 			}
+		case "esc":
+			if m.busy && !m.stopping {
+				m.lastInterrupt = time.Now()
+				if m.owner != nil {
+					m.owner.cancelOperation()
+				}
+				m.thinking = "cancelling…"
+				m.appendLine(stDim.Render("  (interrupting turn)"))
+				return m, nil
+			}
 		case "up":
+			// Multi-line editing uses Up/Down to move between logical lines.
+			// History recall applies only at the top/bottom boundary (or to a
+			// single-line composer), matching shells and the legacy REPL.
+			if m.input.LineCount() > 1 {
+				li := m.input.LineInfo()
+				if li.RowOffset > 0 || m.input.Line() > 0 {
+					break
+				}
+			}
 			m.input.SetValue(m.hist.up(m.input.Value()))
 			m.input.CursorEnd()
+			m.applySize()
 			return m, nil
 		case "down":
+			if m.input.LineCount() > 1 {
+				li := m.input.LineInfo()
+				if li.RowOffset < li.Height-1 || m.input.Line() < m.input.LineCount()-1 {
+					break
+				}
+			}
 			m.input.SetValue(m.hist.down())
 			m.input.CursorEnd()
+			m.applySize()
 			return m, nil
 		case "tab":
-			line, pos, ok := tuiComplete(m.input.Value(), m.input.LineInfo().ColumnOffset)
+			offset := composerCursorOffset(m.input.Value(), m.input.Line(), m.input.LineInfo())
+			line, pos, ok := tuiComplete(m.input.Value(), offset)
 			if ok {
 				m.input.SetValue(line)
-				m.input.SetCursor(pos)
+				setComposerCursor(&m.input, line, pos)
+			} else if choices := agent.CompletionChoices(m.input.Value(), offset); len(choices) > 0 {
+				m.appendLine(stDim.Render("  " + strings.Join(choices, "  ")))
 			}
 			m.applySize()
 			return m, nil
@@ -318,7 +468,22 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "enter":
 			if m.busy {
-				break
+				raw := m.composerValue()
+				if strings.TrimSpace(raw) == "" {
+					return m, nil
+				}
+				source := agent.InputFromKeyboard
+				if m.pasted {
+					source = agent.InputFromPaste
+				}
+				m.userQueued = append(m.userQueued, queuedInput{text: raw, source: source})
+				m.hist.add(raw)
+				m.input.Reset()
+				m.resetPasteState()
+				m.applySize()
+				preview := strings.ReplaceAll(core.StripEscapes(raw), "\n", " ↵ ")
+				m.appendLine(stDim.Render("  (queued: " + preview + ")"))
+				return m, nil
 			}
 			raw := m.composerValue()
 			m.hist.resetRecall()
@@ -411,6 +576,23 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			safe := strings.ReplaceAll(core.StripEscapes(msg.prompt), "\n", " ↵ ")
 			m.appendLine("\x00raw" + stDim.Render(ansi.Hardwrap("  "+safe, max(1, m.vp.Width), true)))
 		}
+	case interactionRequestMsg:
+		m.interaction = &msg
+		m.thinking = "answer required"
+		m.input.Reset()
+		m.applySize()
+		m.appendLine(stStatus.Render(core.StripEscapes(msg.prompt)))
+		switch msg.kind {
+		case "confirm":
+			m.appendLine(stDim.Render("  press y to confirm, n to cancel"))
+		case "choose":
+			for i, opt := range msg.options {
+				m.appendLine(stDim.Render(fmt.Sprintf("  %d) %s", i+1, core.StripEscapes(opt))))
+			}
+			m.appendLine(stDim.Render("  type a number and press Enter"))
+		default:
+			m.appendLine(stDim.Render("  type an answer and press Enter"))
+		}
 	case operationDoneMsg:
 		m.busy = false
 		m.thinking = ""
@@ -422,7 +604,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.stopOwner()
 			return m, tea.Quit
 		}
-		m.drainBrowserQueue()
+		m.drainQueues()
 		return m, nil
 	case shutdownDoneMsg:
 		m.busy = false
@@ -432,7 +614,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		m.thinking = ""
 		m.clearBusyOverwrite()
-		m.drainBrowserQueue()
+		m.drainQueues()
 		return m, nil
 	case turnErrMsg:
 		m.busy = false
@@ -446,12 +628,20 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.stopOwner()
 			return m, tea.Quit
 		}
-		m.drainBrowserQueue()
+		m.drainQueues()
 		return m, nil
 	case tickMsg:
-		// Pull current todos and stats into the model for the rail.
+		// Pull current todos and stats into the model for the rail. Also refresh
+		// the status bar context/branch indicators once per second.
 		m.todos = append(m.todos[:0], agent.Todos()...)
-		m.statusReq = agent.Stats().Requests
+		if m.owner != nil {
+			used, budget := agent.ContextSnapshot(m.owner.snapshot())
+			m.statusCtx = fmt.Sprintf("~%dk/%dk", used/1000, budget/1000)
+			if m.statusPoll%5 == 0 {
+				m.statusGit = agent.BranchStatus(m.owner.root)
+			}
+			m.statusPoll++
+		}
 		return m, tickCmd()
 	case browserPromptMsg:
 		if strings.TrimSpace(msg.text) == "" {
@@ -510,6 +700,60 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
+// drainQueues starts the next queued submission after the owner becomes
+// idle. Keyboard input keeps its original source, so pasted or browser text
+// cannot become a command while it waits.
+func (m *tuiModel) drainQueues() {
+	if m.stopping {
+		return
+	}
+	if len(m.userQueued) > 0 {
+		next := m.userQueued[0]
+		m.userQueued = m.userQueued[1:]
+		if m.startInput(next.text, next.source) {
+			return
+		}
+		m.drainQueues()
+		return
+	}
+	m.drainBrowserQueue()
+}
+
+// startInput dispatches one queued submission through the same path as the
+// composer's Enter handler. It reports whether the item started an operation.
+func (m *tuiModel) startInput(raw string, source agent.InputSource) bool {
+	kind, arg := agent.ClassifySubmission(raw, source)
+	switch kind {
+	case agent.InputBlank:
+		if m.owner != nil && m.owner.canRetry() {
+			m.beginRetry()
+			return true
+		}
+	case agent.InputShell:
+		if m.onShell != nil && m.beginOperation("running shell…") {
+			m.appendLine(stDim.Render("  ! " + arg))
+			go m.onShell(arg)
+			return true
+		}
+	case agent.InputFile:
+		if m.onFile != nil && m.beginOperation("attaching file…") {
+			m.appendLine(stDim.Render("  @ " + arg))
+			go m.onFile(arg)
+			return true
+		}
+	case agent.InputCommand:
+		if m.onCommand != nil && m.beginOperation("running command…") {
+			m.appendLine(stStatus.Render(arg))
+			go m.onCommand(arg)
+			return true
+		}
+	case agent.InputPrompt:
+		m.startPromptFrom(arg, source)
+		return true
+	}
+	return false
+}
+
 // drainBrowserQueue starts the next dashboard prompt after the owner becomes
 // idle. The caller starts it synchronously, so no command is needed.
 func (m *tuiModel) drainBrowserQueue() {
@@ -538,10 +782,11 @@ func (m *tuiModel) applyEvent(e core.Event) {
 		// Coalesce consecutive assistant lines into the tail.
 		if n := len(m.lines); n > 0 && strings.HasPrefix(m.lines[n-1], "\x00asst") {
 			m.lines[n-1] += "\n" + e.Text
+			m.reflowDirty(n - 1)
 		} else {
 			m.lines = append(m.lines, "\x00asst"+e.Text)
+			m.reflowDirty(len(m.lines) - 1)
 		}
-		m.reflow()
 	case core.EvToolCall:
 		suffix := ""
 		if e.Meta != nil && e.Meta["inline"] == "1" {
@@ -578,6 +823,7 @@ func (m *tuiModel) applyEvent(e core.Event) {
 		}
 	case core.EvThinking:
 		m.thinking = e.Text
+		m.statusText = e.Text
 		// header-only; transcript unchanged, no reflow (avoids flashing from
 		// high-frequency thinking-token updates)
 	case core.EvStats:
@@ -610,6 +856,12 @@ func cutOverwritePrefix(l string) (string, bool) {
 // it, or removes it on a clear. A key with no prior line and Meta["clear"]
 // is simply a no-op.
 func (m *tuiModel) applyOverwrite(e core.Event) {
+	// High-frequency spinner/progress updates are transient status. They belong
+	// in the status bar, not in the transcript, so they never force a reflow.
+	if isStatusOnlyOverwrite(e.Key) {
+		m.applyStatusOverwrite(e)
+		return
+	}
 	marker := overwriteMarker(e.Key)
 	idx := -1
 	for i, l := range m.lines {
@@ -640,7 +892,72 @@ func (m *tuiModel) applyOverwrite(e core.Event) {
 	m.reflow()
 }
 
-// tuiColor styles a line with the same color hint the terminal uses, mapped
+// composerCursorOffset returns a byte offset in the full textarea value.
+// bubbles/textarea reports only a column in the current soft-wrapped logical
+// line, so completion must add the bytes on all preceding logical lines.
+func composerCursorOffset(value string, line int, info textarea.LineInfo) int {
+	if line < 0 {
+		return 0
+	}
+	lines := strings.Split(value, "\n")
+	if line >= len(lines) {
+		return len(value)
+	}
+	offset := 0
+	for i := 0; i < line; i++ {
+		offset += len(lines[i]) + 1
+	}
+	col := info.StartColumn + info.ColumnOffset
+	lineRunes := []rune(lines[line])
+	if col < 0 {
+		col = 0
+	}
+	if col > len(lineRunes) {
+		col = len(lineRunes)
+	}
+	return offset + len(string(lineRunes[:col]))
+}
+
+// setComposerCursor places the cursor at a byte offset in the full textarea
+// value after completion changes the text.
+func setComposerCursor(input *textarea.Model, value string, offset int) {
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(value) {
+		offset = len(value)
+	}
+	line := strings.Count(value[:offset], "\n")
+	lineStart := strings.LastIndex(value[:offset], "\n") + 1
+	col := len([]rune(value[lineStart:offset]))
+	for input.Line() < line {
+		input.CursorDown()
+	}
+	for input.Line() > line {
+		input.CursorUp()
+	}
+	input.SetCursor(col)
+}
+
+// isStatusOnlyOverwrite marks spinner/progress keys that must not enter the
+// transcript. The TUI status bar owns these values; writing them into the
+// transcript caused 10 full re-renders per second while idle.
+func isStatusOnlyOverwrite(key string) bool {
+	switch key {
+	case "spinner", "tui-busy", "progress", "thinking":
+		return true
+	}
+	return false
+}
+
+func (m *tuiModel) applyStatusOverwrite(e core.Event) {
+	if e.Meta != nil && e.Meta["clear"] == "1" {
+		m.statusText = ""
+		return
+	}
+	m.statusText = core.StripEscapes(e.Text)
+}
+
 // to lipgloss. Keeps core.EvLine color hints consistent between REPL and TUI.
 func tuiColor(code, text string) string {
 	switch code {
@@ -659,7 +976,10 @@ func tuiColor(code, text string) string {
 	}
 }
 
-func (m *tuiModel) appendLine(s string) { m.lines = append(m.lines, s); m.reflow() }
+func (m *tuiModel) appendLine(s string) {
+	m.lines = append(m.lines, s)
+	m.reflowDirty(len(m.lines) - 1)
+}
 
 func (m *tuiModel) stopOwner() {
 	if m.owner != nil {
@@ -679,6 +999,20 @@ func (m *tuiModel) resolveApproval(d agent.ApprovalDecision) {
 	m.thinking = "working…"
 	select {
 	case p.resp <- d:
+	default:
+	}
+}
+
+// resolveInteraction delivers a command answer to the waiting interactor.
+func (m *tuiModel) resolveInteraction(ans interactionAnswer) {
+	if m.interaction == nil {
+		return
+	}
+	req := m.interaction
+	m.interaction = nil
+	m.thinking = "working…"
+	select {
+	case req.resp <- ans:
 	default:
 	}
 }
@@ -711,6 +1045,11 @@ func (m *tuiModel) startPromptFrom(text string, source agent.InputSource) {
 		owner := m.owner
 		send := m.sendTurnDone
 		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					send(fmt.Errorf("panic in turn: %v", r))
+				}
+			}()
 			send(owner.runPromptFrom(text, source))
 		}()
 		return
@@ -735,6 +1074,11 @@ func (m *tuiModel) beginRetry() {
 	m.thinking = "retrying…"
 	m.setBusyOverwrite("retrying the saved turn…")
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				send(fmt.Errorf("panic in retry: %v", r))
+			}
+		}()
 		send(owner.retryLastTurn())
 	}()
 }
@@ -875,59 +1219,150 @@ func (m *tuiModel) chromeRows(inputRows int) (top, status int) {
 	return top, status
 }
 
-// reflow rebuilds the viewport content and pins to bottom. Rendered blocks are
-// cached by line index and a content/width signature, so streaming updates only
-// re-render the assistant block that changed instead of the whole transcript.
+// reflow rebuilds all viewport content. Use it for structural changes such as
+// resize, transcript replacement, and overwrite removal.
 func (m *tuiModel) reflow() {
+	if len(m.renderedLines) == len(m.lines) {
+		for i := range m.renderedLines {
+			m.renderedLines[i] = nil
+		}
+	}
+	m.reflowDirty(-1)
+}
+
+// reflowDirty renders only the changed tail block when possible. A full
+// rebuild is required for resize, transcript replacement, and removal.
+func (m *tuiModel) reflowDirty(hint int) {
 	w := m.vp.Width
 	if w < 1 {
 		w = 1
 	}
-	var b strings.Builder
-	for i, l := range m.lines {
-		var block string
-		if body, ok := strings.CutPrefix(l, "\x00asst"); ok {
-			sig := l + "\x00w=" + fmt.Sprint(w) + "\x00c=" + fmt.Sprint(core.UseColor)
-			if m.blockSig[i] == sig {
-				block = m.blockCache[i]
-			} else {
-				// Tables are already constrained to width by
-				// renderMarkdownBlock; other assistant text needs soft
-				// word-wrapping (the viewport clips rather than wraps).
-				block = md.RenderMarkdownBlock(body, core.UseColor, w)
-				m.blockSig[i] = sig
-				m.blockCache[i] = block
-			}
-		} else if body, ok := strings.CutPrefix(l, "\x00raw"); ok {
-			// Pre-formatted (diff) — verbatim, no wrap, no markdown.
-			b.WriteString(body)
-			b.WriteByte('\n')
-			continue
-		} else if body, ok := cutOverwritePrefix(l); ok {
-			block = body
-		} else {
-			block = l
-		}
-		for _, line := range strings.Split(block, "\n") {
-			b.WriteString(wrapLine(line, w))
-			b.WriteByte('\n')
+	full := !m.renderInit || m.renderWidth != w || m.renderColor != core.UseColor
+	if !full {
+		switch {
+		case len(m.renderedLines) == len(m.lines)-1 && hint == len(m.lines)-1:
+			// A new transcript block is appended to the rendered cache.
+			m.renderedLines = append(m.renderedLines, nil)
+		case len(m.renderedLines) != len(m.lines):
+			full = true
 		}
 	}
-	// Drop cache entries for lines that no longer exist.
+	if full {
+		m.renderedLines = make([][]string, len(m.lines))
+		m.renderWidth, m.renderColor = w, core.UseColor
+		m.renderInit = true
+		hint = -1
+	}
+
+	// Append/update the changed tail without rebuilding the content of every
+	// earlier block. A change in the middle or a deletion uses the full path.
+	incremental := !full && hint >= 0 && hint == len(m.lines)-1
+	if incremental {
+		oldLineCount := len(m.renderedLines[hint])
+		wasAtBottom := m.vp.AtBottom()
+		m.renderedLines[hint] = m.renderBlockLines(hint)
+		start := m.vp.LineCount() - oldLineCount
+		m.vp.ReplaceRange(start, oldLineCount, m.renderedLines[hint])
+		if wasAtBottom {
+			m.vp.GotoBottom()
+		}
+		m.trimCaches()
+		return
+	}
+
+	lines := make([]string, 0, len(m.lines))
+	for i := range m.lines {
+		if m.renderedLines[i] == nil {
+			m.renderedLines[i] = m.renderBlockLines(i)
+		}
+		lines = append(lines, m.renderedLines[i]...)
+	}
+	m.trimCaches()
+	wasAtBottom := m.vp.AtBottom()
+	m.vp.SetLines(lines)
+	if wasAtBottom {
+		m.vp.GotoBottom()
+	}
+}
+
+// renderBlockLines produces the wrapped terminal lines for one transcript
+// block. Assistant blocks use the incremental markdown renderer directly;
+// other blocks are wrapped here.
+func (m *tuiModel) renderBlockLines(i int) []string {
+	w := m.vp.Width
+	if w < 1 {
+		w = 1
+	}
+	l := m.lines[i]
+	if body, ok := strings.CutPrefix(l, "\x00asst"); ok {
+		sig := l + "\x00w=" + fmt.Sprint(w) + "\x00c=" + fmt.Sprint(core.UseColor)
+		block := m.blockCache[i]
+		if m.blockSig[i] != sig {
+			block = m.renderAssistantBlock(i, body, sig, w)
+		}
+		if block == "" {
+			return nil
+		}
+		return strings.Split(block, "\n")
+	}
+	if body, ok := strings.CutPrefix(l, "\x00raw"); ok {
+		block := body + "\n"
+		m.blockCache[i] = block
+		m.blockSig[i] = "raw"
+		if body == "" {
+			return nil
+		}
+		return strings.Split(body, "\n")
+	}
+	block := l
+	if body, ok := cutOverwritePrefix(l); ok {
+		block = body
+	}
+	parts := strings.Split(block, "\n")
+	lines := make([]string, 0, len(parts))
+	for _, line := range parts {
+		lines = append(lines, wrapLine(line, w))
+	}
+	return lines
+}
+
+func (m *tuiModel) trimCaches() {
 	for i := range m.blockCache {
 		if i >= len(m.lines) {
 			delete(m.blockCache, i)
 			delete(m.blockSig, i)
+			delete(m.assistantRender, i)
+			delete(m.assistantSource, i)
 		}
 	}
-	// Auto-scroll to follow new output ONLY if the user was already at the
-	// bottom. If they scrolled up to read, don't yank them back — that's the
-	// "text jumping" during streaming.
-	wasAtBottom := m.vp.AtBottom()
-	m.vp.SetContent(strings.TrimRight(b.String(), "\n"))
-	if wasAtBottom {
-		m.vp.GotoBottom()
+}
+
+// renderAssistantBlock renders a full assistant message while preserving the
+// rendered prefix through the last completed paragraph. Only the final
+// incomplete paragraph is re-rendered as new lines arrive.
+func (m *tuiModel) renderAssistantBlock(i int, body, sig string, width int) string {
+	if m.assistantRender == nil {
+		m.assistantRender = map[int]*md.BlockRenderer{}
+		m.assistantSource = map[int]string{}
 	}
+	// Resize/color changes invalidate all incremental renderers because
+	// wrapped output and ANSI bytes differ.
+	if m.assistantRenderWidth != width || m.assistantRenderColor != core.UseColor {
+		m.assistantRender = map[int]*md.BlockRenderer{}
+		m.assistantSource = map[int]string{}
+		m.assistantRenderWidth, m.assistantRenderColor = width, core.UseColor
+	}
+	src := m.assistantSource[i]
+	r := m.assistantRender[i]
+	if r == nil || !strings.HasPrefix(body, src) {
+		r = md.NewBlockRenderer(core.UseColor, width)
+		m.assistantRender[i] = r
+	}
+	m.assistantSource[i] = body
+	block := r.Render(body)
+	m.blockCache[i] = block
+	m.blockSig[i] = sig
+	return block
 }
 
 // wrapLine soft-wraps a single line to width w, EXCEPT table/box-drawing
@@ -956,6 +1391,24 @@ func (m *tuiModel) View() string {
 		th = "working…"
 	}
 	barText := ansi.Truncate(" agent · tui   "+th, m.width, "…")
+	if m.statusText != "" {
+		barText = ansi.Truncate(" agent · tui   "+m.statusText, m.width, "…")
+	}
+	// Status line: model, context pressure, branch, and busy/turn state.
+	if m.owner != nil {
+		parts := []string{m.owner.model}
+		if m.statusCtx != "" {
+			parts = append(parts, m.statusCtx)
+		}
+		if m.statusGit != "" {
+			parts = append(parts, m.statusGit)
+		}
+		parts = append(parts, th)
+		if m.statusText != "" {
+			parts = append(parts, m.statusText)
+		}
+		barText = ansi.Truncate(" agent · "+strings.Join(parts, " · "), m.width, "…")
+	}
 	topRows, statusRows := m.chromeRows(m.input.Height())
 	bar := stBar.Width(m.width).Render(barText)
 
@@ -1083,6 +1536,11 @@ func RunTUI(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, me
 			prog.Send(msg)
 		}
 	}
+	// Commands ask questions through the same event loop as approvals.
+	// The controller owns dispatch; the TUI only supplies the Interactor.
+	owner.ctrl.SetInteractor(&tuiInteractor{send: func(req interactionRequestMsg) {
+		turnSender(req)
+	}})
 	m.onShell = func(cmd string) {
 		defer func() {
 			if r := recover(); r != nil {
@@ -1107,7 +1565,10 @@ func RunTUI(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, me
 				sendDone(fmt.Sprintf("panic in command: %v", r))
 			}
 		}()
-		owner.runInfoCommand(cmd)
+		if err := owner.runCommand(cmd); err != nil {
+			sendDone(err.Error())
+			return
+		}
 		sendDone("")
 	}
 

@@ -63,7 +63,7 @@ func RunHeadless(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStor
 	defer func() {
 		ctrl.Shutdown()
 		if st.HasTranscript() {
-			core.EmitStatus("session saved: " + st.Path() + " — resume with: -resume latest")
+			core.EmitStatus("session saved: " + st.Path() + " — resume with: computah run --resume latest")
 		}
 	}()
 

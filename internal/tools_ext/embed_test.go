@@ -1,6 +1,7 @@
 package toolsext
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,8 +15,8 @@ import (
 
 // stubEmbedder produces deterministic vectors: notes about "clustering"
 // land near a "cluster ip problem" query, others don't.
-func stubEmbedder(calls *int) func([]string) ([][]float32, error) {
-	return func(texts []string) ([][]float32, error) {
+func stubEmbedder(calls *int) func(context.Context, []string) ([][]float32, error) {
+	return func(ctx context.Context, texts []string) ([][]float32, error) {
 		*calls++
 		vecs := make([][]float32, len(texts))
 		for i, t := range texts {

@@ -111,8 +111,8 @@ func toolEditFiles(s *agent.Sandbox, a agent.ToolArgs) string {
 	var b strings.Builder
 	for _, abs := range order {
 		rel, _ := filepath.Rel(s.Root, abs)
-		fmt.Println(core.Tint(core.ColorYellow, "  ✏ EDITED "+core.LogSafe(rel)+" (atomic set)"))
-		if out, ok := agent.RunHook("post_edit", map[string]string{"file": abs}); !ok {
+		_, _ = fmt.Fprintln(agent.EngineWriter(), core.Tint(core.ColorYellow, "  ✏ EDITED "+core.LogSafe(rel)+" (atomic set)"))
+		if out, ok := agent.RunHookContext(a.Context(), "post_edit", map[string]string{"file": abs}); !ok {
 			fmt.Fprintf(&b, "post_edit hook failed for %s:\n%s\n", rel, agent.Tail(out, 512))
 		}
 	}
@@ -158,7 +158,7 @@ func toolRenameSymbol(s *agent.Sandbox, a agent.ToolArgs) string {
 	if off < 0 {
 		return fmt.Sprintf("ERROR: identifier %q not found in %s — open the file and rename by edit_files instead", sym, file)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(a.Context(), 60*time.Second)
 	defer cancel()
 	// -d returns a unified diff and does not write the workspace. Every target
 	// is validated, backed up, written atomically, and recorded in sandbox
@@ -178,7 +178,7 @@ func toolRenameSymbol(s *agent.Sandbox, a agent.ToolArgs) string {
 	if err != nil {
 		return "ERROR: gopls rename was not applied: " + err.Error()
 	}
-	fmt.Println(core.Tint(core.ColorYellow, fmt.Sprintf("  ✏ RENAMED %s → %s (gopls, %d file(s))", core.LogSafe(sym), core.LogSafe(newName), len(paths))))
+	_, _ = fmt.Fprintln(agent.EngineWriter(), core.Tint(core.ColorYellow, fmt.Sprintf("  ✏ RENAMED %s → %s (gopls, %d file(s))", core.LogSafe(sym), core.LogSafe(newName), len(paths))))
 	return fmt.Sprintf("OK: renamed %s → %s across %d file(s): %s — run go_diagnostics or the verify command to confirm the build.",
 		sym, newName, len(paths), strings.Join(core.RelPaths(s.Root, paths), ", "))
 }
@@ -194,7 +194,7 @@ func toolGoDiagnostics(s *agent.Sandbox, a agent.ToolArgs) string {
 	// Preferred path: gopls check — type errors and vet findings WITHOUT a
 	// build, so it's fast and catches type errors a plain build would too.
 	if goplsAvailable() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(a.Context(), 60*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "gopls", "check", abs)
 		cmd.Dir = s.Root
@@ -208,14 +208,14 @@ func toolGoDiagnostics(s *agent.Sandbox, a agent.ToolArgs) string {
 	// Fallback: no gopls, so use the toolchain directly. `go vet` surfaces
 	// both compile errors and vet findings; parse its output into clean
 	// file:line diagnostics the model can act on without re-reading raw text.
-	return goVetDiagnostics(s, abs)
+	return goVetDiagnostics(a.Context(), s, abs)
 }
 
 // goVetDiagnostics runs `go vet` (which compiles first, so it reports build
 // errors too) on the target and returns structured diagnostics. This is the
 // gopls-free fallback so go_diagnostics works on any machine with the Go
 // toolchain, not only where gopls is installed.
-func goVetDiagnostics(s *agent.Sandbox, abs string) string {
+func goVetDiagnostics(ctx context.Context, s *agent.Sandbox, abs string) string {
 	// Resolve the target to a package pattern relative to the module root so
 	// `go vet` scopes correctly: a directory becomes "./rel/...", the root
 	// becomes "./...".
@@ -223,15 +223,18 @@ func goVetDiagnostics(s *agent.Sandbox, abs string) string {
 	if rel, err := filepath.Rel(s.Root, abs); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 		pattern = "./" + filepath.ToSlash(rel) + "/..."
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	cmdCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "vet", pattern)
+	cmd := exec.CommandContext(cmdCtx, "go", "vet", pattern)
 	cmd.Dir = s.Root
 	out, err := cmd.CombinedOutput() // nonzero exit is normal when problems exist
-	if ctx.Err() == context.DeadlineExceeded {
+	res := strings.TrimSpace(string(out))
+	if cmdCtx.Err() == context.DeadlineExceeded {
 		return "ERROR: go vet timed out after 120s — the package may be very large; narrow with a path argument."
 	}
-	res := strings.TrimSpace(string(out))
+	if cmdCtx.Err() != nil {
+		return "ERROR: go vet was canceled — " + agent.Tail(res, 2048)
+	}
 	if res == "" && err == nil {
 		return "OK: go vet reports no build errors or vet findings. (gopls not installed; install it for type-level diagnostics without a build.)"
 	}
@@ -292,10 +295,11 @@ func toolRunTests(s *agent.Sandbox, a agent.ToolArgs) string {
 		return "ERROR: " + err.Error()
 	}
 	display := "go test " + pattern
-	if refusal := s.AuthorizeCommand(display); refusal != "" {
+	ctx := a.Context()
+	if refusal := s.AuthorizeCommandContext(ctx, display); refusal != "" {
 		return refusal
 	}
-	out, code, err := agent.ExecArgv(s.Root, "go", "test", pattern)
+	out, code, err := agent.ExecArgvContext(ctx, s.Root, "go", "test", pattern)
 	if err != nil {
 		return "ERROR running tests: " + err.Error() + "\n" + agent.Tail(out, 2048)
 	}

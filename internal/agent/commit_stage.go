@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -47,6 +48,11 @@ func untrackedLedgerFiles(root string, modified []string) []string {
 // this session created or modified. It asks before staging an untracked file.
 // Returns false when the user cancels the commit.
 func stageCommitFiles(root string, modified []string, ask func(string) (string, bool)) (bool, error) {
+	return stageCommitFilesWith(askFunc(ask), root, modified)
+}
+
+// stageCommitFilesWith is the Interactor form used by the shared registry.
+func stageCommitFilesWith(in Interactor, root string, modified []string) (bool, error) {
 	if out, err := gitRun(root, "add", "-u"); err != nil {
 		return false, fmt.Errorf("git add -u: %s", out)
 	}
@@ -58,7 +64,7 @@ func stageCommitFiles(root string, modified []string, ask func(string) (string, 
 	for _, path := range untracked {
 		core.EmitStatus("  " + core.LogSafe(path))
 	}
-	ans, ok := ask("stage these untracked files? [y/N] ")
+	ans, ok := in.Text(context.Background(), "stage these untracked files? [y/N] ")
 	if !ok || (strings.ToLower(strings.TrimSpace(ans)) != "y" && strings.ToLower(strings.TrimSpace(ans)) != "yes") {
 		core.EmitStatus("(untracked files left unstaged)")
 		return true, nil
@@ -68,4 +74,16 @@ func stageCommitFiles(root string, modified []string, ask func(string) (string, 
 		return false, fmt.Errorf("git add: %s", out)
 	}
 	return true, nil
+}
+
+// askFunc adapts a legacy askLine-style function to the Interactor interface.
+type askFunc func(string) (string, bool)
+
+func (f askFunc) Text(_ context.Context, prompt string) (string, bool) { return f(prompt) }
+func (f askFunc) Confirm(ctx context.Context, prompt string) bool {
+	ans, ok := f.Text(ctx, prompt)
+	return ok && (strings.ToLower(strings.TrimSpace(ans)) == "y" || strings.ToLower(strings.TrimSpace(ans)) == "yes")
+}
+func (f askFunc) Choose(context.Context, string, []string) (int, bool) {
+	return -1, false
 }

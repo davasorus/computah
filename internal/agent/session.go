@@ -272,11 +272,17 @@ func hardenSessionDirectory(dir string) {
 	}
 }
 
-// Append persists any messages beyond what's already on disk.
+// Append persists any messages beyond what's already on disk. A session
+// that contains only its system prompt is not a conversation yet, so it
+// does not create a transcript. The first user, assistant, or tool message
+// opens the file and writes the complete prefix, including the prompt.
 func (st *SessionStore) Append(messages []Message) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.dir == "" {
+		return
+	}
+	if st.file == nil && !hasConversationMessage(messages) {
 		return
 	}
 	if st.file == nil {
@@ -296,6 +302,15 @@ func (st *SessionStore) Append(messages []Message) {
 			return
 		}
 	}
+}
+
+func hasConversationMessage(messages []Message) bool {
+	for _, m := range messages {
+		if m.Role != "system" {
+			return true
+		}
+	}
+	return false
 }
 
 // Rotate closes the current file so the next Append starts a fresh session
@@ -705,27 +720,39 @@ func (st *SessionStore) sessions() string {
 		}
 		fmt.Fprintf(&b, "  %2d) %-24s %3d msgs  %q%s\n", i+1, strings.TrimSuffix(name, ".jsonl"), len(msgs), label, marker)
 	}
-	b.WriteString("resume with: -resume latest, -resume <name>, -resume pick, or /resume in-session")
+	b.WriteString("resume with: computah run --resume latest, --resume <name>, --resume pick, or /resume in-session")
 	return b.String()
 }
 
-// pickSession lists sessions numbered and asks which to load. Returns the
-// chosen file path, or an error (including "skipped" on empty input).
+// pickSession lists sessions numbered and asks which to load through the
+// terminal interactor. Frontends must use pickSessionWith.
 func (st *SessionStore) pickSession() (string, error) {
+	return st.pickSessionWith(terminalInteractor{})
+}
+
+func (st *SessionStore) pickSessionWith(in Interactor) (string, error) {
 	names := st.sessionNames()
 	if len(names) == 0 {
 		return "", fmt.Errorf("no previous sessions for this directory")
 	}
 	st.listSessions()
-	ans, ok := askLine("resume which? (number, Enter to skip) ")
-	if !ok || ans == "" {
+	options := make([]string, 0, len(names))
+	for _, name := range names {
+		full := filepath.Join(st.dir, name)
+		msgs, label := st.sessionMetadata(name)
+		if title := sessionTitle(full); title != "" {
+			label = title
+		}
+		if label == "" {
+			label = "(empty)"
+		}
+		options = append(options, fmt.Sprintf("%s  %3d msgs  %q", strings.TrimSuffix(name, ".jsonl"), msgs, label))
+	}
+	idx, ok := in.Choose(context.Background(), "resume which? (Enter to skip) ", options)
+	if !ok {
 		return "", fmt.Errorf("skipped")
 	}
-	n, err := strconv.Atoi(ans)
-	if err != nil || n < 1 || n > len(names) {
-		return "", fmt.Errorf("no session %q — expected 1-%d", ans, len(names))
-	}
-	return filepath.Join(st.dir, names[n-1]), nil
+	return filepath.Join(st.dir, names[idx]), nil
 }
 
 // resolveSession maps a -resume value to a session file path:
@@ -760,18 +787,33 @@ func Compact(baseURL, model string, messages []Message, st *SessionStore) []Mess
 		return messages
 	}
 	messages = append(messages, harnessUserMessage(promptCompactRequest()))
-	reply, _, intr, err := streamChat(baseURL, model, messages)
+	req := append([]Message(nil), messages...)
+	reply, finish, intr, err := streamChatWithPolicy(baseURL, model, req, turnPolicy{noTools: true})
+	messages = messages[:len(messages)-1]
 	if intr {
 		emitLine("\n(compact interrupted — session unchanged)")
-		return messages[:len(messages)-1] // drop the summary request
+		return messages
 	}
 	if err != nil {
 		emitLine(fmt.Sprintf("compact failed: %v", err))
-		return messages[:len(messages)-1] // drop the summary request, keep the session
+		return messages
+	}
+	if len(reply.ToolCalls) > 0 {
+		emitLine("compact failed: the model requested tools; session unchanged")
+		return messages
+	}
+	if finish == "length" {
+		emitLine("compact failed: the summary was truncated; session unchanged")
+		return messages
+	}
+	summary := strings.TrimSpace(reply.Content)
+	if summary == "" {
+		emitLine("compact failed: the model produced an empty summary; session unchanged")
+		return messages
 	}
 	fresh := []Message{
 		messages[0], // the system prompt
-		{Role: "user", Content: promptCompactCarryOver(reply.Content), Origin: OriginHarness},
+		{Role: "user", Content: promptCompactCarryOver(summary), Origin: OriginHarness},
 		{Role: "assistant", Content: "Understood — continuing from that context."},
 	}
 	st.Rotate()

@@ -398,6 +398,7 @@ func makeCommandTool(m cmdToolManifest, root string) Tool {
 }
 
 func runCommandTool(s *Sandbox, m cmdToolManifest, root string, timeout time.Duration, args toolArgs) string {
+	ctx := args.context()
 	// Validate required parameters up front.
 	for pname, p := range m.Parameters {
 		if p.Required {
@@ -410,7 +411,7 @@ func runCommandTool(s *Sandbox, m cmdToolManifest, root string, timeout time.Dur
 	argv := append([]string{}, m.Command...)
 	// Deterministic flag order so calls are reproducible / cache-friendly.
 	var keys []string
-	for k := range args {
+	for k := range args.public() {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
@@ -433,27 +434,27 @@ func runCommandTool(s *Sandbox, m cmdToolManifest, root string, timeout time.Dur
 		core.EmitStatus("  ⚙ " + core.LogSafe(m.Name) + " (approved)")
 	}
 
-	if out, ok := runHook("pre_command", map[string]string{"cmd": display}); !ok {
+	if out, ok := runHookContext(ctx, "pre_command", map[string]string{"cmd": display}); !ok {
 		return "ERROR: blocked by the user's pre_command hook:\n" + tail(out, 2048)
 	}
-	stdinJSON, _ := json.Marshal(map[string]any(args))
-	ctx, cancel := operationContext(timeout)
+	stdinJSON, _ := json.Marshal(args.public())
+	cmdCtx, cancel := operationContextFrom(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd := exec.CommandContext(cmdCtx, argv[0], argv[1:]...)
 	cmd.Dir = root
 	cmd.Env = commandEnvironment()
 	cmd.Stdin = bytes.NewReader(stdinJSON)
 	setProcessGroup(cmd)
 	cmd.WaitDelay = 5 * time.Second
-	untrack := trackProcessTree(cmd)
+	untrack := trackProcessTree(cancel)
 	defer untrack()
 	out, err := cmd.CombinedOutput()
 	result := strings.TrimSpace(string(out))
-	if ctx.Err() == context.DeadlineExceeded {
+	if cmdCtx.Err() == context.DeadlineExceeded {
 		return fmt.Sprintf("ERROR: %s timed out after %s. Partial output:\n%s", m.Name, timeout, tail(result, 2048))
 	}
-	if IsRuntimeCancellation(ctx.Err()) {
-		return fmt.Sprintf("ERROR: %s stopped because the session is shutting down. Partial output:\n%s", m.Name, tail(result, 2048))
+	if cmdCtx.Err() != nil {
+		return fmt.Sprintf("ERROR: %s stopped because the current operation was canceled. Partial output:\n%s", m.Name, tail(result, 2048))
 	}
 	if err != nil {
 		return fmt.Sprintf("%s exited with error (%v):\n%s", m.Name, err, tail(result, 4096))

@@ -27,6 +27,29 @@ func (s *stdoutSink) Write(p []byte) (int, error) {
 
 func (s *stdoutSink) IsTerminal() bool { return useColor }
 
+func SetLiveStreamSuppressed(suppress bool) func() {
+	liveStreamState.Lock()
+	old := liveStreamState.suppress
+	liveStreamState.suppress = suppress
+	liveStreamState.Unlock()
+	return func() {
+		liveStreamState.Lock()
+		liveStreamState.suppress = old
+		liveStreamState.Unlock()
+	}
+}
+
+func liveStreamSuppressed() bool {
+	liveStreamState.RLock()
+	defer liveStreamState.RUnlock()
+	return liveStreamState.suppress
+}
+
+var liveStreamState struct {
+	sync.RWMutex
+	suppress bool
+}
+
 var outputState struct {
 	sync.RWMutex
 	sink OutputSink

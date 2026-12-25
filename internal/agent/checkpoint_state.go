@@ -5,9 +5,9 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/davasorus/computah/internal/core"
@@ -15,7 +15,8 @@ import (
 
 type checkpoint struct {
 	turn   int
-	hash   string // "" = tree was clean at checkpoint time
+	hash   string // snapshot commit, empty when checkpoint could not be created
+	head   string // HEAD at checkpoint time
 	prompt string // first words of the user prompt that followed
 	at     time.Time
 }
@@ -37,12 +38,15 @@ func takeCheckpointInto(state *checkpointState, root, prompt string) {
 		return
 	}
 	hash = parseGitObjectID(hash)
+	head, _ := gitRead(root, "rev-parse", "HEAD")
+	head = parseGitObjectID(head)
 	if len(prompt) > 50 {
 		prompt = prompt[:50] + "…"
 	}
 	state.items = append(state.items, checkpoint{
 		turn:   len(state.items) + 1,
-		hash:   hash, // empty when clean: rewind = discard all changes
+		hash:   hash,
+		head:   head,
 		prompt: prompt,
 		at:     time.Now(),
 	})
@@ -76,9 +80,13 @@ func takeCheckpoint(root, prompt string) {
 }
 
 // rewindFromCheckpoints implements /rewind: pick a checkpoint, confirm,
-// restore. Callers pass a snapshot so a session-scoped checkpoint list is
-// not read without its lock.
+// restore. It uses the process-level terminal interactor for compatibility.
+// Frontends must call rewindFromCheckpointsWith with their own Interactor.
 func rewindFromCheckpoints(root string, items []checkpoint) {
+	rewindFromCheckpointsWith(terminalInteractor{}, root, items)
+}
+
+func rewindFromCheckpointsWith(in Interactor, root string, items []checkpoint) {
 	if len(items) == 0 {
 		core.EmitStatus("no-checkpoints")
 		return
@@ -88,37 +96,34 @@ func rewindFromCheckpoints(root string, items []checkpoint) {
 	if len(items) > 20 {
 		start = len(items) - 20
 	}
+	options := make([]string, 0, len(items)-start)
 	for _, c := range items[start:] {
 		state := c.hash[:min(8, len(c.hash))]
 		if c.hash == "" {
 			state = "clean"
 		}
-		core.EmitStatus(fmt.Sprintf("  %2d) %s  %-8s  %q", c.turn, c.at.Format("15:04:05"), state, c.prompt))
+		options = append(options, fmt.Sprintf("%s  %-8s  %q", c.at.Format("15:04:05"), state, c.prompt))
 	}
-	ans, ok := askLine("rewind to which? (number, Enter to cancel) ")
-	if !ok || ans == "" {
+	idx, ok := in.Choose(context.Background(), "rewind to which? (Enter to cancel) ", options)
+	if !ok {
 		return
 	}
-	n, err := strconv.Atoi(ans)
-	if err != nil || n < 1 || n > len(items) {
-		core.EmitError(fmt.Sprintf("no checkpoint %q", ans))
-		return
-	}
-	restoreCheckpoint(root, items[n-1])
+	n := start + idx
+	restoreCheckpointWith(in, root, items[n])
 }
 
+// restoreCheckpoint restores the captured tree. A clean tree has no stash
+// commit, so restore its recorded HEAD instead of whatever HEAD is current.
 func restoreCheckpoint(root string, c checkpoint) {
-	confirm, _ := askLine(fmt.Sprintf("restore tracked files to the state before turn %d? Uncommitted changes since will be lost. [y/N] ", c.turn))
-	if s := strings.ToLower(confirm); s != "y" && s != "yes" {
+	restoreCheckpointWith(terminalInteractor{}, root, c)
+}
+
+func restoreCheckpointWith(in Interactor, root string, c checkpoint) {
+	if !in.Confirm(context.Background(), fmt.Sprintf("restore tracked files to the state before turn %d? Uncommitted changes since will be lost. [y/N] ", c.turn)) {
 		core.EmitStatus("(cancelled)")
 		return
 	}
-	if c.hash == "" {
-		if out, err := gitRun(root, "checkout", "HEAD", "--", "."); err != nil {
-			core.EmitError("rewind failed: " + out)
-			return
-		}
-	} else {
+	if c.hash != "" {
 		if out, err := gitRun(root, "checkout", c.hash, "--", "."); err != nil {
 			core.EmitError("rewind failed: " + out)
 			return
@@ -126,6 +131,15 @@ func restoreCheckpoint(root string, c checkpoint) {
 		// checkout <hash> -- . also stages the restored content; unstage so
 		// the tree looks like a normal edited state, not a half-commit.
 		_, _ = gitRun(root, "reset", "-q")
+	} else if c.head != "" {
+		if out, err := gitRun(root, "checkout", c.head, "--", "."); err != nil {
+			core.EmitError("rewind failed: " + out)
+			return
+		}
+		_, _ = gitRun(root, "reset", "-q")
+	} else {
+		core.EmitError("rewind failed: checkpoint has no recorded tree")
+		return
 	}
 	core.EmitStatus("rewound tracked files to the state before turn " + strconv.Itoa(c.turn))
 	core.EmitLineC(cDim, "(files CREATED after that checkpoint still exist — they were untracked; check git status)")

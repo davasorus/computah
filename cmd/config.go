@@ -1,15 +1,15 @@
 // config.go adds `computah config ...` — inspect and edit ~/.agent/config.json
 // without hand-editing JSON. All persistence goes through the agent's
 // ConfigPath / LoadConfigFrom / SaveConfig helpers so this file stays a thin
-// Cobra wiring layer (no config logic lives here). SaveConfig backs the file
-// up when a rewrite would drop keys the struct doesn't model.
+// Cobra wiring layer (no config logic lives here). SaveConfig backs up the
+// current file before every rewrite.
 package cmd
 
 import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"strconv"
+	"os/exec"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -17,13 +17,30 @@ import (
 	"github.com/davasorus/computah/internal/agent"
 )
 
+func writeConfigOut(cmd *cobra.Command, format string, args ...any) error {
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), format, args...)
+	return err
+}
+
+func writeConfigLine(cmd *cobra.Command, args ...any) error {
+	_, err := fmt.Fprintln(cmd.OutOrStdout(), args...)
+	return err
+}
+
+func configBackupNotice(cmd *cobra.Command, backup string) error {
+	if backup == "" {
+		return nil
+	}
+	return writeConfigOut(cmd, "backed up previous config to %s\n", backup)
+}
+
 var configCmd = &cobra.Command{
 	Use:   "config",
 	Short: "Inspect and edit ~/.agent/config.json",
 	Long: "Inspect and edit the agent config (~/.agent/config.json).\n\n" +
 		"Writes go through a typed round-trip: the file is rewritten as clean,\n" +
-		"indented JSON. If it contains keys the agent doesn't model (e.g.\n" +
-		"\"// comment\" keys), a <path>.bak backup is made first so nothing is lost.",
+		"indented JSON. Every existing file is copied to <path>.bak first, so\n" +
+		"an overwrite never silently discards secrets or unmodeled keys.",
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return cmd.Help()
@@ -39,8 +56,7 @@ var configPathCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Println(p)
-		return nil
+		return writeConfigLine(cmd, p)
 	},
 }
 
@@ -61,8 +77,7 @@ var configShowCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Println(string(out))
-		return nil
+		return writeConfigLine(cmd, string(out))
 	},
 }
 
@@ -89,11 +104,10 @@ var configInitCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Printf("wrote %s\n", p)
-		if backup != "" {
-			fmt.Printf("backed up previous config to %s\n", backup)
+		if err := writeConfigOut(cmd, "wrote %s\n", p); err != nil {
+			return err
 		}
-		return nil
+		return configBackupNotice(cmd, backup)
 	},
 }
 
@@ -106,8 +120,9 @@ var configGetCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		// Round-trip through JSON so the key names match the file exactly.
-		out, err := json.Marshal(cfg)
+		// Round-trip through JSON so the key names match the file exactly. Redact
+		// secret fields just as config show does; diagnostics must not expose them.
+		out, err := json.Marshal(agent.RedactedConfig(cfg))
 		if err != nil {
 			return err
 		}
@@ -118,18 +133,19 @@ var configGetCmd = &cobra.Command{
 			return fmt.Errorf("key %q is unset (using its default)", args[0])
 		}
 		b, _ := json.Marshal(v)
-		fmt.Println(string(b))
-		return nil
+		return writeConfigLine(cmd, string(b))
 	},
 }
 
 var configSetCmd = &cobra.Command{
 	Use:   "set <key> <value>",
 	Short: "Set a scalar config value",
-	Long: "Set a scalar (string/number/bool) config field by its JSON key, e.g.\n" +
+	Long: "Set a scalar config field by its JSON key. The value is decoded as the\n" +
+		"type of the target field, so string fields keep numeric text and numbers\n" +
+		"reject non-numeric input.\n\n" +
 		"  computah config set model my-model\n" +
 		"  computah config set max_tokens 16384\n" +
-		"  computah config set journal true\n\n" +
+		"  computah config set protected '[\".env\", \"secrets/*\"]'\n\n" +
 		"Structured fields (hooks, mcp_servers) have their own subcommands.",
 	Args: cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -138,52 +154,106 @@ var configSetCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		// Merge by editing the map form, then re-decoding into the struct so
-		// the value lands in the right typed field (and bad keys are caught).
-		blob, _ := json.Marshal(cfg)
-		var m map[string]any
-		_ = json.Unmarshal(blob, &m)
-
-		typed, perr := coerce(val)
-		if perr != nil {
-			return perr
-		}
-		m[key] = typed
-		merged, _ := json.Marshal(m)
-		var check agent.Config
-		dec := json.NewDecoder(strings.NewReader(string(merged)))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&check); err != nil {
-			return fmt.Errorf("invalid key or value for %q: %w", key, err)
-		}
-		backup, err := agent.SaveConfig(check)
+		updated, err := agent.SetConfigValue(cfg, key, val)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("set %s = %s\n", key, val)
-		if backup != "" {
-			fmt.Printf("backed up previous config to %s\n", backup)
+		backup, err := agent.SaveConfig(updated)
+		if err != nil {
+			return err
 		}
-		return nil
+		if err := writeConfigOut(cmd, "set %s = %s\n", key, displayConfigValue(key, val)); err != nil {
+			return err
+		}
+		return configBackupNotice(cmd, backup)
 	},
 }
 
-// coerce turns a CLI string into the most natural JSON type: bool, number, or
-// string. This lets `set max_tokens 16384` store a number, not "16384".
-func coerce(s string) (any, error) {
-	switch s {
-	case "true":
-		return true, nil
-	case "false":
-		return false, nil
+var configUnsetCmd = &cobra.Command{
+	Use:   "unset <key>",
+	Short: "Reset a config value to its default",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, _, err := agent.LoadConfigFrom()
+		if err != nil {
+			return err
+		}
+		updated, err := agent.UnsetConfigValue(cfg, args[0])
+		if err != nil {
+			return err
+		}
+		backup, err := agent.SaveConfig(updated)
+		if err != nil {
+			return err
+		}
+		if err := writeConfigOut(cmd, "unset %s\n", args[0]); err != nil {
+			return err
+		}
+		return configBackupNotice(cmd, backup)
+	},
+}
+
+var configValidateCmd = &cobra.Command{
+	Use:   "validate",
+	Short: "Validate the config file",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, found, err := agent.LoadConfigFrom()
+		if err != nil {
+			return err
+		}
+		if !found {
+			return writeConfigLine(cmd, "no config file; defaults are valid")
+		}
+		if err := agent.ValidateConfig(cfg); err != nil {
+			return err
+		}
+		return writeConfigLine(cmd, "config is valid")
+	},
+}
+
+var configEditCmd = &cobra.Command{
+	Use:   "edit",
+	Short: "Open the config in $EDITOR",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		p, err := agent.ConfigPath()
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			if _, err := agent.SaveConfig(agent.Config{}); err != nil {
+				return err
+			}
+		}
+		editor := os.Getenv("VISUAL")
+		if editor == "" {
+			editor = os.Getenv("EDITOR")
+		}
+		if editor == "" {
+			return fmt.Errorf("set $EDITOR or $VISUAL to edit the config")
+		}
+		parts := strings.Fields(editor)
+		edit := exec.Command(parts[0], append(parts[1:], p)...)
+		edit.Stdin, edit.Stdout, edit.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := edit.Run(); err != nil {
+			return err
+		}
+		cfg, _, err := agent.LoadConfigFrom()
+		if err != nil {
+			return err
+		}
+		return agent.ValidateConfig(cfg)
+	},
+}
+
+func displayConfigValue(key, value string) string {
+	switch key {
+	case "api_key":
+		return "[redacted]"
+	default:
+		return value
 	}
-	if i, err := strconv.Atoi(s); err == nil {
-		return i, nil
-	}
-	if f, err := strconv.ParseFloat(s, 64); err == nil {
-		return f, nil
-	}
-	return s, nil
 }
 
 // ── MCP subcommands ─────────────────────────────────────────────────────────
@@ -197,6 +267,7 @@ var (
 	mcpPrefer       bool
 	mcpHint         string
 	mcpNoPfx        bool
+	mcpReplace      bool
 )
 
 var configAddMCPCmd = &cobra.Command{
@@ -239,8 +310,26 @@ var configAddMCPCmd = &cobra.Command{
 			PreferHint: mcpHint,
 			NoPrefix:   mcpNoPfx,
 		}
-		_, replacing := cfg.MCPServers[name]
-		cfg.MCPServers[name] = srv
+		existing, replacing := cfg.MCPServers[name]
+		if replacing && !mcpReplace {
+			// Keep flag-controlled fields when the caller did not specify them.
+			// Transport-specific credentials are kept as a pair so a switch from
+			// token-env to a literal token cannot leave stale auth behind.
+			if !cmd.Flags().Changed("token") && !cmd.Flags().Changed("token-env") {
+				srv.Token = existing.Token
+				srv.TokenEnv = existing.TokenEnv
+			}
+			if !cmd.Flags().Changed("prefer") {
+				srv.Prefer = existing.Prefer
+			}
+			if !cmd.Flags().Changed("prefer-hint") {
+				srv.PreferHint = existing.PreferHint
+			}
+			if !cmd.Flags().Changed("no-prefix") {
+				srv.NoPrefix = existing.NoPrefix
+			}
+		}
+		cfg.MCPServers[name] = agent.MergeMCPServerConfig(existing, srv, mcpReplace)
 		backup, err := agent.SaveConfig(cfg)
 		if err != nil {
 			return err
@@ -249,11 +338,10 @@ var configAddMCPCmd = &cobra.Command{
 		if replacing {
 			verb = "replaced"
 		}
-		fmt.Printf("%s MCP server %q\n", verb, name)
-		if backup != "" {
-			fmt.Printf("backed up previous config to %s\n", backup)
+		if err := writeConfigOut(cmd, "%s MCP server %q\n", verb, name); err != nil {
+			return err
 		}
-		return nil
+		return configBackupNotice(cmd, backup)
 	},
 }
 
@@ -275,11 +363,10 @@ var configRemoveMCPCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Printf("removed MCP server %q\n", name)
-		if backup != "" {
-			fmt.Printf("backed up previous config to %s\n", backup)
+		if err := writeConfigOut(cmd, "removed MCP server %q\n", name); err != nil {
+			return err
 		}
-		return nil
+		return configBackupNotice(cmd, backup)
 	},
 }
 
@@ -312,11 +399,10 @@ var configSetHookCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Printf("set hook %s = %q\n", name, command)
-		if backup != "" {
-			fmt.Printf("backed up previous config to %s\n", backup)
+		if err := writeConfigOut(cmd, "set hook %s = %q\n", name, command); err != nil {
+			return err
 		}
-		return nil
+		return configBackupNotice(cmd, backup)
 	},
 }
 
@@ -338,16 +424,17 @@ var configRemoveHookCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fmt.Printf("removed hook %q\n", name)
-		if backup != "" {
-			fmt.Printf("backed up previous config to %s\n", backup)
+		if err := writeConfigOut(cmd, "removed hook %q\n", name); err != nil {
+			return err
 		}
-		return nil
+		return configBackupNotice(cmd, backup)
 	},
 }
 
 func init() {
 	configInitCmd.Flags().BoolVar(&configInitForce, "force", false, "overwrite an existing config")
+	// Values after the key are positional, including negative numbers.
+	configSetCmd.Flags().SetInterspersed(false)
 
 	configAddMCPCmd.Flags().StringVar(&mcpCommand, "command", "", "stdio: executable to run")
 	configAddMCPCmd.Flags().StringArrayVar(&mcpArgs, "arg", nil, "stdio: an argument (repeatable)")
@@ -357,6 +444,7 @@ func init() {
 	configAddMCPCmd.Flags().BoolVar(&mcpPrefer, "prefer", false, "steer the model toward this server")
 	configAddMCPCmd.Flags().StringVar(&mcpHint, "prefer-hint", "", "custom steering text (implies a non-notes server)")
 	configAddMCPCmd.Flags().BoolVar(&mcpNoPfx, "no-prefix", false, "register tools under their own names")
+	configAddMCPCmd.Flags().BoolVar(&mcpReplace, "replace", false, "discard settings that are not set by these flags")
 
 	configCmd.AddCommand(
 		configPathCmd,
@@ -364,6 +452,9 @@ func init() {
 		configInitCmd,
 		configGetCmd,
 		configSetCmd,
+		configUnsetCmd,
+		configValidateCmd,
+		configEditCmd,
 		configAddMCPCmd,
 		configRemoveMCPCmd,
 		configSetHookCmd,

@@ -316,7 +316,7 @@ func StartDashboard(addr string) {
 	// always authenticated; a local browser page cannot be trusted merely
 	// because it can reach loopback.
 	if !isLoopback(addr) && dashToken == "" {
-		core.EmitError("dashboard: refusing to bind non-loopback (" + addr + ") without -dash-token")
+		core.EmitError("dashboard: refusing to bind non-loopback (" + addr + ") without --dash-token")
 		return
 	}
 	generated := dashToken == ""
@@ -495,7 +495,7 @@ func jsonString(s string) string {
 // stay read-only unless -serve-write is set (see startDashboard).
 func dashSubmitHandler(w http.ResponseWriter, r *http.Request) {
 	if !dashAllowWrite {
-		http.Error(w, "dashboard is read-only (start with -serve-write to enable submissions)", http.StatusForbidden)
+		http.Error(w, "dashboard is read-only (start with --write to enable submissions)", http.StatusForbidden)
 		return
 	}
 	if r.Method != http.MethodPost {

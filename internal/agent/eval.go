@@ -2,7 +2,7 @@
 //
 // One-shot makes the agent pipeable and scriptable:
 //
-//	agent -p "fix the failing test" -yes ~/proj && go test ./...
+//	computah exec "fix the failing test" --yes ~/proj && go test ./...
 //
 // The eval harness is how harness changes stop being judged by vibes: a JSON
 // file of cases, each a prompt plus a shell check, run N times against the
@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -48,24 +49,47 @@ type evalCase struct {
 
 // runOneShot runs a single prompt through the full loop (verify included)
 // and exits. Returns a process exit code: 0 on success, 1 on error.
-func runOneShot(root string, sb *Sandbox, prompt string) int {
-	if !assumeYes {
-		core.EmitStatus("(tip: -p without -yes will still stop to ask about mutating commands)")
+func runOneShot(sb *Sandbox, st *SessionStore, messages []Message, prompt string, outputFormat string, quiet bool, out io.Writer, maxTurns int) int {
+	if out == nil {
+		out = os.Stdout
 	}
-	st := newSessionStore(root)
-	messages := []Message{{Role: "system", Content: buildSystemPrompt(root)}}
+	if !assumeYes && !quiet {
+		core.EmitStatus("(tip: exec without --yes will still stop to ask about mutating commands)")
+	}
 	ctrl := NewSessionController(runtimeBaseURL(), runtimeModel(), sb, st, messages)
-	result := ctrl.RunPrompt(prompt)
+	result := ctrl.RunPromptWithPolicy(prompt, turnPolicy{maxModelTurns: maxTurns})
 	ctrl.Shutdown()
 	sb.Summary()
+	answer := finalAssistantAnswer(result.Messages)
+	session := ""
 	if st.HasTranscript() {
-		core.EmitStatus("session saved: " + st.Path() + " — resume with: -resume latest")
+		session = st.Path()
+		if !quiet {
+			core.EmitStatus("session saved: " + st.Path() + " — resume with: computah run --resume latest")
+		}
 	}
+	code := ctrl.ExitCode()
+	errText := ""
 	if result.Err != nil && !errors.Is(result.Err, context.Canceled) {
-		core.EmitError(result.Err.Error())
+		errText = result.Err.Error()
+		if !quiet {
+			core.EmitError(errText)
+		}
+		if code == 0 {
+			code = 1
+		}
+	}
+	if err := writeExecOutput(out, outputFormat, ExecOutput{
+		Answer:   answer,
+		Session:  session,
+		Model:    ctrl.Model(),
+		ExitCode: code,
+		Error:    errText,
+	}); err != nil {
+		core.EmitError("output: " + err.Error())
 		return 1
 	}
-	return ctrl.ExitCode()
+	return code
 }
 
 // runEval executes every case in the file `runs` times and reports pass
@@ -95,7 +119,7 @@ func runEval(root, path string, runs int) int {
 	if !forceEval {
 		if inGitRepo(root) {
 			if status, _ := gitRead(root, "status", "--porcelain"); strings.TrimSpace(status) != "" {
-				core.EmitError("eval: REFUSED — the working tree has uncommitted changes, and eval setups reset tracked files.\n  Commit or stash your work, or run evals in a worktree:\n    git worktree add -b eval-scratch ../" + filepath.Base(root) + "-eval HEAD\n  Override (dangerous): -force-eval")
+				core.EmitError("eval: REFUSED — the working tree has uncommitted changes, and eval setups reset tracked files.\n  Commit or stash your work, or run evals in a worktree:\n    git worktree add -b eval-scratch ../" + filepath.Base(root) + "-eval HEAD\n  Override (dangerous): computah eval --force")
 				return 1
 			}
 		}
@@ -107,7 +131,7 @@ func runEval(root, path string, runs int) int {
 		}
 		if buildCmd != "" {
 			if out, code, err := execShell(buildCmd, root, false); err != nil || code != 0 {
-				core.EmitError("eval: REFUSED — the baseline doesn't build; every check would fail regardless of the model.\n" + tail(out, 1024) + "\n  Fix the tree (or commit the fixes) first. Override: -force-eval")
+				core.EmitError("eval: REFUSED — the baseline doesn't build; every check would fail regardless of the model.\n" + tail(out, 1024) + "\n  Fix the tree (or commit the fixes) first. Override: computah eval --force")
 				return 1
 			}
 		}

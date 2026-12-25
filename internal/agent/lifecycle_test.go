@@ -528,7 +528,11 @@ func TestCommandToolProcessTreeTermination(t *testing.T) {
 	}
 	autoApprovedCommandTools[manifest.Name] = true
 	defer delete(autoApprovedCommandTools, manifest.Name)
+	start := time.Now()
 	out := runCommandTool(&Sandbox{Root: dir}, manifest, dir, 150*time.Millisecond, map[string]any{})
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("command tool returned after %v, want cancellation within 5s: %q", elapsed, out)
+	}
 	if !strings.Contains(out, "timed out") {
 		t.Fatalf("command tool did not time out: %q", out)
 	}
@@ -550,12 +554,86 @@ func TestCommandToolProcessTreeTermination(t *testing.T) {
 	t.Fatalf("descendant process %d survived command-tool timeout", pid)
 }
 
+// TestCommandToolCancellationKillsProcessTree proves the turn context reaches
+// a command-tool subprocess and its descendants when the runtime is canceled.
+func TestCommandToolCancellationKillsProcessTree(t *testing.T) {
+	preserveRuntime(t)
+	StartRuntime()
+	t.Cleanup(CancelRuntime)
+	setHelperProcessEnv(t)
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	manifest := cmdToolManifest{
+		Name:        "spawn",
+		Description: "test",
+		Command:     spawnHelperProcess(pidFile),
+		ReadOnly:    true,
+	}
+	autoApprovedCommandTools[manifest.Name] = true
+	defer delete(autoApprovedCommandTools, manifest.Name)
+
+	done := make(chan string, 1)
+	go func() {
+		done <- runCommandTool(&Sandbox{Root: dir}, manifest, dir, 30*time.Second, map[string]any{})
+	}()
+	waitForFile(t, pidFile)
+	start := time.Now()
+	CancelRuntime()
+	select {
+	case out := <-done:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("command tool canceled in %v, want under 2s: %q", elapsed, out)
+		}
+		if !strings.Contains(out, "canceled") {
+			t.Fatalf("canceled command tool output = %q", out)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("command tool did not return after runtime cancellation")
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForProcessExit(t, pid, 2*time.Second)
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("file was not created: %s", path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func waitForProcessExit(t *testing.T, pid int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !processAlive(pid) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("descendant process %d survived cancellation", pid)
+}
+
 func TestMCPStopTerminatesStdioDescendants(t *testing.T) {
 	setHelperProcessEnv(t)
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "mcp-child.pid")
 	args := spawnHelperProcess(pidFile)
-	cmd := exec.CommandContext(context.Background(), args[0], args[1:]...)
+	cmdCtx, cancelCmd := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(cmdCtx, args[0], args[1:]...)
 	cmd.Dir = dir
 	setProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
@@ -563,7 +641,7 @@ func TestMCPStopTerminatesStdioDescendants(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(done) }()
-	untrack := trackProcessTree(cmd)
+	untrack := trackProcessTree(cancelCmd)
 	srv := &mcpServer{cmd: cmd, untrack: untrack}
 	deadline := time.Now().Add(2 * time.Second)
 	for {

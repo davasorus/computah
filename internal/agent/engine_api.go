@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -43,6 +44,28 @@ func Stats() StatsSnapshot {
 
 // TodoItem is one entry in the agent's working todo list.
 type TodoItem = todoItem
+
+// ContextSnapshot returns the estimated token use of messages and the
+// configured auto-compact budget.
+func ContextSnapshot(messages []Message) (int, int) {
+	return estimateTokens(messages), autoCompactTokens
+}
+
+// BranchStatus returns the current branch and dirty marker for a workdir. It
+// returns an empty string outside a Git repository.
+func BranchStatus(root string) string {
+	r := ExecGitReadResult(root, "rev-parse", "--abbrev-ref", "HEAD")
+	if !r.OK() {
+		return ""
+	}
+	branch := strings.TrimSpace(r.Output)
+	status := ExecGitReadResult(root, "status", "--porcelain")
+	dirty := ""
+	if status.OK() && strings.TrimSpace(status.Output) != "" {
+		dirty = "*"
+	}
+	return branch + dirty
+}
 
 // Todos returns a copy of the current todo list.
 func Todos() []TodoItem {
@@ -101,6 +124,39 @@ func CompleteLine(line string, pos int, key rune) (string, int, bool) {
 	return completeLine(line, pos, key)
 }
 
+// CompletionChoices returns ambiguous candidates for a TUI completion request.
+// It uses the same command and path resolution as CompleteLine, but never
+// writes to the REPL's terminal.
+func CompletionChoices(line string, pos int) []string {
+	if pos < 0 || pos > len(line) {
+		return nil
+	}
+	head := line[:pos]
+	start := strings.LastIndexAny(head, " \t") + 1
+	word := head[start:]
+	if word == "" {
+		return nil
+	}
+	command := strings.HasPrefix(word, "/") && start == 0
+	cands := completionCandidates(word, command)
+	if len(cands) == 0 && command && filepath.IsAbs(word) {
+		cands = completionCandidates(word, false)
+	}
+	if len(cands) < 2 {
+		return nil
+	}
+	return append([]string(nil), cands...)
+}
+
+// HistoryEntries returns the shared REPL/TUI history, oldest first.
+func HistoryEntries() []string {
+	h := newFileHistory()
+	return append([]string(nil), h.entries...)
+}
+
+// AppendHistory persists one submitted line in the shared history file.
+func AppendHistory(entry string) { newFileHistory().Add(entry) }
+
 // SilenceStdout tells the stdout subscriber whether to suppress output (the
 // TUI owns the screen and silences it).
 func SilenceStdout(silent bool) { stdoutSub.silent = silent }
@@ -158,6 +214,14 @@ func (a ToolArgs) Str(key string) string { return a.str(key) }
 // Num returns the int value for key.
 func (a ToolArgs) Num(key string) int { return a.num(key) }
 
+// Context returns the turn-scoped context for this tool call. External tool
+// packages must derive subprocesses, HTTP requests, and hooks from it so
+// Ctrl+C reaches the complete operation.
+func (a ToolArgs) Context() context.Context { return a.context() }
+
+// Public returns model-supplied arguments without internal dispatch metadata.
+func (a ToolArgs) Public() map[string]any { return a.public() }
+
 // HTTPClient is the shared HTTP client (long timeout for model calls),
 // exported for tool packages that make their own requests.
 func HTTPClient() *http.Client { return httpClient }
@@ -179,6 +243,14 @@ func WriteAtomic(path string, data []byte) error { return writeAtomic(path, data
 
 // RunHook runs a configured lifecycle hook by name.
 func RunHook(name string, repl map[string]string) (string, bool) { return runHook(name, repl) }
+
+// RunHookContext runs a configured lifecycle hook under the active turn.
+func RunHookContext(ctx context.Context, name string, repl map[string]string) (string, bool) {
+	return runHookContext(ctx, name, repl)
+}
+
+// SetAuth applies the configured model API credentials to req.
+func SetAuth(req *http.Request) { setAuth(req) }
 
 // --- registry test-support (used by tool-package tests) ---
 

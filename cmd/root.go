@@ -23,6 +23,7 @@ var (
 	flagModel     string
 	flagTUI       bool
 	flagDashToken string
+	rootResume    string
 )
 
 var rootCmd = &cobra.Command{
@@ -34,9 +35,19 @@ working directory, runs commands with approval, keeps resumable sessions, and
 can extend itself with MCP tool servers.
 
 Run with no subcommand to start the interactive agent in the current directory.`,
-	// Bare `computah` == `computah run`.
+	// Bare `computah` == `computah run`. A root-local --resume makes
+	// `computah --resume latest [workdir]` equivalent to the explicit command.
+	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return runCmd.RunE(cmd, args)
+		opts := baseOptions()
+		opts.Resume = rootResume
+		if len(args) == 1 {
+			opts.PositionalRoot = args[0]
+		}
+		if code := agent.Run(opts); code != 0 {
+			return exitError(code)
+		}
+		return nil
 	},
 	SilenceUsage:  true,
 	SilenceErrors: true,
@@ -74,11 +85,13 @@ func init() {
 		"run the full-screen TUI as the terminal interface (composes with any command)")
 	rootCmd.PersistentFlags().StringVar(&flagDashToken, "dash-token", "",
 		"shared-secret token for the web dashboard (required for non-loopback binding)")
+	rootCmd.Flags().StringVar(&rootResume, "resume", "",
+		"resume a session: 'latest', 'pick', or a name from /sessions")
 	_ = viper.BindPFlag("url", rootCmd.PersistentFlags().Lookup("url"))
 	_ = viper.BindPFlag("model", rootCmd.PersistentFlags().Lookup("model"))
 	_ = viper.BindPFlag("dash-token", rootCmd.PersistentFlags().Lookup("dash-token"))
 
-	rootCmd.AddCommand(runCmd, execCmd, evalCmd, dashboardCmd, versionCmd, configCmd, trustToolsCmd)
+	rootCmd.AddCommand(runCmd, execCmd, evalCmd, dashboardCmd, versionCmd, configCmd, trustToolsCmd, sessionsCmd, doctorCmd)
 }
 
 // initConfig wires Viper: it reads an optional config file and COMPUTAH_* env

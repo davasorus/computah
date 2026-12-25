@@ -18,30 +18,23 @@
 package tui
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/davasorus/computah/internal/agent"
 )
 
-// tuiHistory is an in-memory recall ring seeded from the shared history file.
 type tuiHistory struct {
 	entries []string
 	idx     int    // cursor for up/down; len(entries) == "not recalling"
 	draft   string // the in-progress line stashed when recall starts
+	persist bool   // true for the production history loaded from ~/.agent
 }
 
 func newTUIHistory() *tuiHistory {
-	h := &tuiHistory{}
-	if home, err := os.UserHomeDir(); err == nil {
-		if data, err := os.ReadFile(filepath.Join(home, ".agent", "history")); err == nil {
-			for _, l := range strings.Split(string(data), "\n") {
-				if l != "" {
-					h.entries = append(h.entries, l)
-				}
-			}
-		}
+	h := &tuiHistory{persist: true}
+	h.entries = agent.HistoryEntries()
+	if len(h.entries) > 500 {
+		h.entries = h.entries[len(h.entries)-500:]
 	}
 	h.idx = len(h.entries)
 	return h
@@ -58,7 +51,13 @@ func (h *tuiHistory) add(line string) {
 		return
 	}
 	h.entries = append(h.entries, line)
+	if len(h.entries) > 500 {
+		h.entries = h.entries[len(h.entries)-500:]
+	}
 	h.idx = len(h.entries)
+	if h.persist {
+		agent.AppendHistory(line)
+	}
 }
 
 // up recalls the previous entry. current is the live input (stashed as draft

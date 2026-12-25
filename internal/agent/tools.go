@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,41 @@ type Tool struct {
 
 // toolArgs wraps the decoded argument map with typed accessors.
 type toolArgs map[string]any
+
+// toolContextArgKey carries the controller-created turn context through a
+// tool invocation. It is not a model argument and never appears in tool
+// schemas. This key is removed before args leave the process.
+const toolContextArgKey = "\x00computah_turn_context"
+
+func withToolContext(args toolArgs, ctx context.Context) toolArgs {
+	// Avoid a len(args)+1 capacity: a map can have at most max int entries,
+	// so the increment can overflow and make the allocation size invalid.
+	out := make(toolArgs)
+	for k, v := range args {
+		out[k] = v
+	}
+	out[toolContextArgKey] = ctx
+	return out
+}
+
+func (a toolArgs) context() context.Context {
+	if ctx, ok := a[toolContextArgKey].(context.Context); ok && ctx != nil {
+		return ctx
+	}
+	return RuntimeContext()
+}
+
+// publicArgs removes internal dispatch metadata before arguments are sent to
+// an external MCP server or command-tool process.
+func (a toolArgs) public() map[string]any {
+	out := make(map[string]any, len(a))
+	for k, v := range a {
+		if k != toolContextArgKey {
+			out[k] = v
+		}
+	}
+	return out
+}
 
 func (a toolArgs) str(key string) string {
 	v, _ := a[key].(string)
@@ -736,6 +772,15 @@ func runHook(name string, values map[string]string) (string, bool) {
 	return runHookWithEnv(cmdStr, values)
 }
 
+// runHookContext executes a configured hook under the active turn context.
+func runHookContext(ctx context.Context, name string, values map[string]string) (string, bool) {
+	cmdStr, ok := hooks[name]
+	if !ok || strings.TrimSpace(cmdStr) == "" {
+		return "", true
+	}
+	return runHookWithEnvContext(ctx, cmdStr, values)
+}
+
 func commandEnvironment() []string {
 	env := make([]string, 0, len(os.Environ()))
 	for _, entry := range os.Environ() {
@@ -750,25 +795,32 @@ func commandEnvironment() []string {
 }
 
 func runHookWithEnv(cmdStr string, values map[string]string) (string, bool) {
+	return runHookWithEnvContext(RuntimeContext(), cmdStr, values)
+}
+
+func runHookWithEnvContext(ctx context.Context, cmdStr string, values map[string]string) (string, bool) {
 	env := commandEnvironment()
 	for key, value := range values {
 		envName := "COMPUTAH_HOOK_" + strings.ToUpper(key)
 		env = append(env, envName+"="+value)
 	}
-	ctx, cancel := operationContext(commandTimeout)
+	cmdCtx, cancel := operationContextFrom(ctx, commandTimeout)
 	defer cancel()
 	if err := core.VetCommand(cmdStr); err != nil {
 		return err.Error(), false
 	}
 	shell, shellArgs := shellCommand(cmdStr)
-	cmd := exec.CommandContext(ctx, shell, shellArgs...)
+	cmd := exec.CommandContext(cmdCtx, shell, shellArgs...)
 	cmd.Dir = curRoot
 	cmd.Env = env
 	setProcessGroup(cmd)
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
-	if ctx.Err() == context.DeadlineExceeded {
+	if cmdCtx.Err() == context.DeadlineExceeded {
 		return string(out) + "\nhook timed out", false
+	}
+	if cmdCtx.Err() != nil {
+		return string(out) + "\nhook canceled", false
 	}
 	if err != nil {
 		return string(out), false
@@ -944,6 +996,10 @@ func (s *Sandbox) Execute(name string, args map[string]any) string {
 // its read-only restriction into a concurrent normal turn.
 // The defer also covers errors and recovered panics.
 func (s *Sandbox) execute(name string, args map[string]any, announce bool, policy turnPolicy) (result string) {
+	return s.executeContext(RuntimeContext(), name, args, announce, policy)
+}
+
+func (s *Sandbox) executeContext(ctx context.Context, name string, args map[string]any, announce bool, policy turnPolicy) (result string) {
 	defer func() {
 		if r := recover(); r != nil {
 			result = fmt.Sprintf("ERROR: tool %s panicked: %v", name, r)
@@ -961,7 +1017,10 @@ func (s *Sandbox) execute(name string, args map[string]any, announce bool, polic
 		emitLineC(cYellow, "  ✗ blocked (plan mode): "+core.LogSafe(name))
 		return "ERROR: plan mode is read-only — no modifications until the user approves the plan. Include this step in the plan instead."
 	}
-	result = t.Handler(s, toolArgs(args))
+	if refusal := validateRequiredToolArgs(t, args); refusal != "" {
+		return refusal
+	}
+	result = t.Handler(s, withToolContext(toolArgs(args), ctx))
 	return capToolResult(result)
 }
 
@@ -975,6 +1034,46 @@ func capToolResult(s string) string {
 	return s[:limit] + "\n...[tool result truncated at 100KB]"
 }
 
+func decodeToolArguments(name, raw string) (map[string]any, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf("ERROR: %s arguments are not valid JSON: empty arguments. Re-send the tool call with a complete JSON object", name)
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
+		return nil, fmt.Errorf("ERROR: %s arguments are not valid JSON: %v. Re-send the tool call with a complete JSON object", name, err)
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	return args, nil
+}
+
+func validateRequiredToolArgs(t Tool, args map[string]any) string {
+	for _, name := range t.Required {
+		if _, ok := args[name]; !ok {
+			return "ERROR: " + t.Name + " missing required argument " + strconv.Quote(name) + " (requires parameter)"
+		}
+	}
+	if t.RawSchema != nil {
+		required, _ := t.RawSchema["required"].([]string)
+		if required == nil {
+			if vals, ok := t.RawSchema["required"].([]any); ok {
+				for _, v := range vals {
+					if s, ok := v.(string); ok {
+						required = append(required, s)
+					}
+				}
+			}
+		}
+		for _, name := range required {
+			if _, ok := args[name]; !ok {
+				return "ERROR: " + t.Name + " missing required argument " + strconv.Quote(name) + " (requires parameter)"
+			}
+		}
+	}
+	return ""
+}
 func emitToolResultSummary(name, result string) {
 	if summary := summarizeToolResult(name, result); summary != "" {
 		emitToolDone(name, summary)
@@ -1067,7 +1166,7 @@ func (s *Sandbox) toolWriteFile(a toolArgs) string {
 		emitLineC(cGreen, fmt.Sprintf("  ✏ created %s (%d bytes)", path, len(content)))
 	}
 	result := fmt.Sprintf("OK: wrote %d bytes to %s%s", len(content), rel, overwriteDiff)
-	if out, ok := runHook("post_edit", map[string]string{"file": path}); !ok {
+	if out, ok := runHookContext(a.context(), "post_edit", map[string]string{"file": path}); !ok {
 		result += "\nWARNING — post_edit hook failed:\n" + tail(out, 2048)
 	}
 	return result
@@ -1142,7 +1241,7 @@ func (s *Sandbox) toolEditFile(a toolArgs) string {
 	if d := renderDiff(hunks, false, 40); d != "" {
 		result += "\nDiff of the change:\n" + tail(d, 2048)
 	}
-	if out, ok := runHook("post_edit", map[string]string{"file": path}); !ok {
+	if out, ok := runHookContext(a.context(), "post_edit", map[string]string{"file": path}); !ok {
 		result += "\nWARNING — post_edit hook failed:\n" + tail(out, 2048)
 	}
 	return result
@@ -1498,7 +1597,7 @@ func (s *Sandbox) toolFetchURL(a toolArgs) string {
 			return "User declined to fetch this URL."
 		}
 	}
-	ctx, cancel := operationContext(30 * time.Second)
+	ctx, cancel := operationContextFrom(a.context(), 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
@@ -1538,7 +1637,12 @@ func (s *Sandbox) toolFetchURL(a toolArgs) string {
 // stdout+stderr, the exit code, and any error. The command timeout and the
 // VetCommand backstop still apply.
 func ExecArgv(dir string, name string, args ...string) (string, int, error) {
-	ctx, cancel := operationContext(commandTimeout)
+	return ExecArgvContext(RuntimeContext(), dir, name, args...)
+}
+
+// ExecArgvContext is ExecArgv with the caller's operation context.
+func ExecArgvContext(parent context.Context, dir string, name string, args ...string) (string, int, error) {
+	ctx, cancel := operationContextFrom(parent, commandTimeout)
 	defer cancel()
 	// VetCommand guards the reconstructed command line as defense-in-depth,
 	// consistent with ExecShell; argv exec already prevents metachar injection.
@@ -1565,7 +1669,12 @@ func ExecArgv(dir string, name string, args ...string) (string, int, error) {
 }
 
 func ExecShell(cmdStr, dir string, live bool) (string, int, error) {
-	ctx, cancel := operationContext(commandTimeout)
+	return ExecShellContext(RuntimeContext(), cmdStr, dir, live)
+}
+
+// ExecShellContext is ExecShell with the caller's operation context.
+func ExecShellContext(parent context.Context, cmdStr, dir string, live bool) (string, int, error) {
+	ctx, cancel := operationContextFrom(parent, commandTimeout)
 	defer cancel()
 	// Defense-in-depth backstop: block a small set of catastrophic,
 	// irreversible commands (rm -rf /, fork bombs, disk-format/dd, curl|sh)
@@ -1619,6 +1728,9 @@ func ExecShell(cmdStr, dir string, live bool) (string, int, error) {
 		if ctx.Err() == context.DeadlineExceeded {
 			return result, -1, fmt.Errorf("command timed out after %v and was killed (with its process group)", commandTimeout)
 		}
+		if ctx.Err() != nil {
+			return result, -1, context.Canceled
+		}
 		if ee, ok := err.(*exec.ExitError); ok {
 			return result, ee.ExitCode(), nil
 		}
@@ -1631,6 +1743,11 @@ func ExecShell(cmdStr, dir string, live bool) (string, int, error) {
 // rules, approval prompt, then the pre_command hook. It returns "" to proceed
 // or the refusal text for the model.
 func (s *Sandbox) AuthorizeCommand(cmdStr string) string {
+	return s.AuthorizeCommandContext(RuntimeContext(), cmdStr)
+}
+
+// AuthorizeCommandContext is AuthorizeCommand with the active turn context.
+func (s *Sandbox) AuthorizeCommandContext(ctx context.Context, cmdStr string) string {
 	// Human in the loop: mutating commands need explicit approval.
 	// Read-only commands on the allowlist run without the prompt.
 	if builtinAutoApprovedIn(cmdStr, s.Root) {
@@ -1657,7 +1774,7 @@ func (s *Sandbox) AuthorizeCommand(cmdStr string) string {
 			return "User declined to run this command. Do not retry it; ask the user what to do instead if needed."
 		}
 	}
-	if out, ok := runHook("pre_command", map[string]string{"cmd": cmdStr}); !ok {
+	if out, ok := runHookContext(ctx, "pre_command", map[string]string{"cmd": cmdStr}); !ok {
 		emitLineC(cYellow, "  ✗ blocked by pre_command hook")
 		return "ERROR: blocked by the user's pre_command hook:\n" + tail(out, 2048)
 	}
@@ -1669,20 +1786,21 @@ func (s *Sandbox) toolRunCommand(a toolArgs) string {
 	if cmdStr == "" {
 		return "ERROR: empty command"
 	}
-	if refusal := s.AuthorizeCommand(cmdStr); refusal != "" {
+	ctx := a.context()
+	if refusal := s.AuthorizeCommandContext(ctx, cmdStr); refusal != "" {
 		return refusal
 	}
 	if gitArgs, ok := parseGitReadArgv(cmdStr); ok {
 		// Git reads stay on the silent path only when repository-controlled
 		// executable helpers cannot run. Execute the original argv directly,
 		// bypassing shell functions, aliases, and Bash startup files.
-		result, exitCode, err := ExecGitRead(s.Root, gitArgs...)
+		result, exitCode, err := ExecGitReadContext(ctx, s.Root, gitArgs...)
 		if err != nil {
 			return fmt.Sprintf("ERROR: %v\n%s", err, result)
 		}
 		return fmt.Sprintf("exit code: %d\n%s", exitCode, result)
 	}
-	result, exitCode, err := execShell(cmdStr, s.Root, true)
+	result, exitCode, err := ExecShellContext(ctx, cmdStr, s.Root, true)
 	if err != nil {
 		return fmt.Sprintf("ERROR: %v\n%s", err, result)
 	}
