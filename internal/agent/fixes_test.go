@@ -100,11 +100,18 @@ func TestLoadSessionStillTrimsLeadingOrphans(t *testing.T) {
 
 func TestBackupOncePerSession(t *testing.T) {
 	dir := t.TempDir()
+	setTestHome(t, t.TempDir())
 	target := filepath.Join(dir, "f.txt")
 	if err := os.WriteFile(target, []byte("ORIGINAL"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sb := &Sandbox{Root: dir}
+	// Windows does not keep Unix permission bits. Compare with the real mode.
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMode := info.Mode().Perm()
 
 	r := sb.Execute("write_file", map[string]any{"path": "f.txt", "content": "first write"})
 	if !strings.HasPrefix(r, "OK") {
@@ -114,12 +121,18 @@ func TestBackupOncePerSession(t *testing.T) {
 	if !strings.HasPrefix(r, "OK") {
 		t.Fatalf("write 2 failed: %s", r)
 	}
-	bak, err := os.ReadFile(target + ".bak")
-	if err != nil {
-		t.Fatal(err)
+	data, mode, existed, err := sb.BackupData("f.txt")
+	if err != nil || !existed {
+		t.Fatalf("backup missing: existed=%v err=%v", existed, err)
 	}
-	if string(bak) != "ORIGINAL" {
-		t.Fatalf(".bak must hold pre-session content, got %q", bak)
+	if string(data) != "ORIGINAL" {
+		t.Fatalf("backup must hold pre-session content, got %q", data)
+	}
+	if mode != wantMode {
+		t.Fatalf("backup mode = %o, want %o", mode, wantMode)
+	}
+	if _, err := os.Stat(target + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("repository-local .bak must not be created: %v", err)
 	}
 	cur, _ := os.ReadFile(target)
 	if string(cur) != "second write" {
@@ -129,6 +142,7 @@ func TestBackupOncePerSession(t *testing.T) {
 
 func TestBackupAlsoGuardsEditAfterWrite(t *testing.T) {
 	dir := t.TempDir()
+	setTestHome(t, t.TempDir())
 	target := filepath.Join(dir, "g.txt")
 	if err := os.WriteFile(target, []byte("ORIGINAL"), 0o644); err != nil {
 		t.Fatal(err)
@@ -136,9 +150,9 @@ func TestBackupAlsoGuardsEditAfterWrite(t *testing.T) {
 	sb := &Sandbox{Root: dir}
 	sb.Execute("write_file", map[string]any{"path": "g.txt", "content": "bad content"})
 	sb.Execute("edit_file", map[string]any{"path": "g.txt", "old_str": "bad", "new_str": "worse"})
-	bak, _ := os.ReadFile(target + ".bak")
-	if string(bak) != "ORIGINAL" {
-		t.Fatalf(".bak must survive a write+edit sequence, got %q", bak)
+	data, _, existed, err := sb.BackupData("g.txt")
+	if err != nil || !existed || string(data) != "ORIGINAL" {
+		t.Fatalf("backup must survive a write+edit sequence: existed=%v data=%q err=%v", existed, data, err)
 	}
 }
 

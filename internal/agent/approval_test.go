@@ -30,7 +30,7 @@ func TestApprovalWebRoundTrip(t *testing.T) {
 	if id == "" {
 		t.Fatal("web approval never registered a pending request")
 	}
-	if !b.answerWeb(id, approveAlways) {
+	if b.answerWeb(id, approveAlways) != ApprovalAccepted {
 		t.Fatal("answerWeb should succeed for the pending id")
 	}
 	<-done
@@ -38,14 +38,49 @@ func TestApprovalWebRoundTrip(t *testing.T) {
 		t.Fatalf("decision not delivered: got %d", got)
 	}
 	// A second answer to the same id is a no-op (already cleared).
-	if b.answerWeb(id, approveOnce) {
+	if b.answerWeb(id, approveOnce) != ApprovalNotFound {
 		t.Fatal("stale approval answer should be rejected")
 	}
 }
 
+func TestApprovalWebRejectsAlwaysWhenCapabilityIsAbsent(t *testing.T) {
+	b := &approvalBrokerT{mode: approvalWeb}
+	done := make(chan approvalDecision, 1)
+	go func() { done <- b.requestWithoutAlways("call MCP tool?", "mcp_tool") }()
+
+	var id string
+	for i := 0; i < 100; i++ {
+		b.mu.Lock()
+		if b.pending != nil {
+			id = b.pending.id
+		}
+		b.mu.Unlock()
+		if id != "" {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if id == "" {
+		t.Fatal("web approval never registered a pending request")
+	}
+	if got := b.answerWeb(id, approveAlways); got != ApprovalAlwaysForbidden {
+		t.Fatalf("always answer = %v, want ApprovalAlwaysForbidden", got)
+	}
+	select {
+	case d := <-done:
+		t.Fatalf("forbidden answer released request with %v", d)
+	default:
+	}
+	if got := b.answerWeb(id, approveOnce); got != ApprovalAccepted {
+		t.Fatalf("valid one-time answer = %v, want accepted", got)
+	}
+	if d := <-done; d != approveOnce {
+		t.Fatalf("decision = %v, want approveOnce", d)
+	}
+}
 func TestApprovalWebStaleIdRejected(t *testing.T) {
 	b := &approvalBrokerT{mode: approvalWeb}
-	if b.answerWeb("nonexistent", approveOnce) {
+	if b.answerWeb("nonexistent", approveOnce) != ApprovalNotFound {
 		t.Fatal("answering a nonexistent approval must return false")
 	}
 }

@@ -122,7 +122,7 @@ func TestApprovalsWebConcurrentCancellation(t *testing.T) {
 
 	for round := 0; round < 20; round++ {
 		done := make(chan approvalDecision, 1)
-		go func() { done <- approvals.requestWeb("approve?", "tool") }()
+		go func() { done <- approvals.requestWeb("approve?", "tool", true) }()
 
 		// Wait until this request has published its pending id.
 		var id string
@@ -148,7 +148,7 @@ func TestApprovalsWebConcurrentCancellation(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if approvals.answerWeb(id, approveOnce) {
+				if approvals.answerWeb(id, approveOnce) == ApprovalAccepted {
 					wins.Add(1)
 				}
 			}()

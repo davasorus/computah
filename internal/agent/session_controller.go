@@ -64,6 +64,7 @@ func NewSessionController(baseURL, model string, sb *Sandbox, st *SessionStore, 
 	if sb == nil {
 		sb = &Sandbox{}
 	}
+	sb.SetBackupStore(st)
 	return &SessionController{
 		baseURL:  baseURL,
 		model:    model,
@@ -186,7 +187,7 @@ func (c *SessionController) Rewind(root string) {
 // Commit runs the interactive commit flow and clears this session's
 // checkpoints after a successful commit.
 func (c *SessionController) Commit(root string) {
-	commitAndResetCheckpoints(root, c.ClearCheckpoints)
+	commitAndResetCheckpoints(root, c.sb.ModifiedFiles(), c.ClearCheckpoints)
 }
 
 // SetCheckpointsOff applies the process-level no_checkpoints setting.

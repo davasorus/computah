@@ -43,18 +43,28 @@ type approvalBrokerT struct {
 	mode approvalModeT
 	// tuiHandler is installed by the TUI. It must deliver the request through
 	// Bubble Tea and return the user's decision.
-	tuiHandler func(id, prompt, tool string) approvalDecision
+	tuiHandler func(id, prompt, tool string, allowAlways bool) approvalDecision
 	// pending is the in-flight web approval (only one at a time — tool
 	// execution is serial per turn). Answer is delivered on the channel.
 	pending *pendingApproval
 }
 
 type pendingApproval struct {
-	id     string
-	prompt string
-	tool   string
-	respCh chan approvalDecision
+	id          string
+	prompt      string
+	tool        string
+	allowAlways bool
+	respCh      chan approvalDecision
 }
+
+// ApprovalAnswer is the result of delivering a frontend approval decision.
+type ApprovalAnswer int
+
+const (
+	ApprovalAccepted ApprovalAnswer = iota
+	ApprovalNotFound
+	ApprovalAlwaysForbidden
+)
 
 var approvals = &approvalBrokerT{}
 
@@ -68,13 +78,24 @@ func SetApprovalMode(m approvalModeT) {
 // request asks the user to approve an action. tok is the command/tool token
 // used for the "always allow" label. Returns the decision.
 func (b *approvalBrokerT) request(prompt, tok string) approvalDecision {
+	return b.requestWithAlways(prompt, tok, true)
+}
+
+// requestWithoutAlways asks for a one-time decision. It is used for actions
+// that have no durable allow-rule representation, such as MCP tools and
+// command tools. Frontends must not show an "always" choice for these.
+func (b *approvalBrokerT) requestWithoutAlways(prompt, tok string) approvalDecision {
+	return b.requestWithAlways(prompt, tok, false)
+}
+
+func (b *approvalBrokerT) requestWithAlways(prompt, tok string, allowAlways bool) approvalDecision {
 	b.mu.Lock()
 	mode := b.mode
 	b.mu.Unlock()
 
 	switch mode {
 	case approvalTerminal:
-		return b.requestTerminal(prompt, tok)
+		return b.requestTerminal(prompt, tok, allowAlways)
 	case approvalTUI:
 		b.mu.Lock()
 		h := b.tuiHandler
@@ -83,9 +104,9 @@ func (b *approvalBrokerT) request(prompt, tok string) approvalDecision {
 			return approveDeny
 		}
 		id := fmt.Sprintf("apr-%d", time.Now().UnixNano())
-		return h(id, prompt, tok)
+		return h(id, prompt, tok, allowAlways)
 	default:
-		return b.requestWeb(prompt, tok)
+		return b.requestWeb(prompt, tok, allowAlways)
 	}
 }
 
@@ -105,7 +126,7 @@ func (b *approvalBrokerT) requestCommand(command, dir string) approvalDecision {
 
 // setTUIApprovalHandler installs the Bubble Tea bridge and switches approval
 // mode. A nil handler restores terminal approval.
-func setTUIApprovalHandler(h func(id, prompt, tool string) approvalDecision) {
+func setTUIApprovalHandler(h func(id, prompt, tool string, allowAlways bool) approvalDecision) {
 	approvals.mu.Lock()
 	if h == nil {
 		approvals.mode = approvalTerminal
@@ -117,9 +138,12 @@ func setTUIApprovalHandler(h func(id, prompt, tool string) approvalDecision) {
 	approvals.mu.Unlock()
 }
 
-func (b *approvalBrokerT) requestTerminal(prompt, tok string) approvalDecision {
+func (b *approvalBrokerT) requestTerminal(prompt, tok string, allowAlways bool) approvalDecision {
 	title := "Action approval"
 	always := "always allow the exact command"
+	if !allowAlways {
+		always = ""
+	}
 	switch {
 	case tok == "fetch":
 		title = "Network request"
@@ -156,19 +180,25 @@ func (b *approvalBrokerT) requestTerminalPanel(panel, question string) approvalD
 	}
 }
 
-func (b *approvalBrokerT) requestWeb(prompt, tok string) approvalDecision {
+func (b *approvalBrokerT) requestWeb(prompt, tok string, allowAlways bool) approvalDecision {
 	p := &pendingApproval{
-		id:     fmt.Sprintf("apr-%d", time.Now().UnixNano()),
-		prompt: prompt,
-		tool:   tok,
-		respCh: make(chan approvalDecision, 1),
+		id:          fmt.Sprintf("apr-%d", time.Now().UnixNano()),
+		prompt:      prompt,
+		tool:        tok,
+		allowAlways: allowAlways,
+		respCh:      make(chan approvalDecision, 1),
 	}
 	b.mu.Lock()
 	b.pending = p
 	b.mu.Unlock()
 
-	// Tell the dashboard to show approve/deny buttons.
-	bus.Emit(Event{Kind: EvApproval, Text: prompt, Tool: tok, Meta: map[string]string{"id": p.id}})
+	// Tell the dashboard to show approve/deny buttons. The metadata makes
+	// the "always" capability explicit so the browser can hide a choice that
+	// would otherwise do nothing.
+	bus.Emit(Event{Kind: EvApproval, Text: prompt, Tool: tok, Meta: map[string]string{
+		"id":           p.id,
+		"allow_always": fmt.Sprintf("%t", allowAlways),
+	}})
 
 	// Block until the browser answers (or a long timeout as a safety net so
 	// a closed browser can't wedge the agent forever).
@@ -196,24 +226,30 @@ func (b *approvalBrokerT) clearPending(id string) {
 	b.mu.Unlock()
 }
 
-// answerWeb delivers a browser decision to the waiting request. Returns false
-// if there's no matching pending approval (stale/duplicate click). Claiming
-// the pending request under the lock ensures only one racing answer wins.
-func (b *approvalBrokerT) answerWeb(id string, d approvalDecision) bool {
+// answerWeb delivers a browser decision to the waiting request. It returns
+// ApprovalNotFound when no matching pending approval exists (stale/duplicate
+// click), and ApprovalAlwaysForbidden when the action cannot store a durable
+// rule. Claiming the pending request under the lock ensures only one racing
+// answer wins.
+func (b *approvalBrokerT) answerWeb(id string, d approvalDecision) ApprovalAnswer {
 	b.mu.Lock()
 	p := b.pending
 	if p == nil || p.id != id {
 		b.mu.Unlock()
-		return false
+		return ApprovalNotFound
+	}
+	if d == approveAlways && !p.allowAlways {
+		b.mu.Unlock()
+		return ApprovalAlwaysForbidden
 	}
 	b.pending = nil
 	b.mu.Unlock()
 
 	select {
 	case p.respCh <- d:
-		return true
+		return ApprovalAccepted
 	default:
-		return false
+		return ApprovalNotFound
 	}
 }
 

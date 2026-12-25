@@ -47,10 +47,11 @@ type resizeMsg struct {
 type browserPromptMsg struct{ text string }
 
 type approvalRequestMsg struct {
-	id     string
-	prompt string
-	tool   string
-	resp   chan agent.ApprovalDecision
+	id          string
+	prompt      string
+	tool        string
+	allowAlways bool
+	resp        chan agent.ApprovalDecision
 }
 
 type shutdownDoneMsg struct{}
@@ -253,6 +254,9 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "y":
 				d = agent.ApproveOnce
 			case "a":
+				if !m.approval.allowAlways {
+					return m, nil
+				}
 				d = agent.ApproveAlways
 			case "n", "esc":
 				d = agent.ApproveDeny
@@ -398,7 +402,11 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case approvalRequestMsg:
 		m.approval = &msg
 		m.thinking = "approval required"
-		m.appendLine(stStatus.Render("approval: " + core.StripEscapes(msg.tool) + " — press y (once), a (always), n (deny)"))
+		choices := "press y (once), n (deny)"
+		if msg.allowAlways {
+			choices = "press y (once), a (always), n (deny)"
+		}
+		m.appendLine(stStatus.Render("approval: " + core.StripEscapes(msg.tool) + " — " + choices))
 		if msg.prompt != "" {
 			safe := strings.ReplaceAll(core.StripEscapes(msg.prompt), "\n", " ↵ ")
 			m.appendLine("\x00raw" + stDim.Render(ansi.Hardwrap("  "+safe, max(1, m.vp.Width), true)))
@@ -1104,9 +1112,9 @@ func RunTUI(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, me
 	}
 
 	prog = tea.NewProgram(m, tea.WithAltScreen())
-	agent.SetApprovalTUI(func(id, prompt, tool string) agent.ApprovalDecision {
+	agent.SetApprovalTUI(func(id, prompt, tool string, allowAlways bool) agent.ApprovalDecision {
 		resp := make(chan agent.ApprovalDecision, 1)
-		prog.Send(approvalRequestMsg{id: id, prompt: prompt, tool: tool, resp: resp})
+		prog.Send(approvalRequestMsg{id: id, prompt: prompt, tool: tool, allowAlways: allowAlways, resp: resp})
 		select {
 		case d := <-resp:
 			return d

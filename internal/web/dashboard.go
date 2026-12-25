@@ -590,10 +590,13 @@ func dashApproveHandler(w http.ResponseWriter, r *http.Request) {
 	default:
 		d = agent.ApproveDeny
 	}
-	if agent.AnswerWebApproval(body.ID, d) {
+	switch agent.SubmitWebApproval(body.ID, d) {
+	case agent.ApprovalAccepted:
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte(`{"ok":true}`))
-	} else {
+	case agent.ApprovalAlwaysForbidden:
+		http.Error(w, `{"error":"this action cannot be always approved"}`, http.StatusBadRequest)
+	default:
 		http.Error(w, "no matching pending approval (already answered?)", http.StatusConflict)
 	}
 }

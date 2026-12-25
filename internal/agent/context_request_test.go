@@ -179,7 +179,7 @@ func TestPlanRequestsAreDistilledAndApprovalIsLiveInstruction(t *testing.T) {
 		approvals.mode, approvals.tuiHandler = oldMode, oldHandler
 		approvals.mu.Unlock()
 	})
-	SetApprovalTUI(func(id, prompt, tool string) ApprovalDecision { return ApproveOnce })
+	SetApprovalTUI(func(id, prompt, tool string, allowAlways bool) ApprovalDecision { return ApproveOnce })
 
 	srv := newRequestCaptureServer(t, []string{"the plan", "executed"})
 	ctrl, _ := newTestController(t, srv.URL, t.TempDir(), []Message{{Role: "system", Content: "sys", Origin: OriginSystem}})

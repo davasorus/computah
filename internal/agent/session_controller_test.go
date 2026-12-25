@@ -335,7 +335,7 @@ func TestSessionControllerPlanRunsThroughFrontendApproval(t *testing.T) {
 		approvals.mu.Unlock()
 	})
 	approvalSeen := make(chan struct{}, 1)
-	SetApprovalTUI(func(id, prompt, tool string) ApprovalDecision {
+	SetApprovalTUI(func(id, prompt, tool string, allowAlways bool) ApprovalDecision {
 		approvalSeen <- struct{}{}
 		return ApproveDeny
 	})

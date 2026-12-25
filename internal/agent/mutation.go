@@ -99,6 +99,16 @@ func (s *Sandbox) MutationSeq() int {
 	return s.modified.seq
 }
 
+// ModifiedFile reports whether path was changed by this session's mutation
+// ledger. It accepts the canonical or original path form.
+func (s *Sandbox) ModifiedFile(path string) bool {
+	abs, err := s.resolve(path)
+	if err == nil && s.modified.contains(abs) {
+		return true
+	}
+	return s.modified.contains(path)
+}
+
 // ModifiedFiles returns a stable snapshot of canonical paths changed during
 // this session.
 func (s *Sandbox) ModifiedFiles() []string {
@@ -239,16 +249,11 @@ func (s *Sandbox) backupCanonical(path string) (bool, error) {
 	if s.modified.contains(abs) {
 		return true, nil
 	}
-	backupPath := abs + ".bak"
-	if info, err := os.Lstat(backupPath); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return true, fmt.Errorf("refusing to replace symlink backup %s", backupPath)
-		}
-		if !info.Mode().IsRegular() {
-			return true, fmt.Errorf("refusing to replace non-regular backup %s", backupPath)
-		}
+	idx, err := s.backupStoreForSession()
+	if err != nil {
+		return true, err
 	}
-	if err := writeAtomicMode(backupPath, old, mode); err != nil {
+	if _, err := idx.store(abs, old, mode); err != nil {
 		return true, fmt.Errorf("could not create backup: %w", err)
 	}
 	return true, nil
@@ -397,36 +402,53 @@ func (s *Sandbox) rollbackMutations(originals []SandboxMutation) error {
 	return errors.Join(errs...)
 }
 
-// RestoreFromBackup restores path from its session .bak without following a
-// symlink at either the target or the backup.
+// RestoreFromBackup restores path from this session's external backup. A file
+// created by this session has no backup; restoring it means removing it.
 func (s *Sandbox) RestoreFromBackup(path string) error {
 	abs, mode, err := s.canonicalMutationTarget(path)
 	if err != nil {
 		return err
 	}
-	backupPath := abs + ".bak"
-	info, err := os.Lstat(backupPath)
+	if !s.modified.contains(abs) {
+		return fmt.Errorf("no backup for %s in this session", path)
+	}
+	idx, err := s.backupStoreForSession()
 	if err != nil {
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to restore from symlink backup %s", backupPath)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("backup %s is not a regular file", backupPath)
-	}
-	data, err := os.ReadFile(backupPath)
+	data, backupMode, existed, err := idx.lookup(abs)
 	if err != nil {
 		return err
+	}
+	if !existed {
+		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		s.modified.record(abs)
+		return nil
 	}
 	if mode == 0 {
-		mode = info.Mode().Perm()
+		mode = backupMode
 	}
 	if err := writeAtomicMode(abs, data, mode); err != nil {
 		return err
 	}
 	s.modified.record(abs)
 	return nil
+}
+
+// BackupData returns the pre-session bytes for path. The boolean is false
+// when the file did not exist at the start of this session.
+func (s *Sandbox) BackupData(path string) ([]byte, os.FileMode, bool, error) {
+	abs, err := s.resolve(path)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	idx, err := s.backupStoreForSession()
+	if err != nil {
+		return nil, 0, false, err
+	}
+	return idx.lookup(abs)
 }
 
 // ApplyUnifiedDiff applies the text/unified-diff subset emitted by

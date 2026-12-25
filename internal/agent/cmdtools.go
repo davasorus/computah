@@ -91,7 +91,9 @@ func commandToolPolicy(name string) (bool, bool) {
 var toolTrustMu sync.Mutex
 
 // commandToolDirFingerprint binds the trust decision to the exact repository
-// tool directory contents. A new or edited manifest invalidates prior trust.
+// tool directory contents. A new or edited manifest, or a script it invokes,
+// invalidates prior trust. Script paths are considered only when they resolve
+// to a regular file inside the repository.
 func commandToolDirFingerprint(dir string) (string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -101,11 +103,13 @@ func commandToolDirFingerprint(dir string) (string, error) {
 		return "", err
 	}
 	h := sha256.New()
+	root := canonicalToolRoot(filepath.Dir(filepath.Dir(dir)))
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		manifestPath := filepath.Join(dir, entry.Name())
+		data, err := os.ReadFile(manifestPath)
 		if err != nil {
 			return "", err
 		}
@@ -113,6 +117,37 @@ func commandToolDirFingerprint(dir string) (string, error) {
 		_, _ = h.Write([]byte{0})
 		_, _ = h.Write(data)
 		_, _ = h.Write([]byte{0})
+
+		var manifest cmdToolManifest
+		if json.Unmarshal(data, &manifest) != nil {
+			continue
+		}
+		for _, arg := range manifest.Command {
+			candidate := arg
+			if !filepath.IsAbs(candidate) {
+				candidate = filepath.Join(root, candidate)
+			}
+			resolved, err := filepath.EvalSymlinks(candidate)
+			if err != nil {
+				continue // executable on PATH, option, or missing file
+			}
+			rel, err := filepath.Rel(root, resolved)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			info, err := os.Stat(resolved)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			script, err := os.ReadFile(resolved)
+			if err != nil {
+				return "", err
+			}
+			_, _ = h.Write([]byte(filepath.ToSlash(rel)))
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write(script)
+			_, _ = h.Write([]byte{0})
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -391,19 +426,22 @@ func runCommandTool(s *Sandbox, m cmdToolManifest, root string, timeout time.Dur
 	if !autoApprovedCommandTools[m.Name] && !assumeYes {
 		core.EmitStatus("  ⚙ " + core.LogSafe(m.Name) + ": " + core.LogSafe(display))
 		notifyApproval("run command tool: " + m.Name)
-		if approvals.request("run command tool "+m.Name+"?", m.Name) == approveDeny {
+		if approvals.requestWithoutAlways("run command tool "+m.Name+"?", m.Name) == approveDeny {
 			return "User declined to run the command tool " + m.Name + "."
 		}
 	} else {
 		core.EmitStatus("  ⚙ " + core.LogSafe(m.Name) + " (approved)")
 	}
 
-	// Provide args as JSON on stdin as well, for scripts that prefer it.
+	if out, ok := runHook("pre_command", map[string]string{"cmd": display}); !ok {
+		return "ERROR: blocked by the user's pre_command hook:\n" + tail(out, 2048)
+	}
 	stdinJSON, _ := json.Marshal(map[string]any(args))
 	ctx, cancel := operationContext(timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = root
+	cmd.Env = commandEnvironment()
 	cmd.Stdin = bytes.NewReader(stdinJSON)
 	setProcessGroup(cmd)
 	cmd.WaitDelay = 5 * time.Second

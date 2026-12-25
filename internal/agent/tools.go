@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -473,11 +474,104 @@ func autoApproved(cmd string) bool {
 // read-only rules are not directory-scoped. User rules are exact by default;
 // a rule written with a trailing "*" authorizes only the stated prefix.
 func autoApprovedIn(cmd, dir string) bool {
-	if builtinAutoApproved(cmd) {
+	if builtinAutoApprovedIn(cmd, dir) {
 		return true
 	}
 	_, ok := userAllowAutoApproveIn(cmd, dir)
 	return ok
+}
+
+// builtinAutoApprovedIn adds the workspace path policy to the built-in
+// read-only rules. Silent reads must not reach outside the workspace or a
+// protected file. A command that fails this check still prompts normally.
+func builtinAutoApprovedIn(cmd, dir string) bool {
+	if !builtinAutoApproved(cmd) {
+		return false
+	}
+	return autoReadPathsSafe(cmd, dir)
+}
+
+// autoReadPathsSafe validates path-like arguments for commands that are
+// silent only because they read. Options that take a file are checked both
+// in --opt=value form and as the following token. Ambiguous tokens fail
+// closed to a prompt rather than silently reading outside the workspace.
+func autoReadPathsSafe(command, root string) bool {
+	for _, segment := range strings.Split(command, "&&") {
+		words, ok := splitShellWords(strings.TrimSpace(segment))
+		if !ok || len(words) == 0 {
+			return false
+		}
+		switch words[0] {
+		case "cat", "cut", "df", "du", "file", "head", "ls",
+			"stat", "tail", "tree", "wc":
+		case "grep", "rg":
+			// The first bare argument is the pattern. Remaining bare arguments
+			// are paths and must still pass the workspace check.
+		default:
+			continue
+		}
+		patternSeen := false
+		for _, arg := range words[1:] {
+			candidate := arg
+			if strings.HasPrefix(arg, "-") {
+				// Option flags are not paths. For --name=value, check the
+				// value too: it may be a file, directory, or other payload.
+				_, value, found := strings.Cut(arg, "=")
+				if !found || value == "" {
+					continue
+				}
+				candidate = value
+			}
+			if candidate == "" {
+				continue
+			}
+			if (words[0] == "grep" || words[0] == "rg") && !patternSeen {
+				patternSeen = true
+				if !looksLikePathArg(candidate) {
+					continue
+				}
+			}
+			if !autoReadPathAllowed(root, candidate) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func looksLikePathArg(s string) bool {
+	return s == "." || s == ".." || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") ||
+		strings.HasPrefix(s, "~/") || strings.ContainsRune(s, '/') || strings.ContainsRune(s, '\\')
+}
+
+func autoReadPathAllowed(root, candidate string) bool {
+	if candidate == "~" || strings.HasPrefix(candidate, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return false
+		}
+		candidate = filepath.Join(home, strings.TrimPrefix(candidate, "~"))
+	}
+	path := candidate
+	if !filepath.IsAbs(path) {
+		// Windows does not report "/c/x", "\x", or "C:x" as absolute, but the
+		// shell can resolve them outside the workspace. Do not join them.
+		if filepath.VolumeName(path) != "" || strings.HasPrefix(filepath.ToSlash(path), "/") {
+			return false
+		}
+		path = filepath.Join(root, path)
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	if isProtected(path) {
+		return false
+	}
+	// Resolve symlinks as well as textual traversal. A link inside the
+	// workspace must not turn a silent read into an outside read.
+	_, err = core.ConfinePath(root, path)
+	return err == nil
 }
 
 // builtinAutoApproved is the read-only ruleset only — no user allowlist.
@@ -642,8 +736,21 @@ func runHook(name string, values map[string]string) (string, bool) {
 	return runHookWithEnv(cmdStr, values)
 }
 
+func commandEnvironment() []string {
+	env := make([]string, 0, len(os.Environ()))
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "COMPUTAH_API_KEY", "COMPUTAH_DASH_TOKEN":
+			continue
+		}
+		env = append(env, entry)
+	}
+	return env
+}
+
 func runHookWithEnv(cmdStr string, values map[string]string) (string, bool) {
-	env := append([]string{}, os.Environ()...)
+	env := commandEnvironment()
 	for key, value := range values {
 		envName := "COMPUTAH_HOOK_" + strings.ToUpper(key)
 		env = append(env, envName+"="+value)
@@ -753,6 +860,10 @@ type Sandbox struct {
 	Root     string
 	modified mutationState // canonical paths of every file written this session
 
+	backupStore *SessionStore // session namespace for external backups
+	backupID    string
+	backupMu    sync.Mutex
+
 	// writeFile is the low-level write primitive used by mutation
 	// transactions. Tests may replace it to simulate a mid-batch failure.
 	writeFile func(path string, data []byte, mode os.FileMode) error
@@ -776,10 +887,48 @@ func (s *Sandbox) resolve(p string) (string, error) {
 	return core.ConfinePath(s.Root, p)
 }
 
-// backup snapshots the pre-session content at <path>.bak. The backup is
-// created once per canonical path, and symlinks are rejected.
+// backup snapshots the pre-session content in the session's external backup
+// store. The backup is created once per canonical path, and symlinks are
+// rejected. Backups never appear in the repository.
 func (s *Sandbox) backup(path string) (bool, error) {
 	return s.backupCanonical(path)
+}
+
+// backupStoreForSession resolves the store for this sandbox. SessionStore
+// supplies the session identity; tests that use a bare Sandbox get a private
+// namespace.
+func (s *Sandbox) backupStoreForSession() (*backupIndex, error) {
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
+	session := s.backupID
+	if s.backupStore != nil {
+		session = s.backupStore.BackupSessionID()
+	}
+	if session == "" {
+		session = newBackupSessionID()
+		s.backupID = session
+	}
+	return backupStoreFor(s.Root, session)
+}
+
+// SetBackupStore attaches the session-scoped backup namespace.
+func (s *Sandbox) SetBackupStore(st *SessionStore) {
+	s.backupMu.Lock()
+	s.backupStore = st
+	s.backupID = ""
+	s.backupMu.Unlock()
+}
+
+// backupDestination returns the display path for a backup.
+func (s *Sandbox) backupDestination(path string) string {
+	idx, err := s.backupStoreForSession()
+	if err != nil {
+		return "the session backup store"
+	}
+	if backup, ok := idx.pathFor(path); ok {
+		return idx.displayPath(backup)
+	}
+	return "the session backup store"
 }
 
 // Execute dispatches a tool call by name through the registry. A panic in a
@@ -813,7 +962,17 @@ func (s *Sandbox) execute(name string, args map[string]any, announce bool, polic
 		return "ERROR: plan mode is read-only — no modifications until the user approves the plan. Include this step in the plan instead."
 	}
 	result = t.Handler(s, toolArgs(args))
-	return result
+	return capToolResult(result)
+}
+
+// capToolResult bounds every tool result in one place. Individual tools may
+// use a smaller limit, but no MCP or built-in result can flood the context.
+func capToolResult(s string) string {
+	const limit = 100 * 1024
+	if len(s) <= limit {
+		return s
+	}
+	return s[:limit] + "\n...[tool result truncated at 100KB]"
 }
 
 func emitToolResultSummary(name, result string) {
@@ -896,7 +1055,7 @@ func (s *Sandbox) toolWriteFile(a toolArgs) string {
 		return "ERROR: " + err.Error()
 	}
 	if overwrote {
-		emitLineC(cYellow, fmt.Sprintf("  ✏ OVERWROTE %s (%d bytes, backup at %s.bak)", path, len(content), path))
+		emitLineC(cYellow, fmt.Sprintf("  ✏ OVERWROTE %s (%d bytes, backup at %s)", path, len(content), s.backupDestination(path)))
 		hunks := diffLines(string(prevData), content)
 		if d := renderDiff(hunks, useColor, 24); d != "" {
 			emitDiff(strings.TrimRight(d, "\n"))
@@ -972,7 +1131,7 @@ func (s *Sandbox) toolEditFile(a toolArgs) string {
 	if usedFuzzy {
 		fuzzyNote = " [whitespace-normalized match]"
 	}
-	emitLineC(cYellow, fmt.Sprintf("  ✏ EDITED %s (%d replacement(s), backup at %s.bak)%s", path, count, path, fuzzyNote))
+	emitLineC(cYellow, fmt.Sprintf("  ✏ EDITED %s (%d replacement(s), backup at %s)%s", path, count, s.backupDestination(path), fuzzyNote))
 	hunks := diffLines(content, updated)
 	if d := renderDiff(hunks, useColor, 24); d != "" {
 		emitDiff(strings.TrimRight(d, "\n"))
@@ -1137,9 +1296,20 @@ func (s *Sandbox) toolGlob(a toolArgs) string {
 	skip := map[string]bool{".git": true, "node_modules": true, ".vscode": true, "vendor": true}
 	var b strings.Builder
 	matches := 0
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err != nil || matches >= maxMatches {
+	skipped := 0
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			skipped++
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if matches >= maxMatches {
 			return filepath.SkipAll
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil // never follow a link out of the sandbox
 		}
 		if d.IsDir() {
 			if skip[d.Name()] {
@@ -1155,10 +1325,16 @@ func (s *Sandbox) toolGlob(a toolArgs) string {
 		return nil
 	})
 	if matches == 0 {
+		if skipped > 0 {
+			return fmt.Sprintf("(no files match; %d unreadable path(s) skipped)", skipped)
+		}
 		return "(no files match)"
 	}
 	if matches >= maxMatches {
 		b.WriteString("...[match limit reached; narrow the pattern or path]\n")
+	}
+	if skipped > 0 {
+		fmt.Fprintf(&b, "...[%d unreadable path(s) skipped]\n", skipped)
 	}
 	return b.String()
 }
@@ -1178,9 +1354,20 @@ func (s *Sandbox) toolSearchFiles(a toolArgs) string {
 	)
 	var b strings.Builder
 	matches := 0
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err != nil || matches >= maxMatches {
+	skipped := 0
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			skipped++
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if matches >= maxMatches {
 			return filepath.SkipAll
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil // never follow a link out of the sandbox
 		}
 		if d.IsDir() {
 			switch d.Name() {
@@ -1212,10 +1399,16 @@ func (s *Sandbox) toolSearchFiles(a toolArgs) string {
 		return nil
 	})
 	if matches == 0 {
+		if skipped > 0 {
+			return fmt.Sprintf("(no matches; %d unreadable path(s) skipped)", skipped)
+		}
 		return "(no matches)"
 	}
 	if matches >= maxMatches {
 		b.WriteString("...[match limit reached; narrow the pattern or path]\n")
+	}
+	if skipped > 0 {
+		fmt.Fprintf(&b, "...[%d unreadable path(s) skipped]\n", skipped)
 	}
 	return b.String()
 }
@@ -1300,7 +1493,7 @@ func (s *Sandbox) toolFetchURL(a toolArgs) string {
 	} else {
 		emitLineC(cCyan, "  🌐 "+core.LogSafe(raw))
 		notifyApproval("fetch " + raw)
-		if approvals.request(raw, "fetch") == approveDeny {
+		if approvals.requestWithoutAlways(raw, "fetch") == approveDeny {
 			emitLine("    (declined)")
 			return "User declined to fetch this URL."
 		}
@@ -1354,6 +1547,7 @@ func ExecArgv(dir string, name string, args ...string) (string, int, error) {
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
+	cmd.Env = commandEnvironment()
 	setProcessGroup(cmd)
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
@@ -1393,6 +1587,7 @@ func ExecShell(cmdStr, dir string, live bool) (string, int, error) {
 	shell, shellArgs := shellCommand(cmdStr)
 	cmd := exec.CommandContext(ctx, shell, shellArgs...)
 	cmd.Dir = dir
+	cmd.Env = commandEnvironment()
 	setProcessGroup(cmd)            // platform-specific: kill the whole process tree on cancel
 	cmd.WaitDelay = 5 * time.Second // don't block forever on inherited pipes
 	const outputLimit = 100 * 1024
@@ -1438,7 +1633,7 @@ func ExecShell(cmdStr, dir string, live bool) (string, int, error) {
 func (s *Sandbox) AuthorizeCommand(cmdStr string) string {
 	// Human in the loop: mutating commands need explicit approval.
 	// Read-only commands on the allowlist run without the prompt.
-	if builtinAutoApproved(cmdStr) {
+	if builtinAutoApprovedIn(cmdStr, s.Root) {
 		emitLineC(cDim, commandStatusLine("  $ ", cmdStr, " (auto: read-only)"))
 	} else if _, ok := userAllowAutoApproveIn(cmdStr, s.Root); ok {
 		emitLineC(cDim, commandStatusLine("  $ ", cmdStr, " (auto: allow rule)"))
@@ -1509,5 +1704,5 @@ func (s *Sandbox) Summary() {
 			emitLine("  " + p)
 		}
 	}
-	emitLine("(overwritten/edited files have a .bak backup alongside them)")
+	emitLine("(overwritten/edited files are backed up under ~/.agent/backups)")
 }

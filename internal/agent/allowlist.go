@@ -94,6 +94,11 @@ func parseAllowRule(line string) (allowRule, error) {
 	if line == "" || strings.HasPrefix(line, "#") {
 		return allowRule{}, fmt.Errorf("empty")
 	}
+	// This file stores one rule per line, so a multi-line command cannot
+	// round-trip without changing its meaning.
+	if strings.ContainsAny(line, "\r\n") {
+		return allowRule{}, fmt.Errorf("multi-line rule")
+	}
 	var scope string
 	if parts := strings.SplitN(line, "\t", 2); len(parts) == 2 {
 		line = strings.TrimSpace(parts[0])
@@ -135,6 +140,9 @@ func parseAllowRule(line string) (allowRule, error) {
 func allowRuleMatches(rule allowRule, cmd, dir string) bool {
 	if rule.Scope != "" && canonicalScope(rule.Scope) != canonicalScope(dir) {
 		return false
+	}
+	if strings.ContainsAny(cmd, "\r\n") {
+		return false // no stored rule can represent a multi-line command
 	}
 	cmd = normalizeCommand(cmd)
 	if cmd == "" {
@@ -315,6 +323,9 @@ func appendAllowRule(rule allowRule) string {
 // the complete command string is literal, including shell operators, globs,
 // a trailing "*", or a leading "@".
 func appendExactAllow(cmd, dir string) string {
+	if strings.ContainsAny(cmd, "\r\n") {
+		return "cannot add allow rule: multi-line commands cannot be stored"
+	}
 	value := normalizeCommand(cmd)
 	if value == "" {
 		return "cannot add allow rule: empty command"
@@ -373,6 +384,9 @@ func userAllowAutoApproveIn(cmd, dir string) (allowRule, bool) {
 	}
 	if rule.Kind == allowKindExact {
 		return rule, true
+	}
+	if !autoReadPathsSafe(cmd, dir) {
+		return allowRule{}, false
 	}
 	if strings.ContainsAny(cmd, ";|`<>\n$(&") {
 		return allowRule{}, false
