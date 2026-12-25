@@ -398,9 +398,10 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case approvalRequestMsg:
 		m.approval = &msg
 		m.thinking = "approval required"
-		m.appendLine(stStatus.Render("approval: " + msg.tool + " — press y (once), a (always), n (deny)"))
+		m.appendLine(stStatus.Render("approval: " + core.StripEscapes(msg.tool) + " — press y (once), a (always), n (deny)"))
 		if msg.prompt != "" {
-			m.appendLine(stDim.Render("  " + msg.prompt))
+			safe := strings.ReplaceAll(core.StripEscapes(msg.prompt), "\n", " ↵ ")
+			m.appendLine("\x00raw" + stDim.Render(ansi.Hardwrap("  "+safe, max(1, m.vp.Width), true)))
 		}
 	case operationDoneMsg:
 		m.busy = false

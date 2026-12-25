@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/davasorus/computah/internal/agent"
@@ -125,16 +126,12 @@ func toolEditFiles(s *agent.Sandbox, a agent.ToolArgs) string {
 
 // ---------- gopls: rename_symbol and go_diagnostics ----------
 
-var goplsChecked, goplsAvail bool
-
-func goplsAvailable() bool {
-	if !goplsChecked {
-		goplsChecked = true
-		_, err := exec.LookPath("gopls")
-		goplsAvail = err == nil
-	}
-	return goplsAvail
-}
+// goplsAvailable is probed once. Read-only tools run concurrently, so the
+// result must be published safely.
+var goplsAvailable = sync.OnceValue(func() bool {
+	_, err := exec.LookPath("gopls")
+	return err == nil
+})
 
 func toolRenameSymbol(s *agent.Sandbox, a agent.ToolArgs) string {
 	if !goplsAvailable() {
@@ -295,6 +292,9 @@ func toolRunTests(s *agent.Sandbox, a agent.ToolArgs) string {
 		return "ERROR: " + err.Error()
 	}
 	display := "go test " + pattern
+	if refusal := s.AuthorizeCommand(display); refusal != "" {
+		return refusal
+	}
 	out, code, err := agent.ExecArgv(s.Root, "go", "test", pattern)
 	if err != nil {
 		return "ERROR running tests: " + err.Error() + "\n" + agent.Tail(out, 2048)

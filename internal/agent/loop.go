@@ -603,7 +603,7 @@ func RunVerifyLoop(baseURL, model string, sb *Sandbox, st *SessionStore, message
 
 func runVerifyLoopResult(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, modifiedBefore int) ([]Message, error) {
 	verifyCmd := runtimeVerifyCommand()
-	if verifyCmd == "" || sb.ModifiedCount() == modifiedBefore {
+	if verifyCmd == "" || sb.MutationSeq() == modifiedBefore {
 		return messages, nil
 	}
 	for attempt := 0; ; attempt++ {
@@ -632,10 +632,10 @@ func runVerifyLoopResult(baseURL, model string, sb *Sandbox, st *SessionStore, m
 		}
 		feedback := promptVerifyFeedback(verifyCmd, detail, parsed, outputTail)
 		messages = append(messages, harnessUserMessage(feedback))
-		before := sb.ModifiedCount()
+		before := sb.MutationSeq()
 		messages = runTurn(baseURL, model, sb, st, messages)
 		st.Append(messages)
-		if sb.ModifiedCount() == before {
+		if sb.MutationSeq() == before {
 			emitLineC(cYellow, "  (fix attempt changed no files — stopping verify retries)")
 			return messages, nil
 		}

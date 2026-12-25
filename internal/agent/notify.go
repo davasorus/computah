@@ -14,6 +14,7 @@ package agent
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -49,21 +50,25 @@ func toast(title, body string) {
 		return
 	}
 	sanitize := func(s string) string {
-		s = strings.ReplaceAll(s, "'", "’")
 		s = strings.ReplaceAll(s, "\n", " ")
 		if len(s) > 120 {
 			s = s[:120] + "…"
 		}
 		return s
 	}
-	script := fmt.Sprintf(`[void][System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms');`+
-		`[void][System.Reflection.Assembly]::LoadWithPartialName('System.Drawing');`+
-		`$n=New-Object System.Windows.Forms.NotifyIcon;`+
-		`$n.Icon=[System.Drawing.SystemIcons]::Information;$n.Visible=$true;`+
-		`$n.ShowBalloonTip(5000,'%s','%s',[System.Windows.Forms.ToolTipIcon]::Info);`+
-		`Start-Sleep -Seconds 6;$n.Dispose()`, sanitize(title), sanitize(body))
+	script := (`[void][System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms');` +
+		`[void][System.Reflection.Assembly]::LoadWithPartialName('System.Drawing');` +
+		`$n=New-Object System.Windows.Forms.NotifyIcon;` +
+		`$n.Icon=[System.Drawing.SystemIcons]::Information;$n.Visible=$true;` +
+		`$n.ShowBalloonTip(5000,$env:COMPUTAH_TOAST_TITLE,$env:COMPUTAH_TOAST_BODY,[System.Windows.Forms.ToolTipIcon]::Info);` +
+		`Start-Sleep -Seconds 6;$n.Dispose()`)
 	go func() {
 		cmd := exec.Command(powershellPath(), "-NoProfile", "-NonInteractive", "-Command", script)
+		cmd.Env = append(os.Environ(),
+			"COMPUTAH_TOAST_TITLE="+sanitize(title),
+			"COMPUTAH_TOAST_BODY="+sanitize(body),
+			// WSL drops unlisted variables at the Windows boundary.
+			"WSLENV="+os.Getenv("WSLENV")+":COMPUTAH_TOAST_TITLE:COMPUTAH_TOAST_BODY")
 		done := make(chan struct{})
 		go func() { _ = cmd.Run(); close(done) }()
 		select {

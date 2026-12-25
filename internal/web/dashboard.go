@@ -121,19 +121,14 @@ func (d *dashboard) DropCount() uint64 {
 }
 
 func (d *dashboard) addClient() *dashClient {
-	c := &dashClient{ch: make(chan core.Event, 256), done: make(chan struct{})}
 	d.mu.Lock()
+	defer d.mu.Unlock()
+	c := &dashClient{ch: make(chan core.Event, len(d.ring)+256), done: make(chan struct{})}
 	// Seed with the recent ring so a new browser shows history immediately.
-	backfill := make([]core.Event, len(d.ring))
-	copy(backfill, d.ring)
-	d.clients[c] = true
-	d.mu.Unlock()
-	for _, e := range backfill {
-		select {
-		case c.ch <- e:
-		default:
-		}
+	for _, e := range d.ring {
+		c.ch <- e // capacity covers the whole ring; cannot block
 	}
+	d.clients[c] = true // register last so live events follow the backfill
 	return c
 }
 
@@ -324,6 +319,7 @@ func StartDashboard(addr string) {
 		core.EmitError("dashboard: refusing to bind non-loopback (" + addr + ") without -dash-token")
 		return
 	}
+	generated := dashToken == ""
 	if !ensureDashToken() {
 		core.EmitError("dashboard: cannot generate a session token (continuing without dashboard)")
 		return
@@ -363,6 +359,9 @@ func StartDashboard(addr string) {
 			mode = "read-write"
 		}
 		core.EmitStatus("dashboard: serving on http://" + addr + " (" + mode + ")")
+		if generated {
+			core.EmitStatus("dashboard: open http://" + addr + "/?token=" + dashToken)
+		}
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			core.EmitError("dashboard: " + err.Error() + " (continuing without it)")
 		}

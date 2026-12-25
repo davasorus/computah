@@ -93,6 +93,19 @@ func appendWrapped(b *strings.Builder, firstPrefix, continuationPrefix, text str
 	}
 }
 
+// appendHardWrapped never truncates and has no box-drawing exemption. Security
+// decisions must show every byte of the value.
+func appendHardWrapped(b *strings.Builder, first, cont, text string, width int) {
+	w := max(1, width-max(ansi.StringWidth(first), ansi.StringWidth(cont)))
+	for i, part := range strings.Split(ansi.Hardwrap(text, w, true), "\n") {
+		if i == 0 {
+			b.WriteString(first + part)
+		} else {
+			b.WriteString("\n" + cont + part)
+		}
+	}
+}
+
 // shortPrompt keeps an interactive question on one terminal row. Long
 // details belong in the transcript above, not in the input line.
 func shortPrompt(s string) string {
@@ -151,7 +164,7 @@ func approvalPanel(title string, rows [][2]string, actions string) string {
 		continuation := "  │ " + strings.Repeat(" ", max(0, ansi.StringWidth(prefix)-4))
 		body.WriteString("\n")
 		var row strings.Builder
-		appendWrapped(&row, prefix, continuation, value, max(1, width-1))
+		appendHardWrapped(&row, prefix, continuation, value, max(1, width-1))
 		body.WriteString(row.String())
 	}
 	body.WriteString("\n  │")

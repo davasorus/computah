@@ -549,6 +549,9 @@ func Run(opts Options) int {
 		baseURL = "http://" + host + ":1234"
 	}
 
+	// Clients document the base URL both with and without /v1. Accept both.
+	baseURL = strings.TrimSuffix(baseURL, "/v1")
+
 	// Resolve model: explicit flag > config file > first chat model on server.
 	model := *modelFlag
 	if model == "" {
