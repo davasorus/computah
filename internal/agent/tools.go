@@ -772,13 +772,15 @@ func (s *Sandbox) backup(path string) (bool, error) {
 // handler is converted to an ERROR result instead of killing the process —
 // the model sees the failure and the session (and its context) survives.
 func (s *Sandbox) Execute(name string, args map[string]any) string {
-	return s.execute(name, args, true)
+	return s.execute(name, args, true, turnPolicy{})
 }
 
 // execute runs one tool. When announce is false, the caller owns result-event
 // emission; the turn loop uses this to keep parallel read-only result lines in
-// model call order. The defer also covers errors and recovered panics.
-func (s *Sandbox) execute(name string, args map[string]any, announce bool) (result string) {
+// model call order. The policy is request-scoped, so a plan turn cannot leak
+// its read-only restriction into a concurrent normal turn.
+// The defer also covers errors and recovered panics.
+func (s *Sandbox) execute(name string, args map[string]any, announce bool, policy turnPolicy) (result string) {
 	defer func() {
 		if r := recover(); r != nil {
 			result = fmt.Sprintf("ERROR: tool %s panicked: %v", name, r)
@@ -792,7 +794,7 @@ func (s *Sandbox) execute(name string, args map[string]any, announce bool) (resu
 	if !ok {
 		return "ERROR: unknown tool " + name
 	}
-	if planMode && !toolIsReadOnly(name) && name != "update_todos" {
+	if policy.plan && !toolIsReadOnly(name) && name != "update_todos" {
 		emitLineC(cYellow, "  ✗ blocked (plan mode): "+core.LogSafe(name))
 		return "ERROR: plan mode is read-only — no modifications until the user approves the plan. Include this step in the plan instead."
 	}

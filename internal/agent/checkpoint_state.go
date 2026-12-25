@@ -1,0 +1,133 @@
+// Checkpoint history is session-scoped state. SessionController owns the
+// authoritative list. The package-level functions below are compatibility
+// adapters for the terminal REPL and older tests; new code must use the
+// controller methods.
+package agent
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/davasorus/computah/internal/core"
+)
+
+type checkpoint struct {
+	turn   int
+	hash   string // "" = tree was clean at checkpoint time
+	prompt string // first words of the user prompt that followed
+	at     time.Time
+}
+
+type checkpointState struct {
+	items []checkpoint
+}
+
+func checkpointDisabled() bool {
+	return runtimeCheckpointsOff()
+}
+
+func takeCheckpointInto(state *checkpointState, root, prompt string) {
+	if state == nil || checkpointDisabled() || !inGitRepo(root) {
+		return
+	}
+	hash, err := gitRun(root, "stash", "create", fmt.Sprintf("agent checkpoint turn %d", len(state.items)+1))
+	if err != nil {
+		return
+	}
+	hash = parseGitObjectID(hash)
+	if len(prompt) > 50 {
+		prompt = prompt[:50] + "…"
+	}
+	state.items = append(state.items, checkpoint{
+		turn:   len(state.items) + 1,
+		hash:   hash, // empty when clean: rewind = discard all changes
+		prompt: prompt,
+		at:     time.Now(),
+	})
+}
+
+func checkpointList(state *checkpointState) []checkpoint {
+	if state == nil {
+		return nil
+	}
+	return append([]checkpoint(nil), state.items...)
+}
+
+func clearCheckpointState(state *checkpointState) {
+	if state != nil {
+		state.items = nil
+	}
+}
+
+// Compatibility globals for the terminal REPL and tests. They are process-level
+// state, so tests that use them must not run in parallel.
+var checkpoints []checkpoint
+
+// checkpointsOff is retained as a compatibility mirror. The authoritative
+// process-level setting is guarded by runtimeConfigMu in runtime_state.go.
+var checkpointsOff bool
+
+func takeCheckpoint(root, prompt string) {
+	state := &checkpointState{items: checkpoints}
+	takeCheckpointInto(state, root, prompt)
+	checkpoints = state.items
+}
+
+// rewindFromCheckpoints implements /rewind: pick a checkpoint, confirm,
+// restore. Callers pass a snapshot so a session-scoped checkpoint list is
+// not read without its lock.
+func rewindFromCheckpoints(root string, items []checkpoint) {
+	if len(items) == 0 {
+		core.EmitStatus("no-checkpoints")
+		return
+	}
+	core.EmitStatus("checkpoints (tree state BEFORE each turn):")
+	start := 0
+	if len(items) > 20 {
+		start = len(items) - 20
+	}
+	for _, c := range items[start:] {
+		state := c.hash[:min(8, len(c.hash))]
+		if c.hash == "" {
+			state = "clean"
+		}
+		core.EmitStatus(fmt.Sprintf("  %2d) %s  %-8s  %q", c.turn, c.at.Format("15:04:05"), state, c.prompt))
+	}
+	ans, ok := askLine("rewind to which? (number, Enter to cancel) ")
+	if !ok || ans == "" {
+		return
+	}
+	n, err := strconv.Atoi(ans)
+	if err != nil || n < 1 || n > len(items) {
+		core.EmitError(fmt.Sprintf("no checkpoint %q", ans))
+		return
+	}
+	restoreCheckpoint(root, items[n-1])
+}
+
+func restoreCheckpoint(root string, c checkpoint) {
+	confirm, _ := askLine(fmt.Sprintf("restore tracked files to the state before turn %d? Uncommitted changes since will be lost. [y/N] ", c.turn))
+	if s := strings.ToLower(confirm); s != "y" && s != "yes" {
+		core.EmitStatus("(cancelled)")
+		return
+	}
+	if c.hash == "" {
+		if out, err := gitRun(root, "checkout", "HEAD", "--", "."); err != nil {
+			core.EmitError("rewind failed: " + out)
+			return
+		}
+	} else {
+		if out, err := gitRun(root, "checkout", c.hash, "--", "."); err != nil {
+			core.EmitError("rewind failed: " + out)
+			return
+		}
+		// checkout <hash> -- . also stages the restored content; unstage so
+		// the tree looks like a normal edited state, not a half-commit.
+		_, _ = gitRun(root, "reset", "-q")
+	}
+	core.EmitStatus("rewound tracked files to the state before turn " + strconv.Itoa(c.turn))
+	core.EmitLineC(cDim, "(files CREATED after that checkpoint still exist — they were untracked; check git status)")
+	core.EmitLineC(cDim, "note: the conversation still describes the newer state — consider telling the model what you rewound, or /compact")
+}

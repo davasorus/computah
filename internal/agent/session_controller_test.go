@@ -325,8 +325,6 @@ func TestSessionControllerPlanRunsThroughFrontendApproval(t *testing.T) {
 	preserveRuntime(t)
 	StartRuntime()
 	t.Cleanup(CancelRuntime)
-	oldPlanMode := planMode
-	t.Cleanup(func() { planMode = oldPlanMode })
 	setTestHome(t, t.TempDir())
 	approvals.mu.Lock()
 	oldMode, oldHandler := approvals.mode, approvals.tuiHandler
@@ -353,8 +351,8 @@ func TestSessionControllerPlanRunsThroughFrontendApproval(t *testing.T) {
 	default:
 		t.Fatal("plan approval did not use the active frontend")
 	}
-	if planMode {
-		t.Fatal("plan mode leaked after the turn")
+	if len(currentTools(turnPolicy{})) != len(tools) {
+		t.Fatal("tool policy leaked after the turn")
 	}
 }
 
@@ -362,9 +360,9 @@ func TestSessionControllerDistilledTurnDoesNotPersistWireTranscript(t *testing.T
 	preserveRuntime(t)
 	StartRuntime()
 	t.Cleanup(CancelRuntime)
-	oldContextV2 := contextV2
-	t.Cleanup(func() { contextV2 = oldContextV2 })
-	contextV2 = true
+	oldContextV2 := runtimeContextV2()
+	t.Cleanup(func() { setRuntimeContextV2(oldContextV2) })
+	setRuntimeContextV2(true)
 	srv := scriptedModelServer(t, []string{"done"})
 	ctrl, st := newTestController(t, srv.URL, t.TempDir(), []Message{{Role: "system", Content: "test"}})
 

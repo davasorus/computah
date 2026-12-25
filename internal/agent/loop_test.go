@@ -21,7 +21,7 @@ func TestStreamChatFatalStopsAfterOneAttempt(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, intr, err := streamChat(ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}})
+	_, _, intr, err := streamChat(ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}})
 	if err == nil {
 		t.Fatal("expected an error")
 	}
@@ -44,7 +44,7 @@ func TestStreamChatRetryableTriesTwice(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, intr, err := streamChat(ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}})
+	_, _, intr, err := streamChat(ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}})
 	if err == nil {
 		t.Fatal("expected an error")
 	}
@@ -72,7 +72,7 @@ func TestStreamChatRespectsConfiguredRetryAttempts(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, _, err := streamChat(ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}})
+	_, _, _, err := streamChat(ts.URL, "test-model", []Message{{Role: "user", Content: "hi"}})
 	if err == nil {
 		t.Fatal("expected an error")
 	}
@@ -85,11 +85,15 @@ func TestStreamChatRespectsConfiguredRetryAttempts(t *testing.T) {
 // (set from Config "max_fix_attempts" in main.go) actually bounds the
 // verify/fix cycle count, not a hardcoded literal.
 func TestRunVerifyLoopRespectsConfiguredMaxFixAttempts(t *testing.T) {
-	oldMax, oldVerify, oldRunTurn := maxFixAttempts, verifyCommand, runTurn
-	defer func() { maxFixAttempts, verifyCommand, runTurn = oldMax, oldVerify, oldRunTurn }()
+	oldMax, oldRunTurn := maxFixAttempts, runTurn
+	oldVerify := runtimeVerifyCommand()
+	defer func() {
+		maxFixAttempts, runTurn = oldMax, oldRunTurn
+		setRuntimeVerifyCommand(oldVerify)
+	}()
 
 	maxFixAttempts = 3
-	verifyCommand = "false" // always fails, forcing the loop to keep retrying
+	setRuntimeVerifyCommand("false") // always fails, forcing the loop to keep retrying
 	var fixAttempts int32
 	var seq int32
 	runTurn = func(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) []Message {

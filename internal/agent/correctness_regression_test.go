@@ -43,9 +43,9 @@ func TestMalformedSSEIsNotRetryable(t *testing.T) {
 }
 
 func TestFirstModelUsesAPIKey(t *testing.T) {
-	oldKey := apiKey
-	defer func() { apiKey = oldKey }()
-	apiKey = "secret"
+	oldKey := runtimeAPIKey()
+	t.Cleanup(func() { setRuntimeAPIKey(oldKey) })
+	setRuntimeAPIKey("secret")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer secret" {
 			http.Error(w, "missing bearer", http.StatusUnauthorized)

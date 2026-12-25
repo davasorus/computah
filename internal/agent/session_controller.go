@@ -53,6 +53,7 @@ type SessionController struct {
 	stopped  bool
 	exitCode int
 	retry    retryTurn
+	cp       checkpointState
 
 	turnObserver func()
 }
@@ -112,7 +113,6 @@ func (c *SessionController) SetModel(model string) {
 	c.mu.Lock()
 	c.model = model
 	c.mu.Unlock()
-	curModel = model
 }
 
 // Model returns the active model.
@@ -145,7 +145,53 @@ func (c *SessionController) Persist() {
 
 // Checkpoint records the tree before a prompt turn.
 func (c *SessionController) Checkpoint(prompt string) {
-	takeCheckpoint(c.sb.Root, prompt)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	takeCheckpointInto(&c.cp, c.sb.Root, prompt)
+}
+
+// Checkpoints returns a snapshot of this session's checkpoint history.
+func (c *SessionController) Checkpoints() []checkpoint {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return checkpointList(&c.cp)
+}
+
+// RestoreCheckpoint restores tracked files to the state before a turn.
+func (c *SessionController) RestoreCheckpoint(root string, turn int) bool {
+	c.mu.RLock()
+	if turn < 1 || turn > len(c.cp.items) {
+		c.mu.RUnlock()
+		return false
+	}
+	cp := c.cp.items[turn-1]
+	c.mu.RUnlock()
+	restoreCheckpoint(root, cp)
+	return true
+}
+
+// ClearCheckpoints marks the current committed tree as the new baseline.
+func (c *SessionController) ClearCheckpoints() {
+	c.mu.Lock()
+	clearCheckpointState(&c.cp)
+	c.mu.Unlock()
+}
+
+// Rewind runs the interactive checkpoint picker for this session. The
+// package-level handler is retained for compatibility tests only.
+func (c *SessionController) Rewind(root string) {
+	rewindFromCheckpoints(root, c.Checkpoints())
+}
+
+// Commit runs the interactive commit flow and clears this session's
+// checkpoints after a successful commit.
+func (c *SessionController) Commit(root string) {
+	commitAndResetCheckpoints(root, c.ClearCheckpoints)
+}
+
+// SetCheckpointsOff applies the process-level no_checkpoints setting.
+func (c *SessionController) SetCheckpointsOff(off bool) {
+	setRuntimeCheckpointsOff(off)
 }
 
 // Submit executes a keyboard-sourced input line. Use SubmitInput when the
@@ -209,7 +255,7 @@ func (c *SessionController) runPlanLocked(task string) TurnResult {
 	c.Checkpoint("plan: " + task)
 	turnStart := time.Now()
 	modifiedBefore := c.sb.ModifiedCount()
-	messages, turnErr := runPlanTurnResult(c.baseURL, c.Model(), c.sb, c.st, c.Snapshot(), task)
+	messages, turnErr := runPlanTurnResult(c.baseURL, planModelFor(c.Model()), c.Model(), c.sb, c.st, c.Snapshot(), task)
 	c.Replace(messages)
 	c.Persist()
 	if turnErr == nil {
@@ -354,6 +400,12 @@ func (c *SessionController) turnModel(input string) string {
 	return modelForTurnWith(c.Model(), input)
 }
 
+// planModelFor resolves the model for plan exploration from the controller's
+// base model without consulting mutable plan-mode state.
+func planModelFor(base string) string {
+	return modelForTurnPolicy(turnPolicy{plan: true}, base, "")
+}
+
 // runTurnResult is the isolation seam for distilled context. The wire
 // transcript must never be appended to the canonical session store.
 func (c *SessionController) runTurnResult(model string, messages []Message, st *SessionStore) ([]Message, error) {
@@ -361,7 +413,7 @@ func (c *SessionController) runTurnResult(model string, messages []Message, st *
 }
 
 func (c *SessionController) runVerifyResult(model string, messages []Message, st *SessionStore, modifiedBefore int) ([]Message, error) {
-	if verifyCommand == "" || c.sb.ModifiedCount() == modifiedBefore {
+	if runtimeVerifyCommand() == "" || c.sb.ModifiedCount() == modifiedBefore {
 		return messages, nil
 	}
 	return runVerifyLoopResult(c.baseURL, model, c.sb, st, messages, modifiedBefore)
@@ -477,10 +529,11 @@ func (c *SessionController) RunCommand(command string) TurnResult {
 		arg := strings.TrimSpace(strings.TrimPrefix(command, "/effort"))
 		switch arg {
 		case "off":
-			reasoningEffort = ""
+			setRuntimeEfforts("", "")
 			core.EmitStatus("reasoning_effort no longer sent — server default applies")
 		case "low", "medium", "high":
-			reasoningEffort = arg
+			_, plan := runtimeEfforts()
+			setRuntimeEfforts(arg, plan)
 			core.EmitStatus("reasoning effort → " + core.LogSafe(arg) + " (takes effect next request)")
 		default:
 			core.EmitStatus("usage: /effort [low|medium|high|off]")
@@ -491,15 +544,15 @@ func (c *SessionController) RunCommand(command string) TurnResult {
 		switch arg {
 		case "":
 			mode := "v1 (full transcript, cache-friendly)"
-			if contextV2 {
+			if runtimeContextV2() {
 				mode = "v2 (distilled per turn, default)"
 			}
 			core.EmitStatus("context mode: " + mode + " — /ctx v1 | /ctx v2")
 		case "v2":
-			contextV2 = true
+			setRuntimeContextV2(true)
 			core.EmitStatus("context v2 ON — each turn sends a distilled context; watch /stats TTFB for the reprocess cost")
 		case "v1":
-			contextV2 = false
+			setRuntimeContextV2(false)
 			core.EmitStatus("context v1 — full transcript resumes next turn")
 		default:
 			core.EmitStatus("usage: /ctx [v1|v2]")
@@ -558,12 +611,13 @@ func (c *SessionController) Verify() TurnResult {
 }
 
 func (c *SessionController) verifyLocked() TurnResult {
-	if verifyCommand == "" {
+	verifyCmd := runtimeVerifyCommand()
+	if verifyCmd == "" {
 		out := `no verify command configured — set "verify_command" in ~/.agent/config.json`
 		core.EmitStatus(out)
 		return TurnResult{Handled: true, Output: out}
 	}
-	out, code, err := ExecShell(verifyCommand, c.sb.Root, true)
+	out, code, err := ExecShell(verifyCmd, c.sb.Root, true)
 	switch {
 	case err != nil:
 		core.EmitError(fmt.Sprintf("verify error: %v\n%s", err, Tail(out, 4096)))

@@ -81,9 +81,9 @@ func TestInfoCommandsDoNotWriteProcessStdout(t *testing.T) {
 }
 
 func TestRenderEffort(t *testing.T) {
-	saved, savedP := reasoningEffort, planReasoningEffort
-	defer func() { reasoningEffort, planReasoningEffort = saved, savedP }()
-	reasoningEffort, planReasoningEffort = "low", "high"
+	saved, savedP := runtimeEfforts()
+	t.Cleanup(func() { setRuntimeEfforts(saved, savedP) })
+	setRuntimeEfforts("low", "high")
 	out := renderEffort()
 	if !strings.Contains(out, "low") || !strings.Contains(out, "high") {
 		t.Fatalf("effort render wrong: %q", out)

@@ -99,7 +99,7 @@ func CompleteLine(line string, pos int, key rune) (string, int, bool) {
 func SilenceStdout(silent bool) { stdoutSub.silent = silent }
 
 // VerifyCommand returns the configured post-turn verify command ("" if none).
-func VerifyCommand() string { return verifyCommand }
+func VerifyCommand() string { return runtimeVerifyCommand() }
 
 // SetTodos replaces the current todo list. Primarily for tests and headless
 // setup; normal updates flow through the update_todos tool.
@@ -158,7 +158,7 @@ func HTTPClient() *http.Client { return httpClient }
 // --- more engine internals exposed for out-of-package tool handlers ---
 
 // CurBaseURL returns the current model server base URL.
-func CurBaseURL() string { return curBaseURL }
+func CurBaseURL() string { return runtimeBaseURL() }
 
 // IsProtected reports whether a repo-relative path is protected from edits.
 func IsProtected(rel string) bool { return isProtected(rel) }

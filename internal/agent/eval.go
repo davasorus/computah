@@ -54,7 +54,7 @@ func runOneShot(root string, sb *Sandbox, prompt string) int {
 	}
 	st := newSessionStore(root)
 	messages := []Message{{Role: "system", Content: buildSystemPrompt(root)}}
-	ctrl := NewSessionController(curBaseURL, curModel, sb, st, messages)
+	ctrl := NewSessionController(runtimeBaseURL(), runtimeModel(), sb, st, messages)
 	result := ctrl.RunPrompt(prompt)
 	ctrl.Shutdown()
 	sb.Summary()
@@ -99,7 +99,7 @@ func runEval(root, path string, runs int) int {
 				return 1
 			}
 		}
-		buildCmd := verifyCommand
+		buildCmd := runtimeVerifyCommand()
 		if buildCmd == "" {
 			if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
 				buildCmd = "go build ./..."
@@ -117,7 +117,7 @@ func runEval(root, path string, runs int) int {
 	assumeYes = true
 	statsTrace = true // per-request timing lines: the KV-cache diagnostic
 
-	core.EmitStatus(fmt.Sprintf("eval: %d case(s) × %d run(s) — model=%s workDirc=%s\n", len(cases), runs, core.LogSafe(curModel), core.LogSafe(root)))
+	core.EmitStatus(fmt.Sprintf("eval: %d case(s) × %d run(s) — model=%s workDirc=%s\n", len(cases), runs, core.LogSafe(runtimeModel()), core.LogSafe(root)))
 	type result struct {
 		name   string
 		passes int
@@ -168,9 +168,9 @@ func runEval(root, path string, runs int) int {
 				{Role: "user", Content: c.Prompt},
 			}
 			st.Append(messages)
-			messages = runTurn(curBaseURL, curModel, sb, st, messages)
+			messages = runTurn(runtimeBaseURL(), runtimeModel(), sb, st, messages)
 			st.Append(messages)
-			messages = runVerifyLoop(curBaseURL, curModel, sb, st, messages, 0)
+			messages = runVerifyLoop(runtimeBaseURL(), runtimeModel(), sb, st, messages, 0)
 			st.Append(messages)
 			out, code, err := execShell(c.Check, root, false)
 			elapsed := time.Since(start).Round(time.Second)

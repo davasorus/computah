@@ -194,10 +194,13 @@ func TestRunTurnEmitsBusyEvents(t *testing.T) {
 	}))
 	defer unsub()
 
-	oldColor, oldVerify := useColor, verifyCommand
+	oldColor, oldVerify := useColor, runtimeVerifyCommand()
 	useColor = false
-	verifyCommand = ""
-	t.Cleanup(func() { useColor, verifyCommand = oldColor, oldVerify })
+	setRuntimeVerifyCommand("")
+	t.Cleanup(func() {
+		useColor = oldColor
+		setRuntimeVerifyCommand(oldVerify)
+	})
 
 	out, err := runTurnResult(srv.URL, "test-model", &Sandbox{Root: t.TempDir()}, &SessionStore{}, []Message{{Role: "user", Content: "hi"}})
 	if err != nil {

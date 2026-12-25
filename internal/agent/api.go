@@ -56,11 +56,14 @@ var (
 	planReasoningEffort string
 )
 
-func currentReasoningEffort() string {
-	if planMode && planReasoningEffort != "" {
-		return planReasoningEffort
+// currentReasoningEffort applies the request-scoped plan policy to the
+// process-level effort configuration.
+func currentReasoningEffort(policy turnPolicy) string {
+	normal, plan := runtimeEfforts()
+	if policy.plan && plan != "" {
+		return plan
 	}
-	return reasoningEffort
+	return normal
 }
 
 // maxGenTokens caps a single generation (config "max_tokens", default 8192).
@@ -73,12 +76,6 @@ var maxGenTokens = 8192
 
 // statsTrace prints a per-request timing line (enabled in eval mode).
 var statsTrace bool
-
-// lastFinishReason is the finish_reason of the most recent request —
-// runTurn uses it to detect a cap-truncated deliberation (finish=length
-// with no tool calls) and nudge the model into acting instead of ending
-// the turn on words.
-var lastFinishReason string
 
 // ---------- Error classification ----------
 
@@ -184,8 +181,8 @@ var apiKey string
 // setAuth adds the Bearer header when an API key is configured. A no-op for
 // local servers, so unauthenticated endpoints see no new header.
 func setAuth(req *http.Request) {
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+	if key := runtimeAPIKey(); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
 	}
 }
 
@@ -216,25 +213,29 @@ var httpClient = &http.Client{
 // live via onToken as they arrive; tool-call fragments are accumulated and
 // returned assembled on the final Message. Cancelling ctx aborts the request
 // mid-stream — the server sees the disconnect and stops generating.
-func chat(ctx context.Context, baseURL, model string, messages []Message, onToken func(string)) (Message, error) {
+func chat(ctx context.Context, baseURL, model string, messages []Message, onToken func(string)) (Message, string, error) {
+	return chatWithCallbacks(ctx, baseURL, model, messages, onToken, streamCallbacks{}, turnPolicy{})
+}
+
+func chatWithCallbacks(ctx context.Context, baseURL, model string, messages []Message, onToken func(string), cb streamCallbacks, policy turnPolicy) (Message, string, error) {
 	req := ChatRequest{
 		Model:           model,
 		Messages:        wireMessages(messages),
-		Tools:           currentTools(),
+		Tools:           currentTools(policy),
 		Stream:          true,
 		MaxTokens:       maxGenTokens,
-		ReasoningEffort: currentReasoningEffort(),
+		ReasoningEffort: currentReasoningEffort(policy),
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
-		return Message{}, &ChatError{Kind: ErrKindEncode, Retryable: false, Err: err}
+		return Message{}, "", &ChatError{Kind: ErrKindEncode, Retryable: false, Err: err}
 	}
 	start := time.Now()
 	var firstByte time.Time
 	promptTok := estimateTokens(messages)
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return Message{}, &ChatError{Kind: ErrKindEncode, Retryable: false, Err: err}
+		return Message{}, "", &ChatError{Kind: ErrKindEncode, Retryable: false, Err: err}
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	setAuth(httpReq)
@@ -244,7 +245,7 @@ func chat(ctx context.Context, baseURL, model string, messages []Message, onToke
 		if errors.Is(err, context.DeadlineExceeded) {
 			kind = ErrKindTimeout
 		}
-		return Message{}, &ChatError{Kind: kind, Retryable: true, Err: err}
+		return Message{}, "", &ChatError{Kind: kind, Retryable: true, Err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -271,13 +272,11 @@ func chat(ctx context.Context, baseURL, model string, messages []Message, onToke
 		default:
 			ce.Kind, ce.Retryable = ErrKindClient, false
 		}
-		return Message{}, ce
+		return Message{}, "", ce
 	}
 
-	onFirstByte = func() { firstByte = time.Now() } // any delta, incl. reasoning
-	defer func() { onFirstByte = nil }()
-	msg, finish, think, err := parseSSE(resp.Body, onToken)
-	lastFinishReason = finish
+	cb.onFirstByte = func() { firstByte = time.Now() } // any delta, incl. reasoning
+	msg, finish, think, err := parseSSEWithCallbacks(resp.Body, onToken, cb)
 	// Record throughput even on error/interrupt — partial requests cost real
 	// time too. TTFB defaults to total when no byte ever arrived.
 	end := time.Now()
@@ -312,7 +311,7 @@ func chat(ctx context.Context, baseURL, model string, messages []Message, onToke
 		} else {
 			err = &ChatError{Kind: ErrKindStream, Retryable: true, Err: err}
 		}
-		return msg, err
+		return msg, finish, err
 	}
 	if finish == "length" {
 		emitLine("\n  (response truncated at the generation cap — reasoning models can spend the whole budget thinking; see max_tokens in config)")
@@ -324,7 +323,7 @@ func chat(ctx context.Context, baseURL, model string, messages []Message, onToke
 	if strings.TrimSpace(msg.Content) == "" && len(msg.ToolCalls) == 0 && think.chars > 0 {
 		msg.Content = "(model produced only internal reasoning; its final thoughts:)\n..." + think.tail
 	}
-	return msg, nil
+	return msg, finish, nil
 }
 
 func toolCallChars(m Message) int {
@@ -338,25 +337,19 @@ func toolCallChars(m Message) int {
 // parseSSE consumes an OpenAI-style server-sent-events stream, invoking
 // onToken for each content fragment and assembling tool-call deltas
 // (which arrive as indexed fragments) into complete ToolCalls.
-// onToolProgress, when set, receives the tool name and accumulated argument
-// size as a tool call streams in. Tool-call deltas never reach onToken, so
-// without this a model generating a huge (or runaway) call looks like a
-// silent, motionless spinner — an eval run burned 15 invisible minutes that
-// way before the request timeout killed it.
-var onToolProgress func(name string, chars int)
+// Instrumentation callbacks are supplied per request through
+// parseSSEWithCallbacks.
 
-// onReasoning, when set, receives accumulated reasoning size (chars) as the
-// model thinks. Reasoning tokens are generated compute like any other — a
-// captured SSE stream from gemma-4-12b showed 262 reasoning deltas to 143
-// content deltas, i.e. ~2/3 of all generation was invisible to every
-// counter, spinner, and transcript before this existed.
-var onReasoning func(chars int)
-
-// onFirstByte, when set, fires once on the first delta of ANY kind. TTFB
-// used to be stamped on the first CONTENT token — but agent turns are mostly
-// tool-call and reasoning deltas with zero content, so entire generations
-// were misattributed to "prompt processing" in /stats.
-var onFirstByte func()
+// streamCallbacks carries the per-request progress hooks for one SSE
+// parse. These callbacks used to be package globals assigned at request
+// start, so overlapping model calls could overwrite each other's spinner
+// and TTFB hooks. Passing them through the parse keeps each request's
+// instrumentation local to that request.
+type streamCallbacks struct {
+	onToolProgress func(name string, chars int)
+	onReasoning    func(chars int)
+	onFirstByte    func()
+}
 
 // reasoningStats carries what the model thought: total size, and the tail —
 // kept because reasoning models sometimes put their entire ANSWER in the
@@ -368,6 +361,10 @@ type reasoningStats struct {
 }
 
 func parseSSE(r io.Reader, onToken func(string)) (Message, string, reasoningStats, error) {
+	return parseSSEWithCallbacks(r, onToken, streamCallbacks{})
+}
+
+func parseSSEWithCallbacks(r io.Reader, onToken func(string), cb streamCallbacks) (Message, string, reasoningStats, error) {
 	msg := Message{Role: "assistant"}
 	var calls []ToolCall
 	var think reasoningStats
@@ -401,7 +398,7 @@ func parseSSE(r io.Reader, onToken func(string)) (Message, string, reasoningStat
 			return nil // tolerate isolated bad frames / unknown frames
 		}
 		malformed = 0
-		return applySSEChunk(&c, &msg, &calls, &think, &finish, &toolArgBytes, onToken)
+		return applySSEChunk(&c, &msg, &calls, &think, &finish, &toolArgBytes, onToken, &cb)
 	}
 
 	sc := bufio.NewScanner(r)
@@ -522,7 +519,7 @@ func mergeSSEName(dst, frag string) string {
 // applySSEChunk merges one decoded event into the response. Tool-call
 // indexes are validated before use: a negative index used to panic outside
 // the tool recovery boundary, and a large index grew the slice without bound.
-func applySSEChunk(c *sseChunk, msg *Message, calls *[]ToolCall, think *reasoningStats, finish *string, toolArgBytes *int, onToken func(string)) error {
+func applySSEChunk(c *sseChunk, msg *Message, calls *[]ToolCall, think *reasoningStats, finish *string, toolArgBytes *int, onToken func(string), cb *streamCallbacks) error {
 	if c.Error != nil {
 		return fmt.Errorf("%w: %s", errStreamModel, c.Error.Message)
 	}
@@ -533,9 +530,9 @@ func applySSEChunk(c *sseChunk, msg *Message, calls *[]ToolCall, think *reasonin
 	// not merge choices: their indexes belong to separate completions.
 	ch := c.Choices[0]
 	if ch.Delta.Content != "" || ch.Delta.ReasoningContent != "" || ch.Delta.Reasoning != "" || len(ch.Delta.ToolCalls) > 0 {
-		if onFirstByte != nil {
-			onFirstByte()
-			onFirstByte = nil // once per parse
+		if cb.onFirstByte != nil {
+			cb.onFirstByte()
+			cb.onFirstByte = nil // once per parse
 		}
 	}
 	if rc := ch.Delta.ReasoningContent + ch.Delta.Reasoning; rc != "" {
@@ -544,8 +541,8 @@ func applySSEChunk(c *sseChunk, msg *Message, calls *[]ToolCall, think *reasonin
 		if len(think.tail) > 400 {
 			think.tail = think.tail[len(think.tail)-400:]
 		}
-		if onReasoning != nil {
-			onReasoning(think.chars)
+		if cb.onReasoning != nil {
+			cb.onReasoning(think.chars)
 		}
 	}
 	if ch.Delta.Content != "" {
@@ -584,8 +581,8 @@ func applySSEChunk(c *sseChunk, msg *Message, calls *[]ToolCall, think *reasonin
 			}
 			tc.Function.Arguments += d.Function.Arguments
 		}
-		if onToolProgress != nil {
-			onToolProgress(tc.Function.Name, len(tc.Function.Arguments))
+		if cb.onToolProgress != nil {
+			cb.onToolProgress(tc.Function.Name, len(tc.Function.Arguments))
 		}
 	}
 	if ch.FinishReason != "" {

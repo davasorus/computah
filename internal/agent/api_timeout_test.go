@@ -42,7 +42,7 @@ func TestChatAllowsSlowStreamingResponse(t *testing.T) {
 		err error
 	}, 1)
 	go func() {
-		msg, err := chat(t.Context(), srv.URL, "test-model", []Message{{Role: "user", Content: "wait"}}, nil)
+		msg, _, err := chat(t.Context(), srv.URL, "test-model", []Message{{Role: "user", Content: "wait"}}, nil)
 		done <- struct {
 			msg Message
 			err error

@@ -541,7 +541,7 @@ func (st *SessionStore) generateTitle(messages []Message) {
 	}
 	ctx, cancel := context.WithTimeout(RuntimeContext(), 30*time.Second)
 	defer cancel()
-	reply, err := chat(ctx, curBaseURL, auxModelFor(), req, func(string) {})
+	reply, _, err := chat(ctx, runtimeBaseURL(), auxModelFor(), req, func(string) {})
 	if err != nil {
 		return
 	}
@@ -744,7 +744,7 @@ func Compact(baseURL, model string, messages []Message, st *SessionStore) []Mess
 		return messages
 	}
 	messages = append(messages, harnessUserMessage(promptCompactRequest()))
-	reply, intr, err := streamChat(baseURL, model, messages)
+	reply, _, intr, err := streamChat(baseURL, model, messages)
 	if intr {
 		emitLine("\n(compact interrupted — session unchanged)")
 		return messages[:len(messages)-1] // drop the summary request

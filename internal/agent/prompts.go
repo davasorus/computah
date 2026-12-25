@@ -223,7 +223,7 @@ func promptSessionState(modifiedFiles []string, todos []todoItem) string {
 // scrolled out of the distilled dialogue window.
 const promptSessionGoalPrefix = "[Session goal, from the start of this session] "
 
-// ---------- Checkpoint (checkpoint.go: handleCommit) ----------
+// ---------- Checkpoint (checkpoint.go: commitAndResetCheckpoints) ----------
 
 // promptCommitSystem is the system prompt for /commit's message generation.
 func promptCommitSystem() string {

@@ -34,9 +34,13 @@ func initGitRepo(t *testing.T) string {
 
 func TestCheckpointAndRewind(t *testing.T) {
 	dir := initGitRepo(t)
-	oldCPs, oldOff := checkpoints, checkpointsOff
-	checkpoints, checkpointsOff = nil, false
-	defer func() { checkpoints, checkpointsOff = oldCPs, oldOff }()
+	oldCPs, oldOff := checkpoints, runtimeCheckpointsOff()
+	checkpoints = nil
+	setRuntimeCheckpointsOff(false)
+	defer func() {
+		checkpoints = oldCPs
+		setRuntimeCheckpointsOff(oldOff)
+	}()
 
 	// Turn 1: user has uncommitted work; checkpoint must capture it.
 	os.WriteFile(filepath.Join(dir, "f.go"), []byte("user edit\n"), 0o644)
@@ -61,9 +65,13 @@ func TestCheckpointAndRewind(t *testing.T) {
 
 func TestCheckpointCleanTree(t *testing.T) {
 	dir := initGitRepo(t)
-	oldCPs, oldOff := checkpoints, checkpointsOff
-	checkpoints, checkpointsOff = nil, false
-	defer func() { checkpoints, checkpointsOff = oldCPs, oldOff }()
+	oldCPs, oldOff := checkpoints, runtimeCheckpointsOff()
+	checkpoints = nil
+	setRuntimeCheckpointsOff(false)
+	defer func() {
+		checkpoints = oldCPs
+		setRuntimeCheckpointsOff(oldOff)
+	}()
 
 	takeCheckpoint(dir, "clean start")
 	if len(checkpoints) != 1 || checkpoints[0].hash != "" {
@@ -156,37 +164,33 @@ func TestHookEnvValuesAreNotShellSubstituted(t *testing.T) {
 }
 func TestPlanModeBlocksMutations(t *testing.T) {
 	dir := t.TempDir()
-	planMode = true
-	defer func() { planMode = false }()
 	sb := &Sandbox{Root: dir}
-	out := sb.Execute("write_file", map[string]any{"path": "x.txt", "content": "nope"})
+	plan := turnPolicy{plan: true}
+	out := sb.execute("write_file", map[string]any{"path": "x.txt", "content": "nope"}, true, plan)
 	if !strings.HasPrefix(out, "ERROR") || !strings.Contains(out, "plan mode") {
 		t.Fatalf("plan mode must block writes: %q", out)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "x.txt")); err == nil {
 		t.Fatal("file must not exist")
 	}
-	if !strings.HasPrefix(sb.Execute("list_dir", map[string]any{"path": "."}), "") {
+	if !strings.HasPrefix(sb.execute("list_dir", map[string]any{"path": "."}, true, plan), "") {
 		t.Fatal("unreachable")
 	}
 	// Read-only tools still work.
-	if out := sb.Execute("tree", map[string]any{"path": "."}); strings.HasPrefix(out, "ERROR: plan mode") {
+	if out := sb.execute("tree", map[string]any{"path": "."}, true, plan); strings.HasPrefix(out, "ERROR: plan mode") {
 		t.Fatalf("read-only tool must work in plan mode: %q", out)
 	}
 }
 
 func TestCurrentToolsFiltersInPlanMode(t *testing.T) {
-	planMode = true
-	defer func() { planMode = false }()
-	for _, tl := range currentTools() {
+	for _, tl := range currentTools(turnPolicy{plan: true}) {
 		fn := tl["function"].(map[string]any)
 		name := fn["name"].(string)
 		if !readOnlyTools[name] {
 			t.Fatalf("plan mode advertised mutating tool %q", name)
 		}
 	}
-	planMode = false
-	if len(currentTools()) != len(tools) {
+	if len(currentTools(turnPolicy{})) != len(tools) {
 		t.Fatal("normal mode must advertise everything")
 	}
 }
@@ -328,9 +332,7 @@ func TestUpdateTodos(t *testing.T) {
 		t.Fatalf("state wrong: %+v", got)
 	}
 	// Works in plan mode (planning is its job).
-	planMode = true
-	defer func() { planMode = false }()
-	out = sb.Execute("update_todos", map[string]any{"todos": []any{map[string]any{"text": "step"}}})
+	out = sb.execute("update_todos", map[string]any{"todos": []any{map[string]any{"text": "step"}}}, true, turnPolicy{plan: true})
 	if strings.HasPrefix(out, "ERROR") {
 		t.Fatalf("must be allowed in plan mode: %q", out)
 	}
@@ -341,14 +343,18 @@ func TestUpdateTodos(t *testing.T) {
 }
 
 func TestAuxModelFallback(t *testing.T) {
-	oldAux, oldCur := auxModel, curModel
-	defer func() { auxModel, curModel = oldAux, oldCur }()
-	curModel = "big"
-	auxModel = ""
+	oldPlan, oldFast, oldAux := runtimeModelConfig()
+	oldCur := runtimeModel()
+	defer func() {
+		setRuntimeModelConfig(oldPlan, oldFast, oldAux)
+		setRuntimeModel(oldCur)
+	}()
+	setRuntimeModel("big")
+	setRuntimeModelConfig(oldPlan, oldFast, "")
 	if auxModelFor() != "big" {
 		t.Fatal("empty aux must fall back to main")
 	}
-	auxModel = "small"
+	setRuntimeModelConfig(oldPlan, oldFast, "small")
 	if auxModelFor() != "small" {
 		t.Fatal("aux must win when set")
 	}
@@ -559,9 +565,14 @@ func TestEvalPreflightDirtyTree(t *testing.T) {
 	evalPath := filepath.Join(dir, "e.json")
 	os.WriteFile(evalPath, []byte(`[{"name":"x","prompt":"p","check":"true"}]`), 0o644)
 	os.WriteFile(filepath.Join(dir, "f.go"), []byte("dirty\n"), 0o644) // uncommitted change
-	oldForce, oldVerify := forceEval, verifyCommand
-	forceEval, verifyCommand = false, "true"
-	defer func() { forceEval, verifyCommand = oldForce, oldVerify }()
+	oldForce := forceEval
+	oldVerify := runtimeVerifyCommand()
+	forceEval = false
+	setRuntimeVerifyCommand("true")
+	defer func() {
+		forceEval = oldForce
+		setRuntimeVerifyCommand(oldVerify)
+	}()
 	if code := runEval(dir, evalPath, 1); code != 1 {
 		t.Fatalf("dirty tree must refuse, got exit %d", code)
 	}
@@ -573,9 +584,14 @@ func TestEvalPreflightBrokenBaseline(t *testing.T) {
 	os.WriteFile(evalPath, []byte(`[{"name":"x","prompt":"p","check":"true"}]`), 0o644)
 	gitRun(dir, "add", "-A")
 	gitRun(dir, "commit", "-qm", "test: add eval file")
-	oldForce, oldVerify := forceEval, verifyCommand
-	forceEval, verifyCommand = false, "false" // baseline "build" always fails
-	defer func() { forceEval, verifyCommand = oldForce, oldVerify }()
+	oldForce := forceEval
+	oldVerify := runtimeVerifyCommand()
+	forceEval = false
+	setRuntimeVerifyCommand("false") // baseline "build" always fails
+	defer func() {
+		forceEval = oldForce
+		setRuntimeVerifyCommand(oldVerify)
+	}()
 	if code := runEval(dir, evalPath, 1); code != 1 {
 		t.Fatalf("broken baseline must refuse, got exit %d", code)
 	}
