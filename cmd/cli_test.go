@@ -37,7 +37,7 @@ func runCmdForTest(t *testing.T, cmd *cobra.Command, args ...string) (string, er
 	// Command flags are process-global and Cobra retains values between
 	// executions. Reset package-bound values so each test starts fresh.
 	mcpCommand, mcpArgs, mcpURL = "", nil, ""
-	mcpToken, mcpTokenEnvName = "", ""
+	mcpAuth, mcpToken, mcpTokenEnvName = "", "", ""
 	mcpPrefer, mcpHint, mcpNoPfx, mcpReplace = false, "", false, false
 	configInitForce = false
 	sessionsJSON, sessionsYes = false, false
@@ -136,6 +136,55 @@ func TestConfigInitForceBacksUpExistingConfig(t *testing.T) {
 	}
 	if string(backup) != string(original) {
 		t.Fatalf("backup = %q, want %q", backup, original)
+	}
+}
+
+func TestConfigAddMCPAuthModes(t *testing.T) {
+	home := setCmdHome(t)
+	out, err := runCmdForTest(t, configCmd, "add-mcp", "anon", "--url", "http://localhost:8088/mcp/", "--auth", "none")
+	if err != nil {
+		t.Fatalf("add-mcp none: %v\n%s", err, out)
+	}
+	cfg := readCmdConfig(t, home)
+	if got := cfg.MCPServers["anon"].EffectiveAuthMode(); got != "none" {
+		t.Fatalf("anon auth = %q", got)
+	}
+
+	t.Setenv("MCP_TEST_TOKEN", "secret")
+	out, err = runCmdForTest(t, configCmd, "add-mcp", "keyed", "--url", "https://example.test/mcp", "--auth", "api_key", "--token-env", "MCP_TEST_TOKEN")
+	if err != nil {
+		t.Fatalf("add-mcp api_key: %v\n%s", err, out)
+	}
+	cfg = readCmdConfig(t, home)
+	if got := cfg.MCPServers["keyed"].EffectiveAuthMode(); got != "api_key" {
+		t.Fatalf("keyed auth = %q", got)
+	}
+
+	out, err = runCmdForTest(t, configCmd, "add-mcp", "oauth", "--url", "https://example.test/mcp", "--auth", "oauth")
+	if err != nil {
+		t.Fatalf("add-mcp oauth: %v\n%s", err, out)
+	}
+	cfg = readCmdConfig(t, home)
+	if got := cfg.MCPServers["oauth"].EffectiveAuthMode(); got != "oauth" {
+		t.Fatalf("oauth auth = %q", got)
+	}
+
+	out, err = runCmdForTest(t, configCmd, "add-mcp", "bad", "--url", "https://example.test/mcp", "--auth", "basic")
+	if err == nil {
+		t.Fatalf("invalid auth mode should fail: %s", out)
+	}
+}
+
+func TestConfigAddMCPNoAuthDoesNotInheritToken(t *testing.T) {
+	home := setCmdHome(t)
+	writeCmdConfig(t, home, `{"mcp_servers":{"srv":{"url":"https://example.test/mcp","token":"old"}}}`)
+	out, err := runCmdForTest(t, configCmd, "add-mcp", "srv", "--url", "https://example.test/mcp", "--auth", "none")
+	if err != nil {
+		t.Fatalf("add-mcp auth none: %v\n%s", err, out)
+	}
+	srv := readCmdConfig(t, home).MCPServers["srv"]
+	if srv.Auth != "none" || srv.Token != "" || srv.TokenEnv != "" {
+		t.Fatalf("auth none inherited credentials: %+v", srv)
 	}
 }
 

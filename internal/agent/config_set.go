@@ -46,6 +46,9 @@ func MergeMCPServerConfig(existing MCPServerConfig, update MCPServerConfig, repl
 	merged.Command = update.Command
 	merged.Args = append([]string(nil), update.Args...)
 	merged.URL = update.URL
+	if update.Auth != "" {
+		merged.Auth = update.Auth
+	}
 	merged.Token = update.Token
 	merged.TokenEnv = update.TokenEnv
 	merged.Prefer = update.Prefer
@@ -63,8 +66,14 @@ func MergeMCPServerConfig(existing MCPServerConfig, update MCPServerConfig, repl
 		merged.Headers = existing.Headers
 	}
 	if update.Token == "" && update.TokenEnv == "" {
-		merged.Token = existing.Token
-		merged.TokenEnv = existing.TokenEnv
+		if merged.EffectiveAuthMode() == "none" || merged.EffectiveAuthMode() == "oauth" {
+			// An explicit non-api_key mode must not inherit old credentials.
+			merged.Token = ""
+			merged.TokenEnv = ""
+		} else {
+			merged.Token = existing.Token
+			merged.TokenEnv = existing.TokenEnv
+		}
 	}
 	return merged
 }
@@ -132,6 +141,21 @@ func parseConfigValue(t reflect.Type, value string) (reflect.Value, error) {
 }
 
 func validateConfig(cfg Config) error {
+	for name, server := range cfg.MCPServers {
+		if !validMCPAuthMode(server.Auth) {
+			return fmt.Errorf("mcp_servers.%s.auth must be api_key, oauth, or none", name)
+		}
+		switch server.EffectiveAuthMode() {
+		case "oauth":
+			if server.Token != "" || server.TokenEnv != "" {
+				return fmt.Errorf("mcp_servers.%s: auth oauth cannot be combined with token or token_env", name)
+			}
+		case "none":
+			if server.Token != "" || server.TokenEnv != "" {
+				return fmt.Errorf("mcp_servers.%s: auth none cannot be combined with token or token_env", name)
+			}
+		}
+	}
 	if cfg.CompactTokens < 0 {
 		return fmt.Errorf("compact_tokens must be at least 0")
 	}

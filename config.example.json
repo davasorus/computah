@@ -60,6 +60,7 @@
     },
     "engram": {
       "url": "http://localhost:8088/mcp/",
+      "auth": "none",
       "no_prefix": true,
       "prefer": true,
       "prefer_hint": "Use engram for durable memory: recall past decisions, runbooks, and context, and record significant conclusions.",
@@ -68,10 +69,17 @@
     },
     "remote-example": {
       "url": "https://mcp.example.com/sse",
+      "auth": "api_key",
       "token": "your-token",
       "headers": { "X-Extra": "value" },
       "insecure": false,
       "no_prefix": false
+    },
+    "atlassian": {
+      "url": "https://mcp.atlassian.com/v2/mcp",
+      "auth": "oauth",
+      "read_only": false,
+      "auto_approve": false
     }
   }
 }

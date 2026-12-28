@@ -84,7 +84,7 @@ var doctorCmd = &cobra.Command{
 		}
 		sort.Strings(names)
 		for _, name := range names {
-			ok, detail := doctorMCPServer(cfg.MCPServers[name])
+			ok, detail := doctorMCPServer(name, cfg.MCPServers[name])
 			checks = append(checks, doctorCheck{Name: "mcp: " + name, OK: ok, Detail: detail})
 		}
 
@@ -162,12 +162,23 @@ func doctorToolCheckIn(dir, name, command string, args ...string) doctorCheck {
 	return doctorCheck{Name: name, OK: true, Detail: path}
 }
 
-func doctorMCPServer(cfg agent.MCPServerConfig) (bool, string) {
+func doctorMCPServer(name string, cfg agent.MCPServerConfig) (bool, string) {
 	if cfg.URL != "" {
-		if cfg.TokenEnv != "" && os.Getenv(cfg.TokenEnv) == "" {
-			return false, "environment variable " + cfg.TokenEnv + " is not set"
+		switch cfg.EffectiveAuthMode() {
+		case "none":
+			return true, cfg.URL + " (no authentication)"
+		case "api_key":
+			if cfg.TokenEnv != "" && os.Getenv(cfg.TokenEnv) == "" {
+				return false, "environment variable " + cfg.TokenEnv + " is not set"
+			}
+			return true, cfg.URL + " (API key)"
+		default:
+			status := agent.MCPOAuthStatusFor(name, cfg)
+			if status.NeedsLogin {
+				return false, status.Detail + "; run `computah mcp login " + name + "`"
+			}
+			return true, cfg.URL + " (" + status.Detail + ")"
 		}
-		return true, cfg.URL
 	}
 	if cfg.Command == "" {
 		return false, "neither command nor url is set"

@@ -80,8 +80,13 @@ computah config set <key> <value>    # set a scalar (types inferred: 16384, true
 
 # MCP servers
 computah config add-mcp <name> --command <exe> --arg <a> --arg <b> [--prefer] [--prefer-hint "..."]
-computah config add-mcp <name> --url <url> --token <tok>
+computah config add-mcp <name> --url <url> --auth api_key --token-env MCP_TOKEN
+computah config add-mcp <name> --url <url> --auth oauth
+computah config add-mcp <name> --url <url> --auth none
 computah config remove-mcp <name>
+computah mcp login <name>        # OAuth browser sign-in for a URL server
+computah mcp status              # local OAuth credential state
+computah mcp logout <name>       # delete saved OAuth credentials
 
 # Hooks
 computah config set-hook <post_edit|pre_command|post_turn> "<command>"
@@ -177,9 +182,29 @@ describe *how* it should use a non-notes server.
 }
 ```
 
-Per-server keys: `command`/`args`/`env` (stdio) or `url`/`token`/`headers`/`insecure`
+Per-server keys: `command`/`args`/`env` (stdio) or `url`/`auth`/`token`/`headers`/`insecure`
 (HTTP); `no_prefix` registers tools under their own names; `prefer` / `prefer_hint`
 control system-prompt steering. Tool annotations from the server are not trusted.
+
+HTTP `auth` supports three modes:
+
+- `api_key`: sends a configured bearer token or API-key headers.
+- `oauth`: uses an OAuth 2.1 browser login.
+- `none`: sends no authentication. Use this for local or public servers.
+
+For API-key servers, set `auth` to `api_key` and use `token` or `token_env`.
+For servers that use a different API-key header, set that header in `headers`.
+For OAuth-protected HTTP servers, set `auth` to `oauth` and omit `token`,
+`token_env`, and `Authorization` headers. Run `computah mcp login <name>` to sign
+in with the browser. The command uses an OAuth 2.1 authorization-code flow with
+PKCE and a loopback callback. It verifies the connection with `tools/list` before
+it saves credentials in `~/.agent/mcp-oauth/`. Agent startup refreshes saved tokens
+but never opens a browser. Use `computah mcp status` to see local credential state
+and `computah mcp logout <name>` to delete it. `remove-mcp` deletes the saved
+credential with the server entry.
+
+For compatibility, an omitted `auth` field keeps the old behavior: a token or
+`token_env` selects `api_key`; otherwise the server uses OAuth.
 
 MCP tools require approval by default. Use `read_only_tools` for tools that are
 safe in plan mode. They still require approval unless you also add them to
@@ -212,6 +237,7 @@ to enable. Run engram (see its repo), then add it to `mcp_servers` in
 "mcp_servers": {
   "engram": {
     "url": "http://localhost:8088/mcp/",
+    "auth": "none",
     "no_prefix": true,
     "prefer": true,
     "prefer_hint": "Use engram for durable memory: recall past decisions, runbooks, and context, and record significant conclusions."
@@ -223,7 +249,7 @@ Or via the CLI:
 
 ```bash
 computah config add-mcp engram --url http://localhost:8088/mcp/ \
-  --prefer --prefer-hint "Use engram for durable memory."
+  --auth none --prefer --prefer-hint "Use engram for durable memory."
 ```
 
 engram exposes `mem_search`, `mem_read`, `mem_write`, `mem_patch`, `mem_links`,

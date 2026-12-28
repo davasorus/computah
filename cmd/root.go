@@ -91,7 +91,7 @@ func init() {
 	_ = viper.BindPFlag("model", rootCmd.PersistentFlags().Lookup("model"))
 	_ = viper.BindPFlag("dash-token", rootCmd.PersistentFlags().Lookup("dash-token"))
 
-	rootCmd.AddCommand(runCmd, execCmd, evalCmd, dashboardCmd, versionCmd, configCmd, trustToolsCmd, sessionsCmd, doctorCmd)
+	rootCmd.AddCommand(runCmd, execCmd, evalCmd, dashboardCmd, versionCmd, configCmd, trustToolsCmd, sessionsCmd, doctorCmd, mcpCmd)
 }
 
 // initConfig wires Viper: it reads an optional config file and COMPUTAH_* env

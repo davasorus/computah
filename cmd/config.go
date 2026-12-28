@@ -262,6 +262,7 @@ var (
 	mcpCommand      string
 	mcpArgs         []string
 	mcpURL          string
+	mcpAuth         string
 	mcpToken        string
 	mcpTokenEnvName string
 	mcpPrefer       bool
@@ -274,10 +275,12 @@ var configAddMCPCmd = &cobra.Command{
 	Use:   "add-mcp <name>",
 	Short: "Add or replace an MCP server",
 	Long: "Add an MCP tool server. Use --command/--arg for a stdio server or\n" +
-		"--url/--token or --url/--token-env for an HTTP server.\n\n" +
+		"--url with --auth for an HTTP server.\n\n" +
+		"Auth modes: api_key (bearer token or custom headers), oauth (browser sign-in), none.\n\n" +
 		"  computah config add-mcp sandbox --command sandbox --arg mcp --arg -image --arg python:3-alpine --prefer \\\n" +
 		"    --prefer-hint \"Run untrusted code here, not run_command.\"\n\n" +
-		"  computah config add-mcp remote --url https://mcp.example.com/sse --token-env MCP_TOKEN",
+		"  computah config add-mcp remote --url https://mcp.example.com/sse --auth api_key --token-env MCP_TOKEN\n\n" +
+		"  computah config add-mcp engram --url http://localhost:8088/mcp/ --auth none",
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
@@ -289,6 +292,17 @@ var configAddMCPCmd = &cobra.Command{
 		}
 		if mcpToken != "" && mcpTokenEnvName != "" {
 			return fmt.Errorf("--token and --token-env are mutually exclusive")
+		}
+		switch mcpAuth {
+		case "", "api_key", "oauth", "none":
+		default:
+			return fmt.Errorf("--auth must be api_key, oauth, or none")
+		}
+		if mcpAuth == "none" && (mcpToken != "" || mcpTokenEnvName != "") {
+			return fmt.Errorf("--auth none cannot be combined with --token or --token-env")
+		}
+		if mcpAuth == "oauth" && (mcpToken != "" || mcpTokenEnvName != "") {
+			return fmt.Errorf("--auth oauth cannot be combined with --token or --token-env")
 		}
 		if mcpTokenEnvName != "" && os.Getenv(mcpTokenEnvName) == "" {
 			return fmt.Errorf("environment variable %q is not set", mcpTokenEnvName)
@@ -304,6 +318,7 @@ var configAddMCPCmd = &cobra.Command{
 			Command:    mcpCommand,
 			Args:       mcpArgs,
 			URL:        mcpURL,
+			Auth:       mcpAuth,
 			Token:      mcpToken,
 			TokenEnv:   mcpTokenEnvName,
 			Prefer:     mcpPrefer,
@@ -315,7 +330,14 @@ var configAddMCPCmd = &cobra.Command{
 			// Keep flag-controlled fields when the caller did not specify them.
 			// Transport-specific credentials are kept as a pair so a switch from
 			// token-env to a literal token cannot leave stale auth behind.
-			if !cmd.Flags().Changed("token") && !cmd.Flags().Changed("token-env") {
+			if !cmd.Flags().Changed("auth") {
+				srv.Auth = existing.Auth
+			}
+			if srv.Auth == "none" || srv.Auth == "oauth" {
+				// Explicit non-api_key modes must not inherit credentials.
+				srv.Token = ""
+				srv.TokenEnv = ""
+			} else if !cmd.Flags().Changed("token") && !cmd.Flags().Changed("token-env") {
 				srv.Token = existing.Token
 				srv.TokenEnv = existing.TokenEnv
 			}
@@ -365,6 +387,13 @@ var configRemoveMCPCmd = &cobra.Command{
 		}
 		if err := writeConfigOut(cmd, "removed MCP server %q\n", name); err != nil {
 			return err
+		}
+		if removed, err := agent.RemoveMCPOAuthCredentials(name); err != nil {
+			return fmt.Errorf("remove saved OAuth credentials: %w", err)
+		} else if removed {
+			if err := writeConfigOut(cmd, "removed saved OAuth credentials for %q\n", name); err != nil {
+				return err
+			}
 		}
 		return configBackupNotice(cmd, backup)
 	},
@@ -439,6 +468,7 @@ func init() {
 	configAddMCPCmd.Flags().StringVar(&mcpCommand, "command", "", "stdio: executable to run")
 	configAddMCPCmd.Flags().StringArrayVar(&mcpArgs, "arg", nil, "stdio: an argument (repeatable)")
 	configAddMCPCmd.Flags().StringVar(&mcpURL, "url", "", "http: server URL")
+	configAddMCPCmd.Flags().StringVar(&mcpAuth, "auth", "", "http: auth mode (api_key, oauth, none)")
 	configAddMCPCmd.Flags().StringVar(&mcpToken, "token", "", "http: bearer token")
 	configAddMCPCmd.Flags().StringVar(&mcpTokenEnvName, "token-env", "", "http: environment variable that supplies the bearer token")
 	configAddMCPCmd.Flags().BoolVar(&mcpPrefer, "prefer", false, "steer the model toward this server")
