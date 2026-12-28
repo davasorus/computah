@@ -336,16 +336,24 @@ func RedactedConfig(cfg Config) Config {
 		cfg.APIKey = "[redacted]"
 	}
 	if cfg.MCPServers != nil {
-		cfg.MCPServers = make(map[string]MCPServerConfig, len(cfg.MCPServers))
-	}
-	for name, server := range cfg.MCPServers {
-		if server.Token != "" {
-			server.Token = "[redacted]"
+		servers := make(map[string]MCPServerConfig, len(cfg.MCPServers))
+		for name, server := range cfg.MCPServers {
+			if server.Token != "" {
+				server.Token = "[redacted]"
+			}
+			if server.TokenEnv != "" {
+				server.TokenEnv = "[redacted]"
+			}
+			if len(server.Headers) > 0 {
+				headers := make(map[string]string, len(server.Headers))
+				for key := range server.Headers {
+					headers[key] = "[redacted]"
+				}
+				server.Headers = headers
+			}
+			servers[name] = server
 		}
-		if server.TokenEnv != "" {
-			server.TokenEnv = "[redacted]"
-		}
-		cfg.MCPServers[name] = server
+		cfg.MCPServers = servers
 	}
 	return cfg
 }

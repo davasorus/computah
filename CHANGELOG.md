@@ -11,6 +11,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Added
 - CI gates for `go mod tidy -diff`, shuffled race tests, per-package coverage
   floors, and job timeouts.
+- OAuth 2.1 browser login for HTTP MCP servers. `computah mcp login <name>`
+  uses PKCE and a loopback callback, and stores refreshable credentials under
+  `~/.agent/mcp-oauth/`. `mcp status`, `mcp logout`, and `doctor` expose local
+  credential state without token material.
+- Explicit HTTP MCP authentication modes: `api_key`, `oauth`, and `none`.
+  Existing token configurations retain their behavior when `auth` is omitted.
 - Release verification that requires CI and CodeQL success on the exact
   release commit before the manual approval gate.
 - Release proposals report the bump type, the commits that caused it, and an

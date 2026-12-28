@@ -56,7 +56,11 @@ type MCPServerConfig struct {
 	Args    []string          `json:"args,omitempty"`
 	Env     map[string]string `json:"env,omitempty"` // extra environment for the child (e.g. SEARXNG_URL, API keys)
 	// HTTP (Streamable HTTP) transport: a URL instead of a command.
-	URL      string            `json:"url,omitempty"`
+	URL string `json:"url,omitempty"`
+	// Auth selects the HTTP authentication mode: "api_key", "oauth", or
+	// "none". Empty preserves the legacy auto-detection: a token or
+	// token_env means api_key; otherwise oauth is attempted.
+	Auth     string            `json:"auth,omitempty"`
 	Token    string            `json:"token,omitempty"`
 	TokenEnv string            `json:"token_env,omitempty"` // environment variable that supplies the bearer token
 	Headers  map[string]string `json:"headers,omitempty"`
@@ -293,7 +297,11 @@ func startMCPServers(cfgs map[string]MCPServerConfig) func() {
 		count, err := srv.connect()
 		initialConnected := err == nil
 		if err != nil {
-			emitLine(fmt.Sprintf("mcp: %s: %v (continuing; reconnect enabled)", name, err))
+			if isMCPOAuthActionRequired(err) {
+				emitLine(fmt.Sprintf("mcp: %s: %v", name, err))
+			} else {
+				emitLine(fmt.Sprintf("mcp: %s: %v (continuing; reconnect enabled)", name, err))
+			}
 		} else {
 			connected++
 			srv.announceConnected(count)
@@ -400,6 +408,23 @@ func (s *mcpServer) supervise(initialConnected bool) {
 		}
 		count, err := s.connect()
 		if err != nil {
+			if isMCPOAuthActionRequired(err) {
+				// Never launch a browser or spend retries on an authentication
+				// failure. The user signs in with a separate command; a later
+				// tool call can wake the supervisor to reload the credentials.
+				s.emitf("mcp: %s: %v", s.name, err)
+				attempt = 0
+				select {
+				case <-s.stopCh:
+					return
+				case <-s.wakeCh:
+					if s.isStopping() {
+						return
+					}
+					s.clearReconnectRequest()
+					continue
+				}
+			}
 			s.emitf("mcp: %s: %v (retry %d/%d)", s.name, err, attempt, mcpReconnectMaxTries)
 			continue
 		}
@@ -604,6 +629,37 @@ func MCPBearerToken(cfg MCPServerConfig) (string, error) {
 	return token, nil
 }
 
+// EffectiveAuthMode resolves the configured HTTP authentication mode.
+// Explicit auth values are api_key, oauth, and none. An empty value keeps
+// legacy behavior: token or token_env selects api_key; otherwise OAuth is
+// attempted for URL servers.
+func (c MCPServerConfig) EffectiveAuthMode() string {
+	switch normalizeMCPAuthMode(c.Auth) {
+	case "api_key":
+		return "api_key"
+	case "oauth":
+		return "oauth"
+	case "none":
+		return "none"
+	}
+	if c.Token != "" || c.TokenEnv != "" {
+		return "api_key"
+	}
+	return "oauth"
+}
+
+func normalizeMCPAuthMode(mode string) string {
+	return strings.ToLower(strings.TrimSpace(mode))
+}
+
+func validMCPAuthMode(mode string) bool {
+	switch normalizeMCPAuthMode(mode) {
+	case "", "api_key", "oauth", "none":
+		return true
+	}
+	return false
+}
+
 func (s *mcpServer) mcpTransport(processCtx context.Context) (mcp.Transport, *exec.Cmd, error) {
 	cfg := s.configSnapshot()
 	switch {
@@ -612,12 +668,25 @@ func (s *mcpServer) mcpTransport(processCtx context.Context) (mcp.Transport, *ex
 		for k, v := range cfg.Headers {
 			headers[k] = v
 		}
-		token, err := MCPBearerToken(cfg)
-		if err != nil {
-			return nil, nil, err
-		}
-		if token != "" {
-			headers["Authorization"] = "Bearer " + token
+		if cfg.EffectiveAuthMode() == "api_key" {
+			token, err := MCPBearerToken(cfg)
+			if err != nil {
+				return nil, nil, err
+			}
+			if token != "" {
+				headers["Authorization"] = "Bearer " + token
+			}
+		} else {
+			// An explicit non-api_key mode must never send credentials from
+			// an inherited token, token_env, or Authorization header.
+			delete(headers, "Authorization")
+			if cfg.EffectiveAuthMode() == "none" {
+				for key := range headers {
+					if strings.EqualFold(key, "Authorization") || strings.EqualFold(key, "X-API-Key") {
+						delete(headers, key)
+					}
+				}
+			}
 		}
 		base := http.DefaultTransport.(*http.Transport).Clone()
 		if cfg.Insecure {
@@ -626,6 +695,10 @@ func (s *mcpServer) mcpTransport(processCtx context.Context) (mcp.Transport, *ex
 		httpClient := &http.Client{
 			Timeout:   mcpCallTimeout + 30*time.Second, // room for long SSE streams
 			Transport: &originBoundTransport{base: base, headers: headers, origin: cfg.URL},
+		}
+		oauthHandler, err := oauthHandlerForServer(s.name, cfg)
+		if err != nil {
+			return nil, nil, err
 		}
 		return &mcp.StreamableClientTransport{
 			Endpoint:   strings.TrimRight(cfg.URL, "/"),
@@ -637,6 +710,7 @@ func (s *mcpServer) mcpTransport(processCtx context.Context) (mcp.Transport, *ex
 			// messages, so disable it.
 			DisableStandaloneSSE: true,
 			MaxRetries:           mcpStreamMaxRetries,
+			OAuthHandler:         oauthHandler,
 		}, nil, nil
 	case cfg.Command != "":
 		// CommandTransport does not set cmd.Cancel. Build the command with
