@@ -138,7 +138,7 @@ func MCPLogin(name string, serverCfg MCPServerConfig, opts MCPLoginOptions) erro
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	tools, err := session.ListTools(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("tools/list: %w", err)
@@ -149,7 +149,7 @@ func MCPLogin(name string, serverCfg MCPServerConfig, opts MCPLoginOptions) erro
 	if err := saveMCPOAuthCredential(name, pendingCred); err != nil {
 		return fmt.Errorf("save OAuth credential: %w", err)
 	}
-	fmt.Fprintf(opts.Out, "mcp: %s OAuth sign-in complete — %d tool(s) available\n", name, len(tools.Tools))
+	_, _ = fmt.Fprintf(opts.Out, "mcp: %s OAuth sign-in complete — %d tool(s) available\n", name, len(tools.Tools))
 	return nil
 }
 
@@ -261,7 +261,7 @@ func (h *runtimeOAuthHandler) TokenSource(ctx context.Context) (oauth2.TokenSour
 
 func (h *runtimeOAuthHandler) Authorize(ctx context.Context, req *http.Request, resp *http.Response) error {
 	if resp != nil && resp.Body != nil {
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		_, _ = io.Copy(io.Discard, resp.Body)
 	}
 	return fmt.Errorf("%w; run `computah mcp login %s`", errMCPOAuthLoginRequired, h.name)
@@ -456,11 +456,11 @@ func (c *oauthCallback) send(res callbackResult) {
 }
 
 func (c *oauthCallback) fetch(ctx context.Context, authURL string, opts MCPLoginOptions) (*auth.AuthorizationResult, error) {
-	fmt.Fprintln(opts.Out, "Open this URL to authorize computah:")
-	fmt.Fprintln(opts.Out, authURL)
-	fmt.Fprintln(opts.Out, "Waiting for the browser callback. If the callback cannot connect, paste the full redirected URL here.")
+	_, _ = fmt.Fprintln(opts.Out, "Open this URL to authorize computah:")
+	_, _ = fmt.Fprintln(opts.Out, authURL)
+	_, _ = fmt.Fprintln(opts.Out, "Waiting for the browser callback. If the callback cannot connect, paste the full redirected URL here.")
 	if err := opts.OpenURL(authURL); err != nil {
-		fmt.Fprintf(opts.Out, "Could not open a browser automatically: %v\n", err)
+		_, _ = fmt.Fprintf(opts.Out, "Could not open a browser automatically: %v\n", err)
 	}
 
 	paste := make(chan callbackResult, 1)
