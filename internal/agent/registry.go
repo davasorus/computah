@@ -133,29 +133,6 @@ func (r *toolRegistry) register(ts ...Tool) {
 	r.buildSchemasLocked()
 }
 
-func (r *toolRegistry) unregister(names ...string) {
-	if r == nil || r.legacy {
-		unregisterTools(names...)
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	drop := map[string]bool{}
-	for _, n := range names {
-		drop[n] = true
-		delete(r.byName, n)
-		delete(r.readOnly, n)
-	}
-	kept := r.tools[:0]
-	for _, t := range r.tools {
-		if !drop[t.Name] {
-			kept = append(kept, t)
-		}
-	}
-	r.tools = kept
-	r.buildSchemasLocked()
-}
-
 func (r *toolRegistry) lookup(name string) (Tool, bool) {
 	if r == nil || r.legacy {
 		return lookupRegisteredTool(name)
@@ -287,23 +264,4 @@ func (r *toolRegistry) buildSchemasLocked() {
 		}
 		r.schemas = append(r.schemas, toolDef(t.Name, t.Desc, t.Props, t.Required))
 	}
-}
-
-// reset replaces all registry state, matching the old resetToolRegistry
-// behavior used by tests.
-func (r *toolRegistry) reset() {
-	if r == nil || r.legacy {
-		registryMu.Lock()
-		registry, toolByName = nil, map[string]Tool{}
-		tools = nil
-		readOnlyTools = map[string]bool{}
-		registryMu.Unlock()
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.tools = nil
-	r.byName = map[string]Tool{}
-	r.schemas = nil
-	r.readOnly = map[string]bool{}
 }

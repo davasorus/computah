@@ -217,11 +217,6 @@ func runTurnContextWithSession(ctx context.Context, rt *Runtime, session *Sessio
 	return out
 }
 
-func runTurnContext(ctx context.Context, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) []Message {
-	out, _ := runTurnContextResultWithPolicy(ctx, baseURL, model, sb, st, messages, turnPolicy{})
-	return out
-}
-
 func runTurnResult(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) ([]Message, error) {
 	return runTurnResultWithPolicy(baseURL, model, sb, st, messages, turnPolicy{})
 }
@@ -257,10 +252,6 @@ func runTurnContextResultWithPolicySession(ctx context.Context, rt *Runtime, ses
 		return append(canonical, out[base:]...), err
 	}
 	return runTurnContextLoopSession(ctx, rt, session, baseURL, model, sb, st, messages, policy)
-}
-
-func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, policy turnPolicy) ([]Message, error) {
-	return runTurnContextLoopSession(ctx, RuntimeFromContext(ctx), SessionFromContext(ctx), baseURL, model, sb, st, messages, policy)
 }
 
 func runTurnContextLoopSession(ctx context.Context, rt *Runtime, session *Session, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, policy turnPolicy) ([]Message, error) {
@@ -624,16 +615,12 @@ func legacyCurrentTools(policy turnPolicy) []map[string]any {
 	return ro
 }
 
-// runPlanContextTurnResult explores read-only, produces a plan, and on approval
+// runPlanContextTurnResultSession explores read-only, produces a plan, and on approval
 // executes it as a normal turn (verify loop applies via the caller's flow).
 // The approval question goes through the active frontend; it must never read
 // terminal input directly while the TUI or web frontend owns the session.
 // The plan exploration and approved execution use separate models because
 // planning may route to a stronger model.
-func runPlanContextTurnResult(ctx context.Context, baseURL, planModelName, execModelName string, sb *Sandbox, st *SessionStore, messages []Message, task string) ([]Message, error) {
-	return runPlanContextTurnResultSession(ctx, RuntimeFromContext(ctx), SessionFromContext(ctx), baseURL, planModelName, execModelName, sb, st, messages, task)
-}
-
 func runPlanContextTurnResultSession(ctx context.Context, rt *Runtime, session *Session, baseURL, planModelName, execModelName string, sb *Sandbox, st *SessionStore, messages []Message, task string) ([]Message, error) {
 	messages = append(messages, userMessage(promptPlanModeTask(task)))
 	messages, err := runTurnContextResultWithPolicySession(ctx, rt, session, baseURL, planModelName, sb, st, messages, turnPolicy{plan: true})
@@ -661,12 +648,8 @@ func runPlanContextTurnResultSession(ctx context.Context, rt *Runtime, session *
 	}
 }
 
-// askPlanApproval uses the active frontend's approval channel. TUI and
+// askPlanApprovalForRuntime uses the active frontend's approval channel. TUI and
 // headless only offer execute/deny; the terminal keeps the edit option.
-func askPlanApproval() (string, bool) {
-	return askPlanApprovalForRuntime(DefaultRuntime())
-}
-
 func askPlanApprovalForRuntime(rt *Runtime) (string, bool) {
 	mode := rt.Approvals().modeForRequest()
 	if mode == approvalTerminal {
@@ -682,10 +665,6 @@ func askPlanApprovalForRuntime(rt *Runtime) (string, bool) {
 	default:
 		return "n", true
 	}
-}
-
-func askPlanEdit() (string, bool) {
-	return askPlanEditForRuntime(DefaultRuntime())
 }
 
 func askPlanEditForRuntime(rt *Runtime) (string, bool) {
@@ -716,10 +695,6 @@ func runVerifyLoopResult(baseURL, model string, sb *Sandbox, st *SessionStore, m
 	return runVerifyLoopWithRunner(RuntimeContext(), baseURL, model, sb, st, messages, modifiedBefore, func(msgs []Message) []Message {
 		return runTurn(baseURL, model, sb, st, msgs)
 	})
-}
-
-func runVerifyContextLoopResult(ctx context.Context, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, modifiedBefore int) ([]Message, error) {
-	return runVerifyContextLoopResultSession(ctx, RuntimeFromContext(ctx), SessionFromContext(ctx), baseURL, model, sb, st, messages, modifiedBefore)
 }
 
 func runVerifyContextLoopResultSession(ctx context.Context, rt *Runtime, session *Session, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, modifiedBefore int) ([]Message, error) {

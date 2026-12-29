@@ -926,16 +926,8 @@ func (s *Sandbox) toolUpdateTodos(a toolArgs) string {
 	return fmt.Sprintf("OK: checklist updated — %d/%d done", done, len(items))
 }
 
-func renderTodos() {
-	emitLine(renderTodoLines())
-}
-
 func renderTodosForSession(s *Session) {
 	emitLine(renderTodoLinesForSession(s))
-}
-
-func renderTodoLines() string {
-	return renderTodoLinesForSession(compatSession)
 }
 
 func renderTodoLinesForSession(s *Session) string {

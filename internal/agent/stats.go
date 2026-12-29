@@ -61,13 +61,6 @@ func priceForRuntime(rt *Runtime) (in, out float64) {
 	return rt.Pricing()
 }
 
-func (s *statsRecorder) sessionCostUSDFor(rt *Runtime) float64 {
-	in, out := priceForRuntime(rt)
-	input := float64(s.promptTk) / 1e6 * in
-	output := float64(s.genTk+s.thinkTk) / 1e6 * out
-	return input + output
-}
-
 // priceInPerM / priceOutPerM are USD per 1,000,000 tokens for input (prompt)
 // and output (generated + reasoning), set from config at startup. Both zero
 // for local/free servers, which suppresses the cost line entirely — so the

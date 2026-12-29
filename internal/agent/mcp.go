@@ -149,12 +149,8 @@ func preferSteering() string {
 	return s
 }
 
-// snapshotBuiltinTools records non-MCP tool names so no_prefix registration
+// snapshotBuiltinToolsForRuntime records non-MCP tool names so no_prefix registration
 // can avoid clobbering a built-in.
-func snapshotBuiltinTools() {
-	snapshotBuiltinToolsForRuntime(DefaultRuntime())
-}
-
 func snapshotBuiltinToolsForRuntime(rt *Runtime) {
 	names := map[string]bool{}
 	for _, t := range rt.ToolRegistry().snapshot() {
@@ -163,10 +159,6 @@ func snapshotBuiltinToolsForRuntime(rt *Runtime) {
 	rt.builtinMu.Lock()
 	rt.builtinToolNames = names
 	rt.builtinMu.Unlock()
-}
-
-func isBuiltinToolName(name string) bool {
-	return isBuiltinToolNameForRuntime(DefaultRuntime(), name)
 }
 
 func isBuiltinToolNameForRuntime(rt *Runtime, name string) bool {
@@ -293,15 +285,6 @@ func mcpToolPolicy(cfg MCPServerConfig, remoteName, localName string) (bool, boo
 	readOnly := cfg.ReadOnly || toolNameListed(cfg.ReadOnlyTools, remoteName, localName)
 	autoApprove := cfg.AutoApprove || toolNameListed(cfg.AutoApproveTools, remoteName, localName)
 	return true, readOnly, autoApprove
-}
-
-// startMCPServers connects every configured server, registers its tools, and
-// returns a shutdown func. Initial connections are synchronous so MCP tools
-// exist before command tools are loaded (the shadow check must see them).
-// After the initial pass, each server is supervised independently: a failed
-// connection, process exit, or lost session triggers bounded reconnects.
-func startMCPServers(cfgs map[string]MCPServerConfig) func() {
-	return startMCPServersForRuntime(DefaultRuntime(), cfgs)
 }
 
 // startMCPServersForRuntime binds MCP tools and approvals to one Runtime.

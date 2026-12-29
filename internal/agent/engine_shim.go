@@ -5,8 +5,6 @@ package agent
 // sites working unchanged during the split.
 
 var runTurn = RunTurn
-var runVerifyLoop = RunVerifyLoop
 var runInfoCommand = RunInfoCommand
 var execShell = ExecShell
-var setApprovalMode = SetApprovalMode
 var tail = Tail
