@@ -848,6 +848,7 @@ func setTodos(items []todoItem) {
 	todosState.Lock()
 	todosState.items = append([]todoItem(nil), items...)
 	todosState.Unlock()
+	core.EmitState(CurrentDashboardState())
 }
 
 func currentTodos() []todoItem {
@@ -1156,9 +1157,7 @@ func (s *Sandbox) toolWriteFile(a toolArgs) string {
 	if overwrote {
 		emitLineC(cYellow, fmt.Sprintf("  ✏ OVERWROTE %s (%d bytes, backup at %s)", path, len(content), s.backupDestination(path)))
 		hunks := diffLines(string(prevData), content)
-		if d := renderDiff(hunks, useColor, 24); d != "" {
-			emitDiff(strings.TrimRight(d, "\n"))
-		}
+		emitDiffPair(hunks, useColor, 24)
 		if d := renderDiff(hunks, false, 40); d != "" {
 			overwriteDiff = "\nDiff vs the previous content:\n" + tail(d, 2048)
 		}
@@ -1232,9 +1231,7 @@ func (s *Sandbox) toolEditFile(a toolArgs) string {
 	}
 	emitLineC(cYellow, fmt.Sprintf("  ✏ EDITED %s (%d replacement(s), backup at %s)%s", path, count, s.backupDestination(path), fuzzyNote))
 	hunks := diffLines(content, updated)
-	if d := renderDiff(hunks, useColor, 24); d != "" {
-		emitDiff(strings.TrimRight(d, "\n"))
-	}
+	emitDiffPair(hunks, useColor, 24)
 	result := fmt.Sprintf("OK: replaced %d occurrence(s) in %s%s", count, rel, fuzzyNote)
 	// The model gets the diff too: "OK" tells it nothing about whether the
 	// edit landed where it thought — the hunks do.

@@ -122,16 +122,19 @@ func resolvedModel() string { return viper.GetString("model") }
 // importing those packages itself.
 func baseOptions() agent.Options {
 	return agent.Options{
-		URL:            resolvedURL(),
-		Model:          resolvedModel(),
-		Runs:           1,
-		Tui:            flagTUI, // global --tui: standalone terminal-interface toggle
-		StartDashboard: web.StartDashboard,
-		RunHeadless:    web.RunHeadless,
-		SetDashWrite:   web.SetDashWrite,
-		SetDashToken:   web.SetDashToken,
-		DashToken:      resolvedDashToken(),
-		RunTUI:         tui.RunTUI,
+		URL:               resolvedURL(),
+		Model:             resolvedModel(),
+		Runs:              1,
+		Tui:               flagTUI, // global --tui: standalone terminal-interface toggle
+		StartDashboard:    web.StartDashboard,
+		RunHeadless:       web.RunHeadless,
+		SetDashWrite:      web.SetDashWrite,
+		SetDashToken:      web.SetDashToken,
+		SetOpenBrowser:    web.SetOpenBrowser,
+		SetAllowedHosts:   web.SetAllowedHosts,
+		ShutdownDashboard: web.ShutdownDashboard,
+		DashToken:         resolvedDashToken(),
+		RunTUI:            tui.RunTUI,
 	}
 }
 

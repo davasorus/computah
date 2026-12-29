@@ -530,12 +530,17 @@ type Options struct {
 
 	// Presentation hooks, supplied by the cmd layer so the engine never
 	// imports tui/web (which would create an import cycle). Any may be nil.
-	StartDashboard func(addr string)
-	RunTUI         func(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message)
-	RunHeadless    func(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message)
-	SetDashWrite   func(bool)
-	SetDashToken   func(string)
-	DashToken      string // -dash-token value
+	StartDashboard    func(addr string) error
+	RunTUI            func(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message)
+	RunHeadless       func(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message)
+	SetDashWrite      func(bool)
+	SetDashToken      func(string)
+	SetOpenBrowser    func(bool)
+	SetAllowedHosts   func([]string)
+	DashToken         string   // -dash-token value
+	DashOpen          bool     // --open
+	DashAllowedHosts  []string // --allowed-host
+	ShutdownDashboard func()
 }
 
 // Run is the agent entry point. It preserves the exact behavior of the former
@@ -589,14 +594,20 @@ func Run(opts Options) int {
 	}
 	if *serveFlag != "" || *serveWriteFlag || *headlessFlag {
 		if opts.SetDashWrite != nil {
-			// The browser can submit when explicitly asked (-serve-write /
-			// headless) OR when a TUI is running alongside the served
-			// dashboard — the TUI drains browser submissions, so a read-only
-			// browser would be a dead end in that combined mode.
-			opts.SetDashWrite(*serveWriteFlag || *headlessFlag || opts.Tui)
+			// WEB-9: browser submissions require an explicit --write or
+			// headless mode. A TUI is an interactive terminal, but its
+			// presence must not turn a read-only dashboard into a write
+			// endpoint.
+			opts.SetDashWrite(*serveWriteFlag || *headlessFlag)
 		}
 		if opts.SetDashToken != nil {
 			opts.SetDashToken(opts.DashToken)
+		}
+		if opts.SetOpenBrowser != nil {
+			opts.SetOpenBrowser(opts.DashOpen)
+		}
+		if opts.SetAllowedHosts != nil {
+			opts.SetAllowedHosts(opts.DashAllowedHosts)
 		}
 		// Only headless has NO terminal, so only headless must route
 		// approvals to the browser. In -serve-write REPL/TUI the user is at
@@ -611,7 +622,13 @@ func Run(opts Options) int {
 			addr = ":" + addr // allow "-serve 7777"
 		}
 		if opts.StartDashboard != nil {
-			opts.StartDashboard(addr)
+			if err := opts.StartDashboard(addr); err != nil {
+				core.EmitError("dashboard: " + err.Error())
+				if *headlessFlag {
+					return 1
+				}
+				core.EmitStatus("dashboard: continuing without the web interface")
+			}
 		}
 	}
 	if cfg.CompactTokens > 0 {
@@ -832,6 +849,8 @@ func Run(opts Options) int {
 	}
 
 	ctrl := NewSessionController(baseURL, model, sb, st, messages)
+	SetActiveController(ctrl)
+	defer SetActiveController(nil)
 	messages = ctrl.Snapshot()
 	inputCtx, stopInput := context.WithCancel(context.Background())
 	defer stopInput()
@@ -1182,7 +1201,7 @@ func handleDiff(sb *Sandbox, arg string) {
 			continue
 		}
 		core.EmitStatusC(cCyan, "  "+core.LogSafe(p)+" (vs session start)")
-		core.EmitDiff(renderDiff(hunks, useColor, 400))
+		emitDiffPair(hunks, useColor, 400)
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -51,15 +50,17 @@ class FakeNode {
   set textContent(v) { this._text = String(v); this.childNodes = []; }
 }
 var elements = {};
-['feed', 'dot', 'conn', 'working', 'worktext', 'sessions', 'composer', 'prompt', 'todos'].forEach(function (id) {
+['feed', 'dot', 'conn', 'working', 'worktext', 'sessions', 'composer', 'prompt', 'todos', 'cancel', 'compact', 'new-session', 'model', 'rail-toggle', 'session-feed'].forEach(function (id) {
   elements[id] = new FakeNode('div');
 });
+elements.composer.querySelector = function () { return new FakeNode('button'); };
 global.document = {
   querySelector: function () { return null; },
   getElementById: function (id) { return elements[id] || null; },
   createElement: function (tag) { return new FakeNode(tag); },
   createDocumentFragment: function () { return new FakeNode('#fragment'); },
-  createTextNode: function (text) { var n = new FakeNode('#text'); n.textContent = text; return n; }
+  createTextNode: function (text) { var n = new FakeNode('#text'); n.textContent = text; return n; },
+  addEventListener: function () {}
 };
 global.window = {
   location: { search: '', origin: 'http://localhost' },
@@ -72,21 +73,20 @@ global.setInterval = function () { return 0; };
 global.requestAnimationFrame = function (fn) { window.__raf.push(fn); return window.__raf.length; };
 `
 
-	idx := strings.LastIndex(dashJS, "})();")
-	if idx < 0 {
-		t.Fatal("dashboard.js IIFE terminator not found")
-	}
+	// The ordering test installs its own hook after the modules.
+	modules := dashJS
 	hook := `
+  C.initStream();
   window.__test = {
-    add: add,
-    feed: feed,
+    add: C.add,
+    feed: C.feed,
     flush: function () {
       var callbacks = window.__raf.splice(0);
       callbacks.forEach(function (fn) { fn(); });
     }
   };
 `
-	script := harness + "\n" + dashJS[:idx] + hook + dashJS[idx:] + `
+	script := harness + "\n" + modules + hook + `
 function visibleRows() {
   return window.__test.feed.childNodes.map(function (row) {
     return { cls: row.className, text: row.textContent };
