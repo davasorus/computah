@@ -87,7 +87,7 @@ func boundedEvent(e core.Event) core.Event {
 			n--
 		}
 		e.Text = e.Text[:n] + "…[truncated]"
-		meta := make(map[string]string, len(e.Meta)+1)
+		meta := make(map[string]string)
 		for k, v := range e.Meta {
 			meta[k] = v
 		}
@@ -142,10 +142,6 @@ func (d *dashboard) OnEvent(e core.Event) {
 		if len(d.ring) > dashRingSize {
 			d.ring = d.ring[len(d.ring)-dashRingSize:]
 		}
-	}
-	clients := make([]*dashClient, 0, len(d.clients))
-	for c := range d.clients {
-		clients = append(clients, c)
 	}
 	d.mu.Unlock()
 
@@ -231,9 +227,7 @@ func (d *dashboard) addClient(lastSeq uint64) *dashClient {
 	// events after their last sequence, in sequence order.
 	replay := make([]dashEvent, 0, len(d.ring)+len(d.latest))
 	if reset || lastSeq == 0 {
-		for _, e := range d.ring {
-			replay = append(replay, e)
-		}
+		replay = append(replay, d.ring...)
 		for _, e := range d.latest {
 			replay = append(replay, e)
 		}
@@ -414,6 +408,7 @@ func dashboardHandler(mux *http.ServeMux) http.Handler {
 					Value:    token,
 					Path:     "/",
 					HttpOnly: true,
+					Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
 					SameSite: http.SameSiteStrictMode,
 				})
 				http.Redirect(w, r, "/", http.StatusFound)

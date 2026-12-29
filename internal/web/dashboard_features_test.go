@@ -35,6 +35,19 @@ func TestDashboardTokenExchangeSetsCookie(t *testing.T) {
 	if !c.HttpOnly || c.SameSite != http.SameSiteStrictMode {
 		t.Fatalf("cookie must be HttpOnly and SameSite=Strict: %+v", c)
 	}
+	if c.Secure {
+		t.Fatalf("plain HTTP cookie must not be Secure: %+v", c)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/?token=secret-token", nil)
+	req.Host = "127.0.0.1:7777"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	cookies = w.Result().Cookies()
+	if len(cookies) != 1 || !cookies[0].Secure {
+		t.Fatalf("forwarded HTTPS cookie must be Secure: %+v", cookies)
+	}
 }
 
 func TestDashboardRejectsBadTokenExchange(t *testing.T) {
