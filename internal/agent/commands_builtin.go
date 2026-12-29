@@ -42,15 +42,19 @@ func cmdHelp(cc *CommandContext, _ string) (string, error) { return HelpText(), 
 func cmdTools(cc *CommandContext, _ string) (string, error) {
 	var b strings.Builder
 	b.WriteString("available tools:\n")
-	for _, t := range registeredTools() {
+	for _, t := range cc.Controller.Runtime().ToolRegistry().snapshot() {
 		fmt.Fprintf(&b, "  %-24s %s\n", t.Name, firstSentence(t.Desc))
 	}
 	return b.String(), nil
 }
 
-func cmdStats(cc *CommandContext, _ string) (string, error) { return stats.render(), nil }
+func cmdStats(cc *CommandContext, _ string) (string, error) {
+	return cc.Controller.Session().statsRender(), nil
+}
 
-func cmdBudget(cc *CommandContext, _ string) (string, error) { return renderBudget(), nil }
+func cmdBudget(cc *CommandContext, _ string) (string, error) {
+	return cc.Controller.Session().renderBudget(), nil
+}
 
 func cmdContext(cc *CommandContext, _ string) (string, error) {
 	return fmt.Sprintf("context: ~%d tokens of a %d-token budget (%d messages)\n",
@@ -70,7 +74,7 @@ func cmdSessions(cc *CommandContext, _ string) (string, error) {
 }
 
 func cmdTodos(cc *CommandContext, _ string) (string, error) {
-	return renderTodoLines(), nil
+	return renderTodoLinesForSession(cc.Controller.Session()), nil
 }
 
 func cmdAgents(cc *CommandContext, _ string) (string, error) {
@@ -79,19 +83,37 @@ func cmdAgents(cc *CommandContext, _ string) (string, error) {
 
 func cmdEffort(cc *CommandContext, args string) (string, error) {
 	if args == "" {
-		return renderEffort(), nil
+		return renderEffortForRuntime(cc.Controller.Runtime()), nil
 	}
 	switch args {
 	case "off":
-		setRuntimeEfforts("", "")
+		cc.Controller.Runtime().SetEfforts("", "")
 		return "reasoning_effort no longer sent — server default applies", nil
 	case "low", "medium", "high":
-		_, plan := runtimeEfforts()
-		setRuntimeEfforts(args, plan)
+		_, plan := cc.Controller.Runtime().Efforts()
+		cc.Controller.Runtime().SetEfforts(args, plan)
 		return "reasoning effort → " + args + " (takes effect next request)", nil
 	default:
 		return "usage: /effort [low|medium|high|off]", nil
 	}
+}
+
+// renderEffortForRuntime reports the runtime's reasoning-effort configuration.
+func renderEffortForRuntime(rt *Runtime) string {
+	normal, plan := rt.Efforts()
+	if normal == "" {
+		normal = reasoningEffort
+	}
+	if plan == "" {
+		plan = planReasoningEffort
+	}
+	if normal == "" {
+		normal = "(model default)"
+	}
+	if plan == "" {
+		plan = "(same as normal)"
+	}
+	return "reasoning effort: " + normal + " · plan mode: " + plan + "\n"
 }
 
 func cmdVerify(cc *CommandContext, _ string) (string, error) {
@@ -108,7 +130,7 @@ func cmdModel(cc *CommandContext, args string) (string, error) {
 }
 
 func cmdCompact(cc *CommandContext, _ string) (string, error) {
-	messages := Compact(cc.Controller.baseURL, auxModelFor(), cc.Controller.Snapshot(), cc.Controller.st)
+	messages := CompactForSession(cc.Context, cc.Controller.Runtime(), cc.Controller.Session(), cc.Controller.baseURL, cc.Controller.Runtime().AuxModel(), cc.Controller.Snapshot(), cc.Controller.st)
 	cc.Controller.Replace(messages)
 	cc.Controller.Persist()
 	return "", nil
@@ -136,15 +158,15 @@ func cmdCtx(cc *CommandContext, args string) (string, error) {
 	switch args {
 	case "":
 		mode := "v1 (full transcript, cache-friendly)"
-		if runtimeContextV2() {
+		if cc.Controller.Runtime().ContextV2() {
 			mode = "v2 (distilled per turn, default)"
 		}
 		return "context mode: " + mode + " — /ctx v1 | /ctx v2", nil
 	case "v2":
-		setRuntimeContextV2(true)
+		cc.Controller.Runtime().SetContextV2(true)
 		return "context v2 ON — each turn sends a distilled context; watch /stats TTFB for the reprocess cost", nil
 	case "v1":
-		setRuntimeContextV2(false)
+		cc.Controller.Runtime().SetContextV2(false)
 		return "context v1 — full transcript resumes next turn", nil
 	default:
 		return "usage: /ctx [v1|v2]", nil

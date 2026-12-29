@@ -96,11 +96,16 @@ func interruptibleChatWithCallbacks(baseURL, model string, messages []Message, o
 }
 
 func interruptibleChatContextWithCallbacks(parent context.Context, baseURL, model string, messages []Message, onToken func(string), cb streamCallbacks, policy turnPolicy) (Message, string, bool, error) {
+	return interruptibleChatContextWithCallbacksSession(parent, RuntimeFromContext(parent), SessionFromContext(parent), baseURL, model, messages, onToken, cb, policy)
+}
+
+func interruptibleChatContextWithCallbacksSession(parent context.Context, rt *Runtime, session *Session, baseURL, model string, messages []Message, onToken func(string), cb streamCallbacks, policy turnPolicy) (Message, string, bool, error) {
+	parent = withSessionContext(parent, rt, session)
 	// Drain any stale Ctrl+C pressed at the prompt or during a command —
 	// otherwise it would instantly cancel this fresh request.
 	ctx, cancel := interruptContext(parent)
 	defer cancel()
-	reply, finish, err := chatWithCallbacks(ctx, baseURL, model, messages, onToken, cb, policy)
+	reply, finish, err := chatWithCallbacksSession(ctx, rt, session, baseURL, model, messages, onToken, cb, policy)
 	if ctx.Err() == context.Canceled {
 		// Keep whatever streamed: the model's partial reply is often its
 		// CONCLUSION — interrupts land right when the user has seen enough,
@@ -121,6 +126,11 @@ func streamChatWithPolicy(baseURL, model string, messages []Message, policy turn
 }
 
 func streamChatContextWithPolicy(ctx context.Context, baseURL, model string, messages []Message, policy turnPolicy) (Message, string, bool, error) {
+	return streamChatContextWithPolicySession(ctx, RuntimeFromContext(ctx), SessionFromContext(ctx), baseURL, model, messages, policy)
+}
+
+func streamChatContextWithPolicySession(ctx context.Context, rt *Runtime, session *Session, baseURL, model string, messages []Message, policy turnPolicy) (Message, string, bool, error) {
+	ctx = withSessionContext(ctx, rt, session)
 	if policy.maxModelTurns > 0 {
 		if policy.modelTurns == nil {
 			return Message{}, "", false, errors.New("model turn budget is not initialized")
@@ -154,7 +164,7 @@ func streamChatContextWithPolicy(ctx context.Context, baseURL, model string, mes
 				emitThinking(fmt.Sprintf("thinking (~%d tokens)", chars/4))
 			},
 		}
-		reply, finish, intr, err = interruptibleChatContextWithCallbacks(ctx, baseURL, model, messages, func(tok string) {
+		reply, finish, intr, err = interruptibleChatContextWithCallbacksSession(ctx, rt, session, baseURL, model, messages, func(tok string) {
 			streamed = true
 			sp.Stop()
 			mdw.Write(tok)
@@ -200,6 +210,13 @@ func RunTurn(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Me
 	return out
 }
 
+// runTurnContextWithSession runs a turn with explicit runtime/session
+// ownership. The legacy wrapper derives both from the context.
+func runTurnContextWithSession(ctx context.Context, rt *Runtime, session *Session, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) []Message {
+	out, _ := runTurnContextResultWithPolicySession(ctx, rt, session, baseURL, model, sb, st, messages, turnPolicy{})
+	return out
+}
+
 func runTurnContext(ctx context.Context, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) []Message {
 	out, _ := runTurnContextResultWithPolicy(ctx, baseURL, model, sb, st, messages, turnPolicy{})
 	return out
@@ -214,7 +231,12 @@ func runTurnResultWithPolicy(baseURL, model string, sb *Sandbox, st *SessionStor
 }
 
 func runTurnContextResultWithPolicy(ctx context.Context, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, policy turnPolicy) ([]Message, error) {
-	if runtimeContextV2() {
+	return runTurnContextResultWithPolicySession(ctx, RuntimeFromContext(ctx), SessionFromContext(ctx), baseURL, model, sb, st, messages, policy)
+}
+
+func runTurnContextResultWithPolicySession(ctx context.Context, rt *Runtime, session *Session, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, policy turnPolicy) ([]Message, error) {
+	ctx = withSessionContext(ctx, rt, session)
+	if rt.ContextV2() {
 		// The model sees a rebuilt wire context, but callers always receive
 		// the canonical transcript back: the wire prefix is replaced with
 		// the original messages and only newly produced messages are
@@ -222,7 +244,7 @@ func runTurnContextResultWithPolicy(ctx context.Context, baseURL, model string, 
 		wire := distill(messages, sb)
 		core.EmitStatusC(cDim, fmt.Sprintf("  (context v2: sending %s tokens distilled from %s)",
 			formatTokenEstimate(estimateTokens(wire)), formatTokenEstimate(estimateTokens(messages))))
-		out, err := runTurnContextLoop(ctx, baseURL, model, sb, &SessionStore{}, wire, policy)
+		out, err := runTurnContextLoopSession(ctx, rt, session, baseURL, model, sb, &SessionStore{}, wire, policy)
 		base := len(wire)
 		if base > len(out) {
 			base = len(out)
@@ -234,10 +256,15 @@ func runTurnContextResultWithPolicy(ctx context.Context, baseURL, model string, 
 		copy(canonical, messages)
 		return append(canonical, out[base:]...), err
 	}
-	return runTurnContextLoop(ctx, baseURL, model, sb, st, messages, policy)
+	return runTurnContextLoopSession(ctx, rt, session, baseURL, model, sb, st, messages, policy)
 }
 
 func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, policy turnPolicy) ([]Message, error) {
+	return runTurnContextLoopSession(ctx, RuntimeFromContext(ctx), SessionFromContext(ctx), baseURL, model, sb, st, messages, policy)
+}
+
+func runTurnContextLoopSession(ctx context.Context, rt *Runtime, session *Session, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, policy turnPolicy) ([]Message, error) {
+	ctx = withSessionContext(ctx, rt, session)
 	if policy.maxModelTurns > 0 && policy.modelTurns == nil {
 		turns := 0
 		policy.modelTurns = &turns
@@ -278,7 +305,7 @@ func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox,
 		// work or wandering — the anchor tells the model which, because the
 		// original instruction has long since scrolled out of attention.
 		if iters == 15 || iters == 28 {
-			messages = append(messages, harnessUserMessage(promptProgressCheck(iters, anchor, currentTodos())))
+			messages = append(messages, harnessUserMessage(promptProgressCheck(iters, anchor, currentTodosForSession(session))))
 			core.EmitStatus(fmt.Sprintf("  (progress check injected at %d calls)", iters))
 		}
 		// Hard budget: past this, the turn ends with an accounting rather
@@ -288,7 +315,7 @@ func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox,
 		if iters > maxTurnIters {
 			core.EmitError(fmt.Sprintf("  (turn budget: %d tool calls — stopping)", maxTurnIters))
 			messages = append(messages, harnessUserMessage(promptTurnBudgetReached()))
-			final, _, intr, err := streamChatContextWithPolicy(ctx, baseURL, model, messages, policy)
+			final, _, intr, err := streamChatContextWithPolicySession(ctx, rt, session, baseURL, model, messages, policy)
 			if err != nil {
 				return messages, err
 			}
@@ -307,7 +334,7 @@ func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox,
 		// where auto-compact never gets a chance to run. manageContext is a
 		// no-op below the budget (see its KV-cache note).
 		messages = manageContext(messages)
-		reply, finish, interrupted, err := streamChatContextWithPolicy(ctx, baseURL, model, messages, policy)
+		reply, finish, interrupted, err := streamChatContextWithPolicySession(ctx, rt, session, baseURL, model, messages, policy)
 		if interrupted {
 			// Half-assembled tool calls are dangerous and always dropped —
 			// but partial CONTENT is kept: the reply the user interrupted is
@@ -366,7 +393,7 @@ func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox,
 						ToolCallID: reply.ToolCalls[0].ID,
 						Content:    promptIdenticalFailedCallStop(),
 					})
-					final, _, intr, err := streamChatContextWithPolicy(ctx, baseURL, model, messages, policy)
+					final, _, intr, err := streamChatContextWithPolicySession(ctx, rt, session, baseURL, model, messages, policy)
 					if err != nil {
 						return messages, err
 					}
@@ -384,7 +411,7 @@ func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox,
 				// turn). Third occurrence in the window gets refused. Only
 				// side-effect-free calls: repeating a mutating command can
 				// be deliberate.
-				if sigCount(recentSigs[:len(recentSigs)-1], sig) >= 2 && repeatRefusals < 2 && isIdempotentCall(reply.ToolCalls[0]) {
+				if sigCount(recentSigs[:len(recentSigs)-1], sig) >= 2 && repeatRefusals < 2 && isIdempotentCallForRuntime(reply.ToolCalls[0], rt, sb.Root) {
 					repeatRefusals++
 					emitLineC(cYellow, "  (refused: identical to the previous call — its result is already above)")
 					messages = append(messages, Message{
@@ -400,6 +427,7 @@ func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox,
 			// that write, run commands, or prompt the user must stay
 			// sequential and in order. Results are always appended in the
 			// model's original call order, so tool_call_ids line up.
+			tool := rt.ToolRegistry()
 			results := make([]string, len(reply.ToolCalls))
 			var wg sync.WaitGroup
 			for i, call := range reply.ToolCalls {
@@ -410,7 +438,7 @@ func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox,
 					continue
 				}
 				emitToolCall(call.Function.Name, toolCallDisplay(call.Function.Name, call.Function.Arguments))
-				if toolIsReadOnly(call.Function.Name) {
+				if tool.isReadOnly(call.Function.Name) {
 					wg.Add(1)
 					go func(idx int, name string, a map[string]any) {
 						defer wg.Done()
@@ -454,7 +482,7 @@ func runTurnContextLoop(ctx context.Context, baseURL, model string, sb *Sandbox,
 			if sig == lastCall {
 				emitLineC(cRed, "\n(stopped: model repeated the same failed tool call)\n")
 				messages = append(messages, harnessUserMessage(promptInlineRepeatedCallStop()))
-				final, _, intr, err := streamChatContextWithPolicy(ctx, baseURL, model, messages, policy)
+				final, _, intr, err := streamChatContextWithPolicySession(ctx, rt, session, baseURL, model, messages, policy)
 				if err != nil {
 					return messages, err
 				}
@@ -530,8 +558,13 @@ func sigCount(window []string, sig string) int {
 // on the auto-approved (read-only) allowlist. A repeated mutating command —
 // rerunning a flaky test, retrying a migration — can be intentional and is
 // never refused.
+// isIdempotentCall is the compatibility form for tests and legacy callers.
 func isIdempotentCall(tc ToolCall) bool {
-	if toolIsReadOnly(tc.Function.Name) {
+	return isIdempotentCallForRuntime(tc, DefaultRuntime(), curRoot)
+}
+
+func isIdempotentCallForRuntime(tc ToolCall, rt *Runtime, root string) bool {
+	if rt.ToolRegistry().isReadOnly(tc.Function.Name) {
 		return true
 	}
 	if tc.Function.Name != "run_command" {
@@ -543,7 +576,7 @@ func isIdempotentCall(tc ToolCall) bool {
 	if json.Unmarshal([]byte(tc.Function.Arguments), &a) != nil {
 		return false
 	}
-	return builtinAutoApprovedIn(strings.TrimSpace(a.Command), curRoot)
+	return builtinAutoApprovedIn(strings.TrimSpace(a.Command), root)
 }
 
 // readOnlyTools are side-effect-free and safe to run concurrently when the
@@ -564,6 +597,10 @@ var readOnlyTools = map[string]bool{
 // turn's policy. Used by chat() instead of the raw global. The schema slice
 // and all classification reads are protected against MCP reconnect updates.
 func currentTools(policy turnPolicy) []map[string]any {
+	return legacyCurrentTools(policy)
+}
+
+func legacyCurrentTools(policy turnPolicy) []map[string]any {
 	registryMu.RLock()
 	defer registryMu.RUnlock()
 	if policy.noTools {
@@ -594,26 +631,30 @@ func currentTools(policy turnPolicy) []map[string]any {
 // The plan exploration and approved execution use separate models because
 // planning may route to a stronger model.
 func runPlanContextTurnResult(ctx context.Context, baseURL, planModelName, execModelName string, sb *Sandbox, st *SessionStore, messages []Message, task string) ([]Message, error) {
+	return runPlanContextTurnResultSession(ctx, RuntimeFromContext(ctx), SessionFromContext(ctx), baseURL, planModelName, execModelName, sb, st, messages, task)
+}
+
+func runPlanContextTurnResultSession(ctx context.Context, rt *Runtime, session *Session, baseURL, planModelName, execModelName string, sb *Sandbox, st *SessionStore, messages []Message, task string) ([]Message, error) {
 	messages = append(messages, userMessage(promptPlanModeTask(task)))
-	messages, err := runTurnContextResultWithPolicy(ctx, baseURL, planModelName, sb, st, messages, turnPolicy{plan: true})
+	messages, err := runTurnContextResultWithPolicySession(ctx, rt, session, baseURL, planModelName, sb, st, messages, turnPolicy{plan: true})
 	st.Append(messages)
 	if err != nil {
 		return messages, err
 	}
-	ans, ok := askPlanApproval()
+	ans, ok := askPlanApprovalForRuntime(rt)
 	if !ok {
 		return messages, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(ans)) {
 	case "y", "yes":
 		messages = append(messages, harnessUserMessage(promptPlanApproved()))
-		return runTurnContextResultWithPolicy(ctx, baseURL, execModelName, sb, st, messages, turnPolicy{})
+		return runTurnContextResultWithPolicySession(ctx, rt, session, baseURL, execModelName, sb, st, messages, turnPolicy{})
 	case "edit":
-		note, nok := askPlanEdit()
+		note, nok := askPlanEditForRuntime(rt)
 		if !nok || strings.TrimSpace(note) == "" {
 			return messages, nil
 		}
-		return runPlanContextTurnResult(ctx, baseURL, planModelName, execModelName, sb, st, messages, "Revise the previous plan: "+note)
+		return runPlanContextTurnResultSession(ctx, rt, session, baseURL, planModelName, execModelName, sb, st, messages, "Revise the previous plan: "+note)
 	default:
 		emitLine("(plan kept in context, nothing executed — refine it or /plan again)")
 		return messages, nil
@@ -623,9 +664,11 @@ func runPlanContextTurnResult(ctx context.Context, baseURL, planModelName, execM
 // askPlanApproval uses the active frontend's approval channel. TUI and
 // headless only offer execute/deny; the terminal keeps the edit option.
 func askPlanApproval() (string, bool) {
-	approvals.mu.Lock()
-	mode := approvals.mode
-	approvals.mu.Unlock()
+	return askPlanApprovalForRuntime(DefaultRuntime())
+}
+
+func askPlanApprovalForRuntime(rt *Runtime) (string, bool) {
+	mode := rt.Approvals().modeForRequest()
 	if mode == approvalTerminal {
 		panel := approvalPanel("Plan approval", [][2]string{
 			{"action", "Execute the plan shown above."},
@@ -633,7 +676,7 @@ func askPlanApproval() (string, bool) {
 		emitLineC(cCyan, panel)
 		return askLine(shortPrompt("Execute plan? [y/N/edit]"))
 	}
-	switch approvals.requestWithoutAlways("execute this plan? [y/N] ", "plan") {
+	switch rt.Approvals().requestWithoutAlways("execute this plan? [y/N] ", "plan") {
 	case approveOnce, approveAlways:
 		return "y", true
 	default:
@@ -642,10 +685,11 @@ func askPlanApproval() (string, bool) {
 }
 
 func askPlanEdit() (string, bool) {
-	approvals.mu.Lock()
-	mode := approvals.mode
-	approvals.mu.Unlock()
-	if mode != approvalTerminal {
+	return askPlanEditForRuntime(DefaultRuntime())
+}
+
+func askPlanEditForRuntime(rt *Runtime) (string, bool) {
+	if rt.Approvals().modeForRequest() != approvalTerminal {
 		emitLine("(plan edit needs the terminal — run /plan in the REPL to revise the plan)")
 		return "", false
 	}
@@ -675,13 +719,18 @@ func runVerifyLoopResult(baseURL, model string, sb *Sandbox, st *SessionStore, m
 }
 
 func runVerifyContextLoopResult(ctx context.Context, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, modifiedBefore int) ([]Message, error) {
+	return runVerifyContextLoopResultSession(ctx, RuntimeFromContext(ctx), SessionFromContext(ctx), baseURL, model, sb, st, messages, modifiedBefore)
+}
+
+func runVerifyContextLoopResultSession(ctx context.Context, rt *Runtime, session *Session, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, modifiedBefore int) ([]Message, error) {
 	return runVerifyLoopWithRunner(ctx, baseURL, model, sb, st, messages, modifiedBefore, func(msgs []Message) []Message {
-		return runTurnContext(ctx, baseURL, model, sb, st, msgs)
+		return runTurnContextWithSession(ctx, rt, session, baseURL, model, sb, st, msgs)
 	})
 }
 
 func runVerifyLoopWithRunner(ctx context.Context, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message, modifiedBefore int, run verifyTurnRunner) ([]Message, error) {
-	verifyCmd := runtimeVerifyCommand()
+	rt := RuntimeFromContext(ctx)
+	verifyCmd := rt.VerifyCommand()
 	if verifyCmd == "" || sb.MutationSeq() == modifiedBefore {
 		return messages, nil
 	}
@@ -757,13 +806,33 @@ func toolSpawnTask(s *Sandbox, a toolArgs) string {
 	if task == "" {
 		return "ERROR: task must describe the subtask to perform"
 	}
-	if spawnDepth >= subtaskMaxDepth {
-		return "ERROR: subtasks cannot spawn further subtasks — do this work directly"
+	rt := a.runtime()
+	session := a.session()
+	if session == nil || session.legacy {
+		if spawnDepth >= subtaskMaxDepth {
+			return "ERROR: subtasks cannot spawn further subtasks — do this work directly"
+		}
+		spawnDepth++
+		defer func() { spawnDepth-- }()
+	} else {
+		session.spawnMu.Lock()
+		if session.spawnDepth >= subtaskMaxDepth {
+			session.spawnMu.Unlock()
+			return "ERROR: subtasks cannot spawn further subtasks — do this work directly"
+		}
+		session.spawnDepth++
+		session.spawnMu.Unlock()
+		defer func() {
+			session.spawnMu.Lock()
+			session.spawnDepth--
+			session.spawnMu.Unlock()
+		}()
 	}
-	spawnDepth++
-	defer func() { spawnDepth-- }()
 
-	subModel := runtimeModel()
+	subModel := rt.Model()
+	if subModel == "" {
+		subModel = runtimeModel()
+	}
 	rolePrompt := promptSubtaskRole()
 	label := "subtask"
 	if roleName := strings.TrimSpace(a.str("role")); roleName != "" {
@@ -785,7 +854,7 @@ func toolSpawnTask(s *Sandbox, a toolArgs) string {
 	// Subtask internals aren't persisted (disabled store) — the parent
 	// transcript records the spawn call and the returned summary, and file
 	// changes are visible in Modified/.bak as usual.
-	sub = runTurnContext(a.context(), runtimeBaseURL(), subModel, s, &SessionStore{}, sub)
+	sub = runTurnContextWithSession(a.context(), a.runtime(), a.session(), a.runtime().BaseURL(), subModel, s, &SessionStore{}, sub)
 	emitLineC(cCyan, "  ⧉ "+label+" finished")
 	for i := len(sub) - 1; i >= 0; i-- {
 		if sub[i].Role == "assistant" && strings.TrimSpace(sub[i].Content) != "" {

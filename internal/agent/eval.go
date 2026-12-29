@@ -56,7 +56,8 @@ func runOneShot(sb *Sandbox, st *SessionStore, messages []Message, prompt string
 	if !assumeYes && !quiet {
 		core.EmitStatus("(tip: exec without --yes will still stop to ask about mutating commands)")
 	}
-	ctrl := NewSessionController(runtimeBaseURL(), runtimeModel(), sb, st, messages)
+	rt := DefaultRuntime()
+	ctrl := NewSessionControllerWithRuntime(rt, rt.BaseURL(), rt.Model(), sb, st, messages)
 	result := ctrl.RunPromptWithPolicy(prompt, turnPolicy{maxModelTurns: maxTurns})
 	ctrl.Shutdown()
 	sb.Summary()
@@ -141,7 +142,8 @@ func runEval(root, path string, runs int) int {
 	assumeYes = true
 	statsTrace = true // per-request timing lines: the KV-cache diagnostic
 
-	core.EmitStatus(fmt.Sprintf("eval: %d case(s) × %d run(s) — model=%s workDirc=%s\n", len(cases), runs, core.LogSafe(runtimeModel()), core.LogSafe(root)))
+	rt := DefaultRuntime()
+	core.EmitStatus(fmt.Sprintf("eval: %d case(s) × %d run(s) — model=%s workDirc=%s\n", len(cases), runs, core.LogSafe(rt.Model()), core.LogSafe(root)))
 	type result struct {
 		name   string
 		passes int
@@ -192,9 +194,9 @@ func runEval(root, path string, runs int) int {
 				{Role: "user", Content: c.Prompt},
 			}
 			st.Append(messages)
-			messages = runTurn(runtimeBaseURL(), runtimeModel(), sb, st, messages)
+			messages = runTurnContextWithSession(RuntimeContext(), rt, compatSession, rt.BaseURL(), rt.Model(), sb, st, messages)
 			st.Append(messages)
-			messages = runVerifyLoop(runtimeBaseURL(), runtimeModel(), sb, st, messages, 0)
+			messages, _ = runVerifyContextLoopResultSession(RuntimeContext(), rt, compatSession, rt.BaseURL(), rt.Model(), sb, st, messages, 0)
 			st.Append(messages)
 			out, code, err := execShell(c.Check, root, false)
 			elapsed := time.Since(start).Round(time.Second)

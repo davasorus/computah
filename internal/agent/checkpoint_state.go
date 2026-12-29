@@ -29,10 +29,21 @@ func checkpointDisabled() bool {
 	return runtimeCheckpointsOff()
 }
 
+func takeCheckpointIntoWithPolicy(rt *Runtime, state *checkpointState, root, prompt string) {
+	if state == nil || rt.CheckpointsOff() || !inGitRepo(root) {
+		return
+	}
+	takeCheckpointIntoState(state, root, prompt)
+}
+
 func takeCheckpointInto(state *checkpointState, root, prompt string) {
 	if state == nil || checkpointDisabled() || !inGitRepo(root) {
 		return
 	}
+	takeCheckpointIntoState(state, root, prompt)
+}
+
+func takeCheckpointIntoState(state *checkpointState, root, prompt string) {
 	hash, err := gitRun(root, "stash", "create", fmt.Sprintf("agent checkpoint turn %d", len(state.items)+1))
 	if err != nil {
 		return

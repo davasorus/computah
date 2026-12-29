@@ -290,6 +290,11 @@ func TrustCommandTools(root string) (int, error) {
 // load only after an explicit trust decision. The decision binds to the
 // canonical repository path and the exact manifest bytes.
 func loadCommandTools(root string) {
+	loadCommandToolsForRuntime(DefaultRuntime(), root)
+}
+
+// loadCommandToolsForRuntime loads command tools into one Runtime.
+func loadCommandToolsForRuntime(rt *Runtime, root string) {
 	type toolDir struct {
 		path     string
 		trusted  bool
@@ -336,14 +341,14 @@ func loadCommandTools(root string) {
 				core.EmitStatus("command tool " + core.LogSafe(e.Name()) + ": needs a name and a non-empty command — skipped")
 				continue
 			}
-			if _, isBuiltin := lookupRegisteredTool(m.Name); isBuiltin && !loaded[m.Name] {
+			if _, isBuiltin := rt.ToolRegistry().lookup(m.Name); isBuiltin && !loaded[m.Name] {
 				core.EmitStatus("command tool " + core.LogSafe(m.Name) + " ignored — shadows a built-in tool")
 				continue
 			}
-			registerTools(makeCommandTool(m, root))
+			rt.ToolRegistry().register(makeCommandTool(m, root))
 			readOnly, autoApprove := commandToolPolicy(m.Name)
 			if readOnly {
-				setToolReadOnly(m.Name, true)
+				rt.ToolRegistry().setReadOnly(m.Name, true)
 			}
 			if autoApprove {
 				autoApprovedCommandTools[m.Name] = true
@@ -358,7 +363,7 @@ func loadCommandTools(root string) {
 		}
 	}
 	if len(names) > 0 {
-		buildToolSchemas()
+		rt.ToolRegistry().buildSchemas()
 		sort.Strings(names)
 		core.EmitStatus("command tools: " + strings.Join(names, " "))
 	}
@@ -399,6 +404,7 @@ func makeCommandTool(m cmdToolManifest, root string) Tool {
 
 func runCommandTool(s *Sandbox, m cmdToolManifest, root string, timeout time.Duration, args toolArgs) string {
 	ctx := args.context()
+	rt := args.runtime()
 	// Validate required parameters up front.
 	for pname, p := range m.Parameters {
 		if p.Required {
@@ -427,14 +433,14 @@ func runCommandTool(s *Sandbox, m cmdToolManifest, root string, timeout time.Dur
 	if !autoApprovedCommandTools[m.Name] && !assumeYes {
 		core.EmitStatus("  ⚙ " + core.LogSafe(m.Name) + ": " + core.LogSafe(display))
 		notifyApproval("run command tool: " + m.Name)
-		if approvals.requestWithoutAlways("run command tool "+m.Name+"?", m.Name) == approveDeny {
+		if rt.Approvals().requestWithoutAlways("run command tool "+m.Name+"?", m.Name) == approveDeny {
 			return "User declined to run the command tool " + m.Name + "."
 		}
 	} else {
 		core.EmitStatus("  ⚙ " + core.LogSafe(m.Name) + " (approved)")
 	}
 
-	if out, ok := runHookContext(ctx, "pre_command", map[string]string{"cmd": display}); !ok {
+	if out, ok := runHookContextForRuntime(ctx, rt, "pre_command", map[string]string{"cmd": display}); !ok {
 		return "ERROR: blocked by the user's pre_command hook:\n" + tail(out, 2048)
 	}
 	stdinJSON, _ := json.Marshal(args.public())
