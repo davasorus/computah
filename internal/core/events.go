@@ -17,6 +17,7 @@
 package core
 
 import (
+	"encoding/json"
 	"sync"
 	"time"
 )
@@ -37,6 +38,8 @@ const (
 	EvError     EventKind = "error"     // an error line
 	EvBusy      EventKind = "busy"      // turn lifecycle: Text is "1" (working) or "0" (idle)
 	EvApproval  EventKind = "approval"  // a tool/command awaits user approval (web mode)
+	EvDiff      EventKind = "diff"      // structured file diff hunks (WEB-6)
+	EvState     EventKind = "state"     // dashboard state snapshot (WEB-3)
 
 	// EvOverwrite is an in-place update to a line identified by Event.Key,
 	// rather than a new discrete line — the spinner, a progress counter, or
@@ -66,6 +69,23 @@ type Event struct {
 	// Key identifies the in-place line an EvOverwrite event updates or
 	// clears (see EvOverwrite). Unused by other kinds.
 	Key string
+	// Diff carries structured hunks for EvDiff so each frontend applies its
+	// own styling (WEB-6). Terminal output keeps using EmitDiff's styled text.
+	Diff []DiffHunk
+}
+
+// DiffHunk is one contiguous changed region of a file. Line kinds are
+// " " (context), "-" (removed), and "+" (added), matching unified diff.
+type DiffHunk struct {
+	OldStart int        `json:"old_start"`
+	NewStart int        `json:"new_start"`
+	Lines    []DiffLine `json:"lines"`
+}
+
+// DiffLine is one line inside a DiffHunk.
+type DiffLine struct {
+	Kind string `json:"kind"`
+	Text string `json:"text"`
 }
 
 // Subscriber receives every event. Implementations must be non-blocking or
@@ -135,6 +155,30 @@ func EmitLineC(color, text string) {
 func EmitDiff(text string) {
 	Bus.Emit(Event{Kind: EvLine, Text: TermSafe(text), Meta: map[string]string{"raw": "1"}})
 }
+
+// EmitStructuredDiff emits diff hunks without terminal styling. Frontends
+// render the structure themselves: the TUI can keep its own palette and the
+// web dashboard can color lines without seeing ANSI escapes (WEB-6).
+func EmitStructuredDiff(hunks []DiffHunk) {
+	if len(hunks) == 0 {
+		return
+	}
+	Bus.Emit(Event{Kind: EvDiff, Diff: hunks})
+}
+
+// EmitDiffPair emits the terminal-styled diff to the terminal/TUI and the
+// same hunks as a structured event to web subscribers. Both are emitted
+// because the browser has no ANSI renderer and the terminal needs its
+// existing colored format. The styled copy is marked so the browser does
+// not render it in addition to the structured event.
+func EmitDiffPair(styled string, hunks []DiffHunk) {
+	Bus.Emit(Event{
+		Kind: EvLine,
+		Text: TermSafe(styled),
+		Meta: map[string]string{"raw": "1", "structured": "1"},
+	})
+	EmitStructuredDiff(hunks)
+}
 func EmitStatus(text string) { Bus.Emit(Event{Kind: EvStatus, Text: text}) }
 
 // EmitStatusC emits a status line with a color hint. Callers must pass plain,
@@ -159,6 +203,21 @@ func EmitBusy(working bool) {
 		v = "1"
 	}
 	Bus.Emit(Event{Kind: EvBusy, Text: v})
+}
+
+// EmitState publishes the current dashboard state snapshot. Frontends use it
+// to keep busy, model, todos, and pending approvals current without polling
+// (WEB-3).
+func EmitState(state any) {
+	Bus.Emit(Event{Kind: EvState, Meta: map[string]string{"json": mustJSON(state)}})
+}
+
+func mustJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }
 func EmitUser(text string)      { Bus.Emit(Event{Kind: EvUser, Text: text}) }
 func EmitAssistant(text string) { Bus.Emit(Event{Kind: EvAssistant, Text: text}) }

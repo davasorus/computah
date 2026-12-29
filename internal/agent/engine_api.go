@@ -11,6 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+
+	"github.com/davasorus/computah/internal/core"
 )
 
 // engine_api.go is the exported surface the presentation packages (tui, web)
@@ -86,6 +89,18 @@ func SubmitWebApproval(id string, d ApprovalDecision) ApprovalAnswer {
 func AnswerWebApproval(id string, d ApprovalDecision) bool {
 	return SubmitWebApproval(id, d) == ApprovalAccepted
 }
+
+// WebApproval is a pending browser-routed approval request.
+type WebApproval struct {
+	ID          string
+	Prompt      string
+	Tool        string
+	AllowAlways bool
+}
+
+// PendingWebApproval returns the approval currently waiting for a browser
+// answer. It lets a reconnecting dashboard restore the prompt (WEB-3).
+func PendingWebApproval() (WebApproval, bool) { return approvals.pendingSnapshot() }
 
 // SetApprovalWeb routes tool approvals to the browser (headless mode).
 func SetApprovalWeb() { setApprovalMode(approvalWeb) }
@@ -319,6 +334,130 @@ func SetActiveSessionStore(st *SessionStore) { activeSessionStore = st }
 // ActiveSessionStore returns the running agent's session store, or nil if none
 // is set (e.g. persistence unavailable).
 func ActiveSessionStore() *SessionStore { return activeSessionStore }
+
+// activeController is the frontend-facing session controller currently
+// serving the user. The web dashboard uses it for state snapshots and
+// control operations (WEB-3, WEB-5). It is process-scoped: one interactive
+// session per process, matching the terminal model.
+var activeController struct {
+	sync.RWMutex
+	ctrl       *SessionController
+	generation uint64
+}
+
+// SetActiveController records the controller currently serving the session.
+// Frontends call it once their controller exists.
+func SetActiveController(c *SessionController) {
+	activeController.Lock()
+	activeController.ctrl = c
+	if c != nil {
+		activeController.generation++
+	}
+	activeController.Unlock()
+	core.EmitState(nil)
+}
+
+// ClearActiveController removes the registration if it still points at c.
+func ClearActiveController(c *SessionController) {
+	activeController.Lock()
+	if activeController.ctrl == c {
+		activeController.ctrl = nil
+		activeController.generation++
+	}
+	activeController.Unlock()
+	core.EmitState(nil)
+}
+
+// ActiveController returns the controller currently driving the session, or
+// nil when no interactive frontend is running (one-shot exec, for example).
+func ActiveController() *SessionController {
+	activeController.RLock()
+	defer activeController.RUnlock()
+	return activeController.ctrl
+}
+
+// DashboardState is the current-state snapshot a browser needs on connect.
+// It replaces the old polling model: busy, model, todos, and any pending
+// approval arrive in one payload (WEB-3).
+type DashboardState struct {
+	Busy       bool         `json:"busy"`
+	Model      string       `json:"model"`
+	Todos      []TodoItem   `json:"todos"`
+	Approval   *WebApproval `json:"approval,omitempty"`
+	CanCancel  bool         `json:"can_cancel"`
+	Generation uint64       `json:"session_generation"`
+}
+
+// CurrentDashboardState returns the controller's current state. With no
+// active controller it still returns todos so the rail is not blank.
+func CurrentDashboardState() DashboardState {
+	activeController.RLock()
+	c := activeController.ctrl
+	generation := activeController.generation
+	activeController.RUnlock()
+	st := DashboardState{Todos: Todos(), Generation: generation}
+	if c != nil {
+		c.mu.RLock()
+		st.Model = c.model
+		st.Busy = c.opCancel != nil
+		c.mu.RUnlock()
+		st.CanCancel = st.Busy
+	}
+	if p, ok := PendingWebApproval(); ok {
+		st.Approval = &p
+	}
+	return st
+}
+
+// CancelActiveOperation interrupts the running turn without stopping the
+// process. It reports false when the controller is idle (WEB-5).
+func CancelActiveOperation() bool {
+	if c := ActiveController(); c != nil {
+		return c.CancelOperation()
+	}
+	return false
+}
+
+// CompactActiveSession runs the shared /compact command on the active
+// controller. The command is intentionally excluded from browser prompt
+// text; the dashboard calls this dedicated endpoint instead (WEB-5).
+func CompactActiveSession() (string, error) {
+	c := ActiveController()
+	if c == nil {
+		return "", fmt.Errorf("no active session")
+	}
+	res := c.RunCommandCapability(DeclinedInteractor{}, "/compact", CapNone)
+	if res.Err != nil {
+		return res.Output, res.Err
+	}
+	return res.Output, nil
+}
+
+// SetActiveModel changes the model for subsequent turns. It mirrors the
+// /model command but accepts only the identifier, never arbitrary command
+// text (WEB-5).
+func SetActiveModel(model string) error {
+	c := ActiveController()
+	if c == nil {
+		return fmt.Errorf("no active session")
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return fmt.Errorf("model is required")
+	}
+	c.SetModel(model)
+	return nil
+}
+
+// StartNewSession rotates the session store and keeps only the system
+// prompt, so the next browser prompt starts a fresh conversation (WEB-5).
+func StartNewSession() error {
+	c := ActiveController()
+	if c == nil {
+		return fmt.Errorf("no active session")
+	}
+	return c.StartNewSession()
+}
 
 // SessionSummary is a structured, exported view of one persisted session for
 // surfaces outside the agent package (the web dashboard). It mirrors what the

@@ -21,6 +21,8 @@ package agent
 import (
 	"fmt"
 	"strings"
+
+	"github.com/davasorus/computah/internal/core"
 )
 
 type diffLine struct {
@@ -259,6 +261,35 @@ func renderDiff(hunks []hunk, color bool, maxChanged int) string {
 		}
 	}
 	return b.String()
+}
+
+// structuredHunks converts internal diff hunks into the core payload the
+// web dashboard renders. It carries no styling: the browser chooses colors
+// from each line's kind, so terminal ANSI never reaches the page (WEB-6).
+func structuredHunks(hunks []hunk) []core.DiffHunk {
+	out := make([]core.DiffHunk, 0, len(hunks))
+	for _, h := range hunks {
+		sh := core.DiffHunk{
+			OldStart: h.oldStart,
+			NewStart: h.newStart,
+			Lines:    make([]core.DiffLine, 0, len(h.lines)),
+		}
+		for _, l := range h.lines {
+			sh.Lines = append(sh.Lines, core.DiffLine{Kind: string(l.kind), Text: l.text})
+		}
+		out = append(out, sh)
+	}
+	return out
+}
+
+// emitDiffPair emits the terminal/TUI styled diff and the structured web
+// payload from the same hunks so the two never diverge.
+func emitDiffPair(hunks []hunk, color bool, maxChanged int) {
+	rendered := renderDiff(hunks, color, maxChanged)
+	if rendered == "" {
+		return
+	}
+	core.EmitDiffPair(rendered, structuredHunks(hunks))
 }
 
 func overflowNote(hunks []hunk, shown int, color bool) string {

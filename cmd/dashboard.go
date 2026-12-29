@@ -11,6 +11,8 @@ var (
 	dashWrite    bool
 	dashHeadless bool
 	dashResume   string
+	dashOpen     bool
+	dashAllowed  []string
 )
 
 var dashboardCmd = &cobra.Command{
@@ -33,6 +35,8 @@ Non-loopback listeners (':PORT' or '0.0.0.0:PORT') require --dash-token.`,
 		opts.ServeWrite = dashWrite
 		opts.Headless = dashHeadless
 		opts.Resume = dashResume
+		opts.DashOpen = dashOpen
+		opts.DashAllowedHosts = dashAllowed
 		if len(args) == 1 {
 			opts.PositionalRoot = args[0]
 		}
@@ -52,4 +56,8 @@ func init() {
 		"no terminal UI: drive the agent solely from the dashboard (implies --write)")
 	dashboardCmd.Flags().StringVar(&dashResume, "resume", "",
 		"resume a session: 'latest', 'pick', or a name")
+	dashboardCmd.Flags().BoolVar(&dashOpen, "open", false,
+		"open the dashboard in your browser after a successful bind")
+	dashboardCmd.Flags().StringSliceVar(&dashAllowed, "allowed-host", nil,
+		"extra Host name accepted by the dashboard (repeatable, for reverse proxies)")
 }

@@ -1502,6 +1502,8 @@ func RunTUI(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStore, me
 	defer core.SetBrowserIntake(false)
 
 	owner := newTUIOwner(baseURL, model, sb, st, messages)
+	owner.publishActive()
+	defer owner.clearActive()
 	var prog *tea.Program
 
 	unsub := core.Bus.Subscribe(core.SubscriberFunc(func(e core.Event) {
