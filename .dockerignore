@@ -1,0 +1,11 @@
+# Keep local and release image build contexts small. GoReleaser supplies the
+# target binary as a build artifact.
+.git
+.github
+.worktrees
+dist
+*.bak
+*.md
+!README.md
+**/testdata
+**/*_test.go

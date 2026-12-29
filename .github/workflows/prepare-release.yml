@@ -1,34 +1,17 @@
 name: prepare-release
 
-# STANDARD release-tagging workflow (shared shape across davasorus repos:
-# computah, engram, gitmate). Runs automatically on every push to `live`,
-# and can also run manually (Actions tab -> prepare-release -> Run workflow)
-# to preview a release or force a specific version.
+# Propose a version, verify the exact commit, ask a human, then tag.
 #
-# In automatic mode, svu (github.com/caarlos0/svu) inspects Conventional
-# Commits since the last tag to decide whether a release is warranted and,
-# if so, the next version: feat -> minor, fix -> patch, "!"/BREAKING CHANGE
-# -> major, anything else -> no bump. The job summary records the reason for
-# both bumps and no-op runs so a missing or incorrect commit prefix is easy
-# to diagnose.
+# Automatic runs start only after the CI workflow succeeds on `live`. The
+# proposal uses that run's head SHA everywhere, so it cannot describe a
+# different commit. A manual run uses the selected ref.
 #
-# Before the tag is created, the `verify-checks` job confirms that CI and
-# CodeQL passed on the exact commit that will receive the tag. The `gate`
-# job then requires manual approval via the `release` GitHub Environment.
-# Nothing is pushed until both steps succeed.
-#
-# svu only DECIDES the version here. Once the tag is pushed, the repo's
-# `release` workflow (GoReleaser) builds artifacts and writes GitHub Release
-# notes, grouping the same Conventional Commits into sections (Features,
-# Bug fixes, ...). One tool per job: svu picks the version, GoReleaser
-# organizes the changelog — avoiding two competing changelog renderers.
-#
-# Requires a repo secret RELEASE_PAT (contents: read/write on this repo) so
-# the push authenticates as a real account rather than github-actions[bot]
-# — needed if `live` is protected and only bypasses admins/specific users,
-# not the default GITHUB_TOKEN identity.
+# svu decides the version. The `tag` job refuses to tag if `live` moved
+# while approval was pending.
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [live]
   workflow_dispatch:
     inputs:
@@ -42,17 +25,17 @@ on:
         default: false
 
 permissions:
-  contents: write
-
-concurrency:
-  group: prepare-release
-  cancel-in-progress: false
+  contents: read
 
 jobs:
   # ---- PROPOSE: compute the next tag. Creates nothing. ----
   propose:
+    # workflow_run fires for failed CI too. Skip unless CI succeeded.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     outputs:
       skip: ${{ steps.next.outputs.skip }}
       tag: ${{ steps.next.outputs.tag }}
@@ -61,21 +44,26 @@ jobs:
       reason: ${{ steps.next.outputs.reason }}
       dry_run: ${{ steps.next.outputs.dry_run }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: live
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: actions/setup-go@v7
-        if: ${{ inputs.version == '' }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        if: ${{ github.event_name == 'workflow_run' || inputs.version == '' }}
         with:
           go-version-file: "go.mod"
           cache: true
 
-      - name: install svu
-        if: ${{ inputs.version == '' }}
-        # Pin the release tool. Dependabot updates this version deliberately.
-        run: go install github.com/caarlos0/svu/v3@v3.4.4
+      - name: expose svu from the tool directive
+        if: ${{ github.event_name == 'workflow_run' || inputs.version == '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/bin"
+          printf '#!/usr/bin/env bash\nexec go tool svu "$@"\n' > "${RUNNER_TEMP}/bin/svu"
+          chmod +x "${RUNNER_TEMP}/bin/svu"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
 
       - name: compute next version
         id: next
@@ -178,9 +166,10 @@ jobs:
       contents: read
       checks: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.propose.outputs.sha }}
+          persist-credentials: false
 
       - name: wait for CI and CodeQL on the release commit
         env:
@@ -206,24 +195,57 @@ jobs:
           printf 'Reason: %s\n' "$REASON"
           printf 'Approved. Proceeding to tag %s at %s.\n' "$TAG" "$SHA"
 
-  # ---- TAG: only after verification and approval. Pushing the tag triggers the `release` workflow. ----
+  # ---- TAG: only after verification and approval. ----
   tag:
     needs: [propose, gate]
+    if: ${{ needs.propose.outputs.skip == 'false' && needs.propose.outputs.dry_run != '1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
+    # Serialize only tag creation. The approval wait must not block newer
+    # proposals.
+    concurrency:
+      group: prepare-release-tag
+      cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.propose.outputs.sha }}
           fetch-depth: 0
-          token: ${{ secrets.RELEASE_PAT }}
+          persist-credentials: false
 
-      - name: create and push tag
+      - name: configure tag push key
+        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.RELEASE_SSH_KEY }}
+
+      - name: use the deploy key for the tag push
         run: |
           set -euo pipefail
-          tag="${{ needs.propose.outputs.tag }}"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "$tag" -m "Release ${tag}"
-          git push origin "$tag"
-          echo "### Released ${tag} at ${{ needs.propose.outputs.sha }}" >> "$GITHUB_STEP_SUMMARY"
+          git remote set-url origin "git@github.com:${GITHUB_REPOSITORY}.git"
+
+      - name: refuse a stale proposal
+        env:
+          PROPOSED_SHA: ${{ needs.propose.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin live
+          live_sha="$(git rev-parse FETCH_HEAD)"
+          if [[ "$live_sha" != "$PROPOSED_SHA" ]]; then
+            echo "live moved during release: proposed $PROPOSED_SHA, live is $live_sha" >&2
+            echo "Merge the release proposal again for the new head, or rerun this workflow." >&2
+            exit 1
+          fi
+
+      - name: create and push tag
+        env:
+          TAG: ${{ needs.propose.outputs.tag }}
+          SHA: ${{ needs.propose.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git tag -a "$TAG" -m "Release ${TAG}"
+          git push origin "refs/tags/${TAG}"
+          echo "### Released ${TAG} at ${SHA}" >> "$GITHUB_STEP_SUMMARY"

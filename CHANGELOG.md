@@ -27,8 +27,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   produce release-worthy commits.
 - SBOM archives and build provenance attestations for release artifacts.
 - `make doctor` target that reports stale worktrees and backup files.
+- A weekly maintenance workflow runs every fuzz target and a snapshot
+  release. The snapshot job smoke-tests the container image.
+- `scripts/smoke-image.sh` verifies the image runs as a non-root user and
+  can run `bash`, `git`, and CA certificate operations.
+- Image provenance attestations cover the GHCR image manifest.
+- The container image includes `bash`, `git`, and CA certificates. It runs
+  as uid 1001 and uses `dockers_v2` multi-arch builds.
+- Release tooling uses `go.mod` tool directives for `svu`, `actionlint`,
+  and `govulncheck`. Workflows pin actions to full commit SHAs.
 
 ### Changed
+- `prepare-release` starts after CI succeeds on `live`. It uses the
+  workflow run SHA and refuses to tag when `live` moves during approval.
+- Tag pushes use an SSH deploy key instead of a long-lived personal token.
+- The release workflow builds and smoke-tests the image before GoReleaser
+  publishes the GitHub Release. GoReleaser no longer pushes the image.
+- Coverage floors include `tui`, `tools_ext`, and `md`.
 - Pinned svu v3.4.4 and GoReleaser v2.20.7. Removed release-time `go mod tidy`.
 - Release binaries use `-trimpath`.
 - Release changelogs use short SHAs and anchored Conventional Commit group

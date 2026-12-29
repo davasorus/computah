@@ -1,0 +1,76 @@
+name: Maintenance
+
+# Weekly supply-chain and build checks that do not belong in the PR path.
+on:
+  schedule:
+    - cron: "17 4 * * 1" # Monday 04:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - ./internal/agent
+          - ./internal/core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Fuzz each target for five minutes
+        run: |
+          set -euo pipefail
+          targets="$(go test -list '^Fuzz' "${{ matrix.package }}" | grep '^Fuzz' || true)"
+          if [ -z "$targets" ]; then
+            echo "no fuzz targets in ${{ matrix.package }}"
+            exit 0
+          fi
+          while IFS= read -r target; do
+            echo "== $target"
+            go test "${{ matrix.package }}" -run '^$' -fuzz "^${target}$" -fuzztime=5m
+          done <<< "$targets"
+
+  snapshot:
+    name: snapshot release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install Syft (SBOM generation)
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: v1.38.2
+      - name: GoReleaser snapshot
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          version: v2.20.7
+          args: release --snapshot --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Smoke test snapshot image
+        run: |
+          set -euo pipefail
+          snapshot_version="$(jq -r '.version' dist/metadata.json)"
+          [[ -n "$snapshot_version" && "$snapshot_version" != "null" ]] || {
+            echo "could not read the snapshot version" >&2
+            exit 1
+          }
+          bash scripts/smoke-image.sh "ghcr.io/davasorus/computah:${snapshot_version}-amd64"

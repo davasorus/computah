@@ -14,8 +14,17 @@ elif [[ $# -gt 0 ]]; then
   exit 2
 fi
 
-current="$(svu current)"
-raw="$(svu next --verbose 2>&1)"
+# svu is pinned as a go.mod tool directive. Keep the script independent of
+# a separately installed binary: prefer one on PATH for fixture tests, then
+# fall back to the module tool.
+if command -v svu >/dev/null 2>&1; then
+  SVU=(svu)
+else
+  SVU=(go tool svu)
+fi
+
+current="$("${SVU[@]}" current)"
+raw="$("${SVU[@]}" next --verbose 2>&1)"
 next="$(printf '%s\n' "$raw" | tail -n 1)"
 
 # svu --verbose names the highest-priority commit that caused a bump. Also

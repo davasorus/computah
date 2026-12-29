@@ -19,6 +19,16 @@ go install github.com/davasorus/computah@latest
 
 This drops a `computah` binary on your `PATH` (`$(go env GOPATH)/bin`).
 
+## Container image
+
+The image contains the static `computah` binary with `bash`, `git`, and CA
+certificates. It runs as a non-root user. Mount a project at `/work`:
+
+```bash
+docker run --rm -v "$PWD:/work" -w /work \
+  ghcr.io/davasorus/computah:latest run --url http://host.docker.internal:1234
+```
+
 ## Usage
 
 ```bash
