@@ -678,6 +678,10 @@ func dashEventsHandler(w http.ResponseWriter, r *http.Request) {
 // event was missed while disconnected (WEB-3).
 func dashStateHandler(w http.ResponseWriter, r *http.Request) {
 	snap := agent.Stats()
+	ctrl := agent.ActiveController()
+	if ctrl != nil {
+		snap = agent.StatsForSession(ctrl.Session())
+	}
 	st := map[string]any{
 		"requests":     snap.Requests,
 		"prompt_tk":    snap.PromptTk,
@@ -688,6 +692,9 @@ func dashStateHandler(w http.ResponseWriter, r *http.Request) {
 
 	td := agent.Todos()
 	cur := agent.CurrentDashboardState()
+	if ctrl != nil {
+		td = agent.TodosForSession(ctrl.Session())
+	}
 
 	body := map[string]any{
 		"stats": st, "todos": td, "can_submit": dashAllowWrite,

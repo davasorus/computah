@@ -71,10 +71,25 @@ const (
 var approvals = &approvalBrokerT{}
 
 // setApprovalMode is called at startup once the front-end is known.
+// setMode is called at startup once the front-end is known.
+func (b *approvalBrokerT) setMode(m approvalModeT) {
+	b.mu.Lock()
+	b.mode = m
+	b.mu.Unlock()
+}
+
 func SetApprovalMode(m approvalModeT) {
 	approvals.mu.Lock()
 	approvals.mode = m
 	approvals.mu.Unlock()
+}
+
+// request asks the user to approve an action. tok is the command/tool token
+// used for the "always allow" label. Returns the decision.
+func (b *approvalBrokerT) modeForRequest() approvalModeT {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.mode
 }
 
 // request asks the user to approve an action. tok is the command/tool token

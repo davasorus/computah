@@ -782,13 +782,24 @@ func (st *SessionStore) resolveSession(arg string) (string, error) {
 // This resets the KV-cache prefix — the first request after a compact
 // reprocesses from scratch, which is the one-time price of a small context.
 func Compact(baseURL, model string, messages []Message, st *SessionStore) []Message {
+	return CompactForRuntime(DefaultRuntime(), baseURL, model, messages, st)
+}
+
+// CompactForRuntime compacts through the Runtime that owns the session.
+func CompactForRuntime(rt *Runtime, baseURL, model string, messages []Message, st *SessionStore) []Message {
+	return CompactForSession(RuntimeContext(), rt, SessionFromContext(RuntimeContext()), baseURL, model, messages, st)
+}
+
+// CompactForSession compacts through the Runtime and Session that own the
+// transcript.
+func CompactForSession(ctx context.Context, rt *Runtime, session *Session, baseURL, model string, messages []Message, st *SessionStore) []Message {
 	if len(messages) <= 1 {
 		emitLine("(nothing to compact yet)")
 		return messages
 	}
 	messages = append(messages, harnessUserMessage(promptCompactRequest()))
 	req := append([]Message(nil), messages...)
-	reply, finish, intr, err := streamChatWithPolicy(baseURL, model, req, turnPolicy{noTools: true})
+	reply, finish, intr, err := streamChatContextWithPolicySession(ctx, rt, session, baseURL, model, req, turnPolicy{noTools: true})
 	messages = messages[:len(messages)-1]
 	if intr {
 		emitLine("\n(compact interrupted — session unchanged)")

@@ -149,22 +149,25 @@ func preferSteering() string {
 	return s
 }
 
-// builtinToolNames snapshots non-MCP tool names so no_prefix registration
+// snapshotBuiltinToolsForRuntime records non-MCP tool names so no_prefix registration
 // can avoid clobbering a built-in.
-var builtinToolNames = map[string]bool{}
-
-func snapshotBuiltinTools() {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	for name := range toolByName {
-		builtinToolNames[name] = true
+func snapshotBuiltinToolsForRuntime(rt *Runtime) {
+	names := map[string]bool{}
+	for _, t := range rt.ToolRegistry().snapshot() {
+		names[t.Name] = true
 	}
+	rt.builtinMu.Lock()
+	rt.builtinToolNames = names
+	rt.builtinMu.Unlock()
 }
 
-func isBuiltinToolName(name string) bool {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	return builtinToolNames[name]
+func isBuiltinToolNameForRuntime(rt *Runtime, name string) bool {
+	if rt == nil {
+		rt = DefaultRuntime()
+	}
+	rt.builtinMu.RLock()
+	defer rt.builtinMu.RUnlock()
+	return rt.builtinToolNames[name]
 }
 
 type mcpReconnectRequest struct {
@@ -179,6 +182,7 @@ type mcpReconnectRequest struct {
 type mcpServer struct {
 	name    string
 	owner   string
+	rt      *Runtime
 	cfg     MCPServerConfig
 	session *mcp.ClientSession
 	cmd     *exec.Cmd
@@ -283,16 +287,12 @@ func mcpToolPolicy(cfg MCPServerConfig, remoteName, localName string) (bool, boo
 	return true, readOnly, autoApprove
 }
 
-// startMCPServers connects every configured server, registers its tools, and
-// returns a shutdown func. Initial connections are synchronous so MCP tools
-// exist before command tools are loaded (the shadow check must see them).
-// After the initial pass, each server is supervised independently: a failed
-// connection, process exit, or lost session triggers bounded reconnects.
-func startMCPServers(cfgs map[string]MCPServerConfig) func() {
+// startMCPServersForRuntime binds MCP tools and approvals to one Runtime.
+func startMCPServersForRuntime(rt *Runtime, cfgs map[string]MCPServerConfig) func() {
 	servers := make([]*mcpServer, 0, len(cfgs))
 	connected := 0
 	for name, cfg := range cfgs {
-		srv := newMCPServer(name, cfg)
+		srv := newMCPServerForRuntime(rt, name, cfg)
 		servers = append(servers, srv)
 		count, err := srv.connect()
 		initialConnected := err == nil
@@ -309,7 +309,7 @@ func startMCPServers(cfgs map[string]MCPServerConfig) func() {
 		go srv.supervise(initialConnected)
 	}
 	if connected > 0 {
-		buildToolSchemas()
+		rt.ToolRegistry().buildSchemas()
 	}
 	return func() {
 		done := make(chan struct{})
@@ -330,9 +330,17 @@ func startMCPServers(cfgs map[string]MCPServerConfig) func() {
 // newMCPServer builds a supervisor. Session and process fields stay nil until
 // the first successful connection.
 func newMCPServer(name string, cfg MCPServerConfig) *mcpServer {
+	return newMCPServerForRuntime(DefaultRuntime(), name, cfg)
+}
+
+func newMCPServerForRuntime(rt *Runtime, name string, cfg MCPServerConfig) *mcpServer {
+	if rt == nil {
+		rt = DefaultRuntime()
+	}
 	return &mcpServer{
 		name:   name,
 		owner:  "mcp:" + name,
+		rt:     rt,
 		cfg:    cfg,
 		stopCh: make(chan struct{}),
 		doneCh: make(chan struct{}),
@@ -876,7 +884,7 @@ func (s *mcpServer) publishTools(tools []*mcp.Tool) {
 		local := s.name + "_" + t.Name
 		if s.cfg.NoPrefix {
 			local = t.Name
-			if isBuiltinToolName(local) { // never clobber a built-in
+			if isBuiltinToolNameForRuntime(s.rt, local) { // never clobber a built-in
 				local = s.name + "_" + t.Name
 			}
 		}
@@ -888,7 +896,7 @@ func (s *mcpServer) publishTools(tools []*mcp.Tool) {
 		if !allowed {
 			continue
 		}
-		if !canClaimToolName(s.owner, local) {
+		if !s.rt.ToolRegistry().canClaim(s.owner, local) {
 			skipped[local] = true
 			continue
 		}
@@ -902,12 +910,13 @@ func (s *mcpServer) publishTools(tools []*mcp.Tool) {
 			Desc:      desc,
 			RawSchema: schema,
 			Handler: func(sb *Sandbox, a toolArgs) string {
+				rt := a.runtime()
 				if !autoApprove && !assumeYes {
 					detail := fmt.Sprintf("MCP tool %s from server %s", remoteName, serverName)
 					emitLineC(cCyan, "  ⚙ "+core.LogSafe(localName)+": "+core.LogSafe(detail))
 					notifyApproval("MCP tool: " + localName)
 					argsJSON, _ := json.Marshal(a.public())
-					if approvals.requestWithoutAlways("call MCP tool "+remoteName+" from "+serverName+"?\n"+string(argsJSON), localName) == approveDeny {
+					if rt.Approvals().requestWithoutAlways("call MCP tool "+remoteName+" from "+serverName+"?\n"+string(argsJSON), localName) == approveDeny {
 						return "User declined to call the MCP tool " + localName + "."
 					}
 				}
@@ -917,12 +926,12 @@ func (s *mcpServer) publishTools(tools []*mcp.Tool) {
 		readOnly[local] = ro
 	}
 
-	skippedByRegistry := replaceOwnedTools(s.owner, defs, readOnly)
+	skippedByRegistry := s.rt.ToolRegistry().replaceOwned(s.owner, defs, readOnly)
 	s.mu.Lock()
 	stopping := s.stopping
 	s.mu.Unlock()
 	if stopping {
-		unregisterOwnedTools(s.owner)
+		s.rt.ToolRegistry().unregisterOwned(s.owner)
 	}
 	for _, name := range skippedByRegistry {
 		if !skipped[name] {
@@ -1028,7 +1037,7 @@ func (s *mcpServer) stop() {
 			attemptUntrack()
 		}
 		if s.owner != "" {
-			unregisterOwnedTools(s.owner)
+			s.rt.ToolRegistry().unregisterOwned(s.owner)
 		}
 		if attemptDone != nil {
 			select {

@@ -647,8 +647,7 @@ func Run(opts Options) int {
 	// The default is distilled per-turn context. A nil pointer means the
 	// config omitted the key; explicit false is the persistent opt-out.
 	setRuntimeContextV2(cfg.ContextV2 == nil || *cfg.ContextV2)
-	budgetMinutes = cfg.BudgetMinutes
-	budgetKTokens = cfg.BudgetKTokens
+	DefaultRuntime().SetBudgetConfig(cfg.BudgetMinutes, cfg.BudgetKTokens)
 	setRuntimeVerifyCommand(cfg.VerifyCommand)
 	assumeYes = *yesFlag
 	forceEval = *forceEvalFlag
@@ -656,7 +655,7 @@ func Run(opts Options) int {
 		notifySec = *cfg.NotifySec
 	}
 	setRuntimeCheckpointsOff(cfg.NoCheckpoints)
-	hooks = cfg.Hooks
+	DefaultRuntime().SetHooks(cfg.Hooks)
 	if cfg.MaxFixAttempts > 0 {
 		maxFixAttempts = cfg.MaxFixAttempts
 	}
@@ -752,24 +751,26 @@ func Run(opts Options) int {
 	}
 	sessionStart = time.Now()           // session budget clock
 	completerRoot, curRoot = root, root // completion and hooks resolve against the workdir
-	loadCustomCommands(root)            // /<name> templates from .agent/commands/
-	loadAgentRoles(root)                // spawn_task roles from .agent/agents/
+	DefaultRuntime().SetRoot(root)
+	loadCustomCommands(root) // /<name> templates from .agent/commands/
+	loadAgentRoles(root)     // spawn_task roles from .agent/agents/
 	commandToolReadOnlyNames = append([]string(nil), cfg.ReadOnlyTools...)
 	commandToolAutoApproveNames = append([]string(nil), cfg.AutoApproveTools...)
 	priceInPerM, priceOutPerM = cfg.PriceInPerM, cfg.PriceOutPerM // cost estimation in /stats (0 = local/free, no cost shown)
-	core.EmbedModel = cfg.EmbedModel                              // embedding model for code_search
-	runToolRegistrations()                                        // decision/structured/embed tools, wired via cmd
+	DefaultRuntime().SetPricing(cfg.PriceInPerM, cfg.PriceOutPerM)
+	core.EmbedModel = cfg.EmbedModel // embedding model for code_search
+	runToolRegistrations()           // decision/structured/embed tools, wired via cmd
 
 	// External MCP tool servers from config: each one's tools join the
 	// registry alongside the built-ins. Failures warn and continue — the
 	// agent works without them.
-	snapshotBuiltinTools() // record built-in names before MCP registration
-	stopMCP := startMCPServers(cfg.MCPServers)
+	snapshotBuiltinToolsForRuntime(DefaultRuntime()) // record built-in names before MCP registration
+	stopMCP := startMCPServersForRuntime(DefaultRuntime(), cfg.MCPServers)
 	defer stopMCP()
 
 	// Command tools load LAST so their shadow-check sees every built-in,
 	// structured, embed, MCP tools already registered.
-	loadCommandTools(root) // user tools from .agent/tools/*.json
+	loadCommandToolsForRuntime(DefaultRuntime(), root) // user tools from .agent/tools/*.json
 
 	// Stdin ownership and Ctrl+C handling start before ANY mode runs: a -p
 	// run without -yes still prompts y/N on mutating commands, and that

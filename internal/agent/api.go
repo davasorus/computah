@@ -59,7 +59,11 @@ var (
 // currentReasoningEffort applies the request-scoped plan policy to the
 // process-level effort configuration.
 func currentReasoningEffort(policy turnPolicy) string {
-	normal, plan := runtimeEfforts()
+	return currentReasoningEffortForRuntime(DefaultRuntime(), policy)
+}
+
+func currentReasoningEffortForRuntime(rt *Runtime, policy turnPolicy) string {
+	normal, plan := rt.Efforts()
 	if policy.plan && plan != "" {
 		return plan
 	}
@@ -181,7 +185,11 @@ var apiKey string
 // setAuth adds the Bearer header when an API key is configured. A no-op for
 // local servers, so unauthenticated endpoints see no new header.
 func setAuth(req *http.Request) {
-	if key := runtimeAPIKey(); key != "" {
+	setAuthForRuntime(req, DefaultRuntime())
+}
+
+func setAuthForRuntime(req *http.Request, rt *Runtime) {
+	if key := rt.APIKey(); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 }
@@ -218,13 +226,18 @@ func chat(ctx context.Context, baseURL, model string, messages []Message, onToke
 }
 
 func chatWithCallbacks(ctx context.Context, baseURL, model string, messages []Message, onToken func(string), cb streamCallbacks, policy turnPolicy) (Message, string, error) {
+	return chatWithCallbacksSession(ctx, RuntimeFromContext(ctx), SessionFromContext(ctx), baseURL, model, messages, onToken, cb, policy)
+}
+
+func chatWithCallbacksSession(ctx context.Context, rt *Runtime, session *Session, baseURL, model string, messages []Message, onToken func(string), cb streamCallbacks, policy turnPolicy) (Message, string, error) {
+	ctx = withSessionContext(ctx, rt, session)
 	req := ChatRequest{
 		Model:           model,
 		Messages:        wireMessages(messages),
-		Tools:           currentTools(policy),
+		Tools:           rt.ToolRegistry().currentTools(policy),
 		Stream:          true,
 		MaxTokens:       maxGenTokens,
-		ReasoningEffort: currentReasoningEffort(policy),
+		ReasoningEffort: currentReasoningEffortForRuntime(rt, policy),
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -238,7 +251,7 @@ func chatWithCallbacks(ctx context.Context, baseURL, model string, messages []Me
 		return Message{}, "", &ChatError{Kind: ErrKindEncode, Retryable: false, Err: err}
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	setAuth(httpReq)
+	setAuthForRuntime(httpReq, rt)
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
 		kind := ErrKindConnection
@@ -285,7 +298,7 @@ func chatWithCallbacks(ctx context.Context, baseURL, model string, messages []Me
 	}
 	genTok := (len(msg.Content) + toolCallChars(msg)) / 4
 	thinkTok := think.chars / 4
-	stats.record(promptTok, genTok, thinkTok, firstByte.Sub(start), end.Sub(start))
+	session.stats.record(promptTok, genTok, thinkTok, firstByte.Sub(start), end.Sub(start))
 	if statsTrace {
 		// Per-request line (eval mode): the KV-cache diagnostic. With prefix
 		// reuse working, ttfb collapses after request 1 of a turn because

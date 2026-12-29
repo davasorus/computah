@@ -44,6 +44,9 @@ type SessionController struct {
 	shutdownMu sync.Mutex
 	mu         sync.RWMutex
 
+	rt      *Runtime
+	session *Session
+
 	baseURL  string
 	model    string
 	messages []Message
@@ -70,19 +73,70 @@ type SessionController struct {
 }
 
 // NewSessionController creates a controller with a defensive copy of the
-// initial transcript.
+// initial transcript. It uses the default process Runtime and a fresh
+// session.
 func NewSessionController(baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) *SessionController {
+	return NewSessionControllerWithRuntime(DefaultRuntime(), baseURL, model, sb, st, messages)
+}
+
+// NewSessionControllerWithRuntime creates a controller bound to one Runtime.
+// Use it to run multiple isolated sessions in one process.
+func NewSessionControllerWithRuntime(rt *Runtime, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) *SessionController {
+	if rt == nil {
+		rt = DefaultRuntime()
+	}
+	return newSessionControllerWithSession(rt, rt.NewSession(), baseURL, model, sb, st, messages)
+}
+
+// NewSessionControllerWithSession creates a controller with an explicit
+// Session. Tests use it to verify session isolation.
+func NewSessionControllerWithSession(rt *Runtime, session *Session, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) *SessionController {
+	return newSessionControllerWithSession(rt, session, baseURL, model, sb, st, messages)
+}
+
+func newSessionControllerWithSession(rt *Runtime, session *Session, baseURL, model string, sb *Sandbox, st *SessionStore, messages []Message) *SessionController {
 	if sb == nil {
 		sb = &Sandbox{}
 	}
 	sb.SetBackupStore(st)
+	if rt == nil {
+		rt = DefaultRuntime()
+	}
+	if session == nil {
+		session = rt.NewSession()
+	}
+	if baseURL == "" {
+		baseURL = rt.BaseURL()
+	}
+	if model == "" {
+		model = rt.Model()
+	}
 	return &SessionController{
+		rt:       rt,
+		session:  session,
 		baseURL:  baseURL,
 		model:    model,
 		sb:       sb,
 		st:       st,
 		messages: append([]Message(nil), messages...),
 	}
+}
+
+// Runtime returns the process-scoped runtime for this controller.
+func (c *SessionController) Runtime() *Runtime { return c.rt }
+
+// Session returns the conversation-scoped state for this controller.
+func (c *SessionController) Session() *Session { return c.session }
+
+// SetSession attaches state created by Runtime.NewSession. It is primarily a
+// test seam for constructing a controller with known session state.
+func (c *SessionController) SetSession(s *Session) {
+	c.mu.Lock()
+	if s == nil {
+		s = c.rt.NewSession()
+	}
+	c.session = s
+	c.mu.Unlock()
 }
 
 // HandleCommandRequest reports whether a command is available in this
@@ -238,7 +292,14 @@ func (c *SessionController) PersistMessage(m Message) {
 func (c *SessionController) Checkpoint(prompt string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	takeCheckpointInto(&c.cp, c.sb.Root, prompt)
+	c.takeCheckpointLocked(prompt)
+}
+
+func (c *SessionController) takeCheckpointLocked(prompt string) {
+	if c.rt.CheckpointsOff() {
+		return
+	}
+	takeCheckpointIntoWithPolicy(c.rt, &c.cp, c.sb.Root, prompt)
 }
 
 // Checkpoints returns a snapshot of this session's checkpoint history.
@@ -282,7 +343,7 @@ func (c *SessionController) Commit(root string) {
 
 // SetCheckpointsOff applies the process-level no_checkpoints setting.
 func (c *SessionController) SetCheckpointsOff(off bool) {
-	setRuntimeCheckpointsOff(off)
+	c.rt.SetCheckpointsOff(off)
 }
 
 // Submit executes a keyboard-sourced input line. Use SubmitInput when the
@@ -364,7 +425,7 @@ func (c *SessionController) runPlanLocked(task string) TurnResult {
 	c.Checkpoint("plan: " + task)
 	turnStart := time.Now()
 	modifiedBefore := c.sb.MutationSeq()
-	messages, turnErr := runPlanContextTurnResult(ctx, c.baseURL, planModelFor(c.Model()), c.Model(), c.sb, c.st, c.Snapshot(), task)
+	messages, turnErr := runPlanContextTurnResultSession(ctx, c.rt, c.session, c.baseURL, c.planModelForRuntime(), c.Model(), c.sb, c.st, c.Snapshot(), task)
 	c.Replace(messages)
 	c.Persist()
 	if turnErr == nil && ctx.Err() == nil {
@@ -377,7 +438,7 @@ func (c *SessionController) runPlanLocked(task string) TurnResult {
 		return TurnResult{Messages: c.Snapshot(), Handled: true, Err: turnErr}
 	}
 	notifyTurnDone(time.Since(turnStart))
-	checkBudget()
+	c.session.checkBudget()
 	c.runPostTurnHook(ctx)
 	c.autoCompact(ctx)
 	if fn := c.observer(); fn != nil {
@@ -387,7 +448,7 @@ func (c *SessionController) runPlanLocked(task string) TurnResult {
 }
 
 func (c *SessionController) runPostTurnHook(ctx context.Context) {
-	out, ok := runHookContext(ctx, "post_turn", nil)
+	out, ok := runHookContextForRuntime(ctx, c.rt, "post_turn", nil)
 	if !ok {
 		core.EmitStatusC(cYellow, "  (post_turn hook failed)\n"+tail(out, 1024))
 	} else if strings.TrimSpace(out) != "" {
@@ -515,7 +576,7 @@ func (c *SessionController) runPromptAttempt(text, checkpointPrompt string, sour
 	c.retry.valid = false
 	c.mu.Unlock()
 	notifyTurnDone(time.Since(turnStart))
-	checkBudget()
+	c.session.checkBudget()
 	c.runPostTurnHook(ctx)
 	c.autoCompact(ctx)
 	if fn := c.observer(); fn != nil {
@@ -547,30 +608,29 @@ func (c *SessionController) autoCompact(ctx context.Context) {
 	if len(messages) <= 1 || estimateTokens(messages) <= autoCompactTokens {
 		return
 	}
-	fresh := Compact(c.baseURL, auxModelFor(), messages, c.st)
+	fresh := CompactForSession(ctx, c.rt, c.session, c.baseURL, c.rt.AuxModel(), messages, c.st)
 	c.Replace(fresh)
 	c.Persist()
 }
 
 func (c *SessionController) turnModel(input string) string {
-	return modelForTurnWith(c.Model(), input)
+	return c.rt.ModelForTurn(turnPolicy{}, c.Model(), input)
 }
 
-// planModelFor resolves the model for plan exploration from the controller's
-// base model without consulting mutable plan-mode state.
-func planModelFor(base string) string {
-	return modelForTurnPolicy(turnPolicy{plan: true}, base, "")
+// planModelForRuntime resolves the plan model for a controller's runtime.
+func (c *SessionController) planModelForRuntime() string {
+	return c.rt.ModelForTurn(turnPolicy{plan: true}, c.Model(), "")
 }
 
 func (c *SessionController) runTurnResultPolicyContext(ctx context.Context, model string, messages []Message, st *SessionStore, policy turnPolicy) ([]Message, error) {
-	return runTurnContextResultWithPolicy(ctx, c.baseURL, model, c.sb, st, messages, policy)
+	return runTurnContextResultWithPolicySession(ctx, c.rt, c.session, c.baseURL, model, c.sb, st, messages, policy)
 }
 
 func (c *SessionController) runVerifyResultContext(ctx context.Context, model string, messages []Message, st *SessionStore, modifiedBefore int) ([]Message, error) {
-	if runtimeVerifyCommand() == "" || c.sb.MutationSeq() == modifiedBefore {
+	if c.rt.VerifyCommand() == "" || c.sb.MutationSeq() == modifiedBefore {
 		return messages, nil
 	}
-	return runVerifyContextLoopResult(ctx, c.baseURL, model, c.sb, st, messages, modifiedBefore)
+	return runVerifyContextLoopResultSession(ctx, c.rt, c.session, c.baseURL, model, c.sb, st, messages, modifiedBefore)
 }
 
 // RunShell executes a user shell escape and adds its output to context.
@@ -688,7 +748,7 @@ func (c *SessionController) Verify() TurnResult {
 }
 
 func (c *SessionController) verifyLocked() TurnResult {
-	verifyCmd := runtimeVerifyCommand()
+	verifyCmd := c.rt.VerifyCommand()
 	if verifyCmd == "" {
 		out := `no verify command configured — set "verify_command" in ~/.agent/config.json`
 		core.EmitStatus(out)

@@ -31,18 +31,16 @@ type StatsSnapshot struct {
 	CostUSD    float64 // estimated session cost; 0 when pricing isn't configured
 }
 
-// Stats returns a locked snapshot of the current stats recorder.
 func Stats() StatsSnapshot {
-	stats.mu.Lock()
-	defer stats.mu.Unlock()
-	return StatsSnapshot{
-		Requests:   stats.requests,
-		PromptTk:   stats.promptTk,
-		GenTk:      stats.genTk,
-		ThinkTk:    stats.thinkTk,
-		LastTTFBms: stats.lastTTFB.Milliseconds(),
-		CostUSD:    stats.sessionCostUSD(),
+	return compatSession.statsSnapshot()
+}
+
+// StatsForSession returns a locked snapshot for one session.
+func StatsForSession(s *Session) StatsSnapshot {
+	if s == nil {
+		s = compatSession
 	}
+	return s.statsSnapshot()
 }
 
 // TodoItem is one entry in the agent's working todo list.
@@ -72,16 +70,41 @@ func BranchStatus(root string) string {
 
 // Todos returns a copy of the current todo list.
 func Todos() []TodoItem {
-	return currentTodos()
+	return compatSession.currentTodos()
+}
+
+// TodosForSession returns the todo list for one session.
+func TodosForSession(s *Session) []TodoItem {
+	if s == nil {
+		s = compatSession
+	}
+	return s.currentTodos()
 }
 
 // ApprovalDecision mirrors the internal approval outcome type for the web UI.
 type ApprovalDecision = approvalDecision
 
+// SetApprovalWeb routes tool approvals to the browser (headless mode).
+func SetApprovalWeb() { DefaultRuntime().Approvals().setMode(approvalWeb) }
+
+// SetApprovalTUI routes tool approvals through the Bubble Tea owner. The
+// handler must send the request to the TUI event loop and return the
+// user's decision. It must not read terminal stdin. allowAlways is false
+// when the action has no durable approval rule.
+func SetApprovalTUI(handler func(id, prompt, tool string, allowAlways bool) ApprovalDecision) {
+	if handler == nil {
+		setTUIApprovalHandler(nil)
+		return
+	}
+	setTUIApprovalHandler(func(id, prompt, tool string, allowAlways bool) approvalDecision {
+		return handler(id, prompt, tool, allowAlways)
+	})
+}
+
 // SubmitWebApproval resolves a pending browser-routed approval and reports
 // whether the action permits the requested durable approval.
 func SubmitWebApproval(id string, d ApprovalDecision) ApprovalAnswer {
-	return approvals.answerWeb(id, d)
+	return DefaultRuntime().Approvals().answerWeb(id, d)
 }
 
 // AnswerWebApproval resolves a pending browser-routed approval. Returns true if
@@ -100,24 +123,7 @@ type WebApproval struct {
 
 // PendingWebApproval returns the approval currently waiting for a browser
 // answer. It lets a reconnecting dashboard restore the prompt (WEB-3).
-func PendingWebApproval() (WebApproval, bool) { return approvals.pendingSnapshot() }
-
-// SetApprovalWeb routes tool approvals to the browser (headless mode).
-func SetApprovalWeb() { setApprovalMode(approvalWeb) }
-
-// SetApprovalTUI routes tool approvals through the Bubble Tea owner. The
-// handler must send the request to the TUI event loop and return the
-// user's decision. It must not read terminal stdin. allowAlways is false
-// when the action has no durable approval rule.
-func SetApprovalTUI(handler func(id, prompt, tool string, allowAlways bool) ApprovalDecision) {
-	if handler == nil {
-		setTUIApprovalHandler(nil)
-		return
-	}
-	setTUIApprovalHandler(func(id, prompt, tool string, allowAlways bool) approvalDecision {
-		return handler(id, prompt, tool, allowAlways)
-	})
-}
+func PendingWebApproval() (WebApproval, bool) { return DefaultRuntime().Approvals().pendingSnapshot() }
 
 // SetApprovalTerminal restores terminal approval for non-TUI callers.
 func SetApprovalTerminal() { setTUIApprovalHandler(nil) }
@@ -395,14 +401,20 @@ func CurrentDashboardState() DashboardState {
 	c := activeController.ctrl
 	generation := activeController.generation
 	activeController.RUnlock()
-	st := DashboardState{Todos: Todos(), Generation: generation}
+	st := DashboardState{Generation: generation}
 	if c != nil {
 		c.mu.RLock()
 		st.Model = c.model
 		st.Busy = c.opCancel != nil
 		c.mu.RUnlock()
 		st.CanCancel = st.Busy
+		st.Todos = c.Session().currentTodos()
+		if p, ok := c.Runtime().Approvals().pendingSnapshot(); ok {
+			st.Approval = &p
+		}
+		return st
 	}
+	st.Todos = Todos()
 	if p, ok := PendingWebApproval(); ok {
 		st.Approval = &p
 	}

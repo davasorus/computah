@@ -39,6 +39,28 @@ type statsRecorder struct {
 
 var stats statsRecorder
 
+// legacyStatsSnapshot reads the compatibility stats recorder.
+func legacyStatsSnapshot() StatsSnapshot {
+	stats.mu.Lock()
+	defer stats.mu.Unlock()
+	return StatsSnapshot{
+		Requests:   stats.requests,
+		PromptTk:   stats.promptTk,
+		GenTk:      stats.genTk,
+		ThinkTk:    stats.thinkTk,
+		LastTTFBms: stats.lastTTFB.Milliseconds(),
+		CostUSD:    stats.sessionCostUSD(),
+	}
+}
+
+// priceForRuntime returns pricing from the Runtime that owns a session.
+func priceForRuntime(rt *Runtime) (in, out float64) {
+	if rt == nil {
+		rt = DefaultRuntime()
+	}
+	return rt.Pricing()
+}
+
 // priceInPerM / priceOutPerM are USD per 1,000,000 tokens for input (prompt)
 // and output (generated + reasoning), set from config at startup. Both zero
 // for local/free servers, which suppresses the cost line entirely — so the
@@ -57,6 +79,13 @@ func pricingEnabled() bool { return priceInPerM > 0 || priceOutPerM > 0 }
 func (s *statsRecorder) sessionCostUSD() float64 {
 	in := float64(s.promptTk) / 1e6 * priceInPerM
 	out := float64(s.genTk+s.thinkTk) / 1e6 * priceOutPerM
+	return in + out
+}
+
+func (s *statsRecorder) sessionCostUSDForRuntime(rt *Runtime) float64 {
+	priceIn, priceOut := priceForRuntime(rt)
+	in := float64(s.promptTk) / 1e6 * priceIn
+	out := float64(s.genTk+s.thinkTk) / 1e6 * priceOut
 	return in + out
 }
 
@@ -82,6 +111,10 @@ func (s *statsRecorder) record(promptTok, genTok, thinkTok int, ttfb, total time
 func (s *statsRecorder) render() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.renderLocked()
+}
+
+func (s *statsRecorder) renderLocked() string {
 	if s.requests == 0 {
 		return "no requests yet this session\n"
 	}
@@ -101,6 +134,39 @@ func (s *statsRecorder) render() string {
 	if pricingEnabled() {
 		fmt.Fprintf(&b, "estimated cost: $%.4f this session (in $%.2f/M · out $%.2f/M; reasoning billed as output)\n",
 			s.sessionCostUSD(), priceInPerM, priceOutPerM)
+	}
+	b.WriteString("(tokens are chars/4 estimates; TTFB ≈ prompt processing; \"thought\" = reasoning tokens the model burned before answering — the main cost of a reasoning model)\n")
+	return b.String()
+}
+
+func (s *statsRecorder) renderForRuntime(rt *Runtime) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	in, out := priceForRuntime(rt)
+	return s.renderWithPricing(in, out)
+}
+
+func (s *statsRecorder) renderWithPricing(priceIn, priceOut float64) string {
+	if s.requests == 0 {
+		return "no requests yet this session\n"
+	}
+	rate := func(tok int, d time.Duration) string {
+		if d <= 0 {
+			return "-"
+		}
+		return fmt.Sprintf("%.1f tok/s", float64(tok)/d.Seconds())
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "session: %d request(s) · ~%dk sent · %d thought · %d generated (%s incl. thinking) · avg TTFB %s\n",
+		s.requests, s.promptTk/1000, s.thinkTk, s.genTk, rate(s.genTk+s.thinkTk, s.genDur),
+		(s.ttfbDur / time.Duration(s.requests)).Round(100*time.Millisecond))
+	fmt.Fprintf(&b, "last request: ~%dk sent · %d thought · %d generated · TTFB %s\n",
+		s.lastPrompt/1000, s.lastThink, s.lastGen,
+		s.lastTTFB.Round(100*time.Millisecond))
+	if priceIn > 0 || priceOut > 0 {
+		cost := float64(s.promptTk)/1e6*priceIn + float64(s.genTk+s.thinkTk)/1e6*priceOut
+		fmt.Fprintf(&b, "estimated cost: $%.4f this session (in $%.2f/M · out $%.2f/M; reasoning billed as output)\n",
+			cost, priceIn, priceOut)
 	}
 	b.WriteString("(tokens are chars/4 estimates; TTFB ≈ prompt processing; \"thought\" = reasoning tokens the model burned before answering — the main cost of a reasoning model)\n")
 	return b.String()

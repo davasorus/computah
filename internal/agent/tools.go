@@ -72,6 +72,12 @@ func (a toolArgs) context() context.Context {
 	return RuntimeContext()
 }
 
+// runtime returns the Runtime that owns the current tool call.
+func (a toolArgs) runtime() *Runtime { return RuntimeFromContext(a.context()) }
+
+// session returns the Session that owns the current tool call.
+func (a toolArgs) session() *Session { return SessionFromContext(a.context()) }
+
 // publicArgs removes internal dispatch metadata before arguments are sent to
 // an external MCP server or command-tool process.
 func (a toolArgs) public() map[string]any {
@@ -103,6 +109,11 @@ var toolByName = map[string]Tool{}
 // read-only classification map. MCP supervision updates tools from a
 // background goroutine while a turn builds requests and executes calls.
 var registryMu sync.RWMutex
+
+// defaultToolRegistry is the compatibility view of the package-level
+// registry. New runtimes created with NewRuntime get isolated registries;
+// the default runtime and legacy callers use this one.
+// Its declaration lives in registry.go.
 
 // replaceOwnedTools atomically replaces the tools owned by owner. MCP
 // reconnects use this to remove stale tool names before publishing the
@@ -279,7 +290,6 @@ func setToolReadOnly(name string, readOnly bool) {
 	}
 }
 
-// tools is the JSON-schema payload sent to the model, derived from registry.
 var tools []map[string]any
 
 func buildToolSchemas() {
@@ -781,6 +791,20 @@ func runHookContext(ctx context.Context, name string, values map[string]string) 
 	return runHookWithEnvContext(ctx, cmdStr, values)
 }
 
+// runHookContextForRuntime executes a runtime-configured hook under the
+// active turn context.
+func runHookContextForRuntime(ctx context.Context, rt *Runtime, name string, values map[string]string) (string, bool) {
+	if rt == nil {
+		rt = DefaultRuntime()
+	}
+	hooks := rt.Hooks()
+	cmdStr, ok := hooks[name]
+	if !ok || strings.TrimSpace(cmdStr) == "" {
+		return "", true
+	}
+	return runHookWithEnvContext(ctx, cmdStr, values)
+}
+
 func commandEnvironment() []string {
 	env := make([]string, 0, len(os.Environ()))
 	for _, entry := range os.Environ() {
@@ -851,6 +875,21 @@ func setTodos(items []todoItem) {
 	core.EmitState(CurrentDashboardState())
 }
 
+// setTodosForSession updates the todo list owned by one session.
+func setTodosForSession(s *Session, items []todoItem) {
+	if s == nil {
+		s = compatSession
+	}
+	s.setTodos(items)
+}
+
+func currentTodosForSession(s *Session) []todoItem {
+	if s == nil {
+		s = compatSession
+	}
+	return s.currentTodos()
+}
+
 func currentTodos() []todoItem {
 	todosState.RLock()
 	defer todosState.RUnlock()
@@ -868,15 +907,16 @@ func (s *Sandbox) toolUpdateTodos(a toolArgs) string {
 	if err := json.Unmarshal(raw, &items); err != nil {
 		return "ERROR: todos must be an array of {text, done}"
 	}
+	session := a.session()
 	if len(items) == 0 {
-		setTodos(nil)
+		setTodosForSession(session, nil)
 		return "OK: todo list cleared"
 	}
 	if len(items) > 20 {
 		return "ERROR: keep the checklist to 20 items or fewer — group steps"
 	}
-	setTodos(items)
-	renderTodos()
+	setTodosForSession(session, items)
+	renderTodosForSession(session)
 	done := 0
 	for _, t := range items {
 		if t.Done {
@@ -886,13 +926,13 @@ func (s *Sandbox) toolUpdateTodos(a toolArgs) string {
 	return fmt.Sprintf("OK: checklist updated — %d/%d done", done, len(items))
 }
 
-func renderTodos() {
-	emitLine(renderTodoLines())
+func renderTodosForSession(s *Session) {
+	emitLine(renderTodoLinesForSession(s))
 }
 
-func renderTodoLines() string {
+func renderTodoLinesForSession(s *Session) string {
 	var b strings.Builder
-	for _, t := range currentTodos() {
+	for _, t := range currentTodosForSession(s) {
 		if t.Done {
 			b.WriteString("    ☑ " + t.Text + "\n")
 		} else {
@@ -1001,6 +1041,9 @@ func (s *Sandbox) execute(name string, args map[string]any, announce bool, polic
 }
 
 func (s *Sandbox) executeContext(ctx context.Context, name string, args map[string]any, announce bool, policy turnPolicy) (result string) {
+	rt := RuntimeFromContext(ctx)
+	session := SessionFromContext(ctx)
+	ctx = withSessionContext(ctx, rt, session)
 	defer func() {
 		if r := recover(); r != nil {
 			result = fmt.Sprintf("ERROR: tool %s panicked: %v", name, r)
@@ -1010,11 +1053,11 @@ func (s *Sandbox) executeContext(ctx context.Context, name string, args map[stri
 			emitToolResultSummary(name, result)
 		}
 	}()
-	t, ok := lookupRegisteredTool(name)
+	t, ok := rt.ToolRegistry().lookup(name)
 	if !ok {
 		return "ERROR: unknown tool " + name
 	}
-	if policy.plan && !toolIsReadOnly(name) && name != "update_todos" {
+	if policy.plan && !rt.ToolRegistry().isReadOnly(name) && name != "update_todos" {
 		emitLineC(cYellow, "  ✗ blocked (plan mode): "+core.LogSafe(name))
 		return "ERROR: plan mode is read-only — no modifications until the user approves the plan. Include this step in the plan instead."
 	}
@@ -1165,7 +1208,7 @@ func (s *Sandbox) toolWriteFile(a toolArgs) string {
 		emitLineC(cGreen, fmt.Sprintf("  ✏ created %s (%d bytes)", path, len(content)))
 	}
 	result := fmt.Sprintf("OK: wrote %d bytes to %s%s", len(content), rel, overwriteDiff)
-	if out, ok := runHookContext(a.context(), "post_edit", map[string]string{"file": path}); !ok {
+	if out, ok := runHookContextForRuntime(a.context(), a.runtime(), "post_edit", map[string]string{"file": path}); !ok {
 		result += "\nWARNING — post_edit hook failed:\n" + tail(out, 2048)
 	}
 	return result
@@ -1238,7 +1281,7 @@ func (s *Sandbox) toolEditFile(a toolArgs) string {
 	if d := renderDiff(hunks, false, 40); d != "" {
 		result += "\nDiff of the change:\n" + tail(d, 2048)
 	}
-	if out, ok := runHookContext(a.context(), "post_edit", map[string]string{"file": path}); !ok {
+	if out, ok := runHookContextForRuntime(a.context(), a.runtime(), "post_edit", map[string]string{"file": path}); !ok {
 		result += "\nWARNING — post_edit hook failed:\n" + tail(out, 2048)
 	}
 	return result
@@ -1589,7 +1632,7 @@ func (s *Sandbox) toolFetchURL(a toolArgs) string {
 	} else {
 		emitLineC(cCyan, "  🌐 "+core.LogSafe(raw))
 		notifyApproval("fetch " + raw)
-		if approvals.requestWithoutAlways(raw, "fetch") == approveDeny {
+		if a.runtime().Approvals().requestWithoutAlways(raw, "fetch") == approveDeny {
 			emitLine("    (declined)")
 			return "User declined to fetch this URL."
 		}
@@ -1745,6 +1788,7 @@ func (s *Sandbox) AuthorizeCommand(cmdStr string) string {
 
 // AuthorizeCommandContext is AuthorizeCommand with the active turn context.
 func (s *Sandbox) AuthorizeCommandContext(ctx context.Context, cmdStr string) string {
+	rt := RuntimeFromContext(ctx)
 	// Human in the loop: mutating commands need explicit approval.
 	// Read-only commands on the allowlist run without the prompt.
 	if builtinAutoApprovedIn(cmdStr, s.Root) {
@@ -1756,7 +1800,7 @@ func (s *Sandbox) AuthorizeCommandContext(ctx context.Context, cmdStr string) st
 	} else {
 		emitLineC(cDim, commandStatusLine("  $ ", cmdStr, ""))
 		notifyApproval("run: " + cmdStr)
-		switch approvals.requestCommand(cmdStr, s.Root) {
+		switch rt.Approvals().requestCommand(cmdStr, s.Root) {
 		case approveOnce:
 			emitLine("    ✓ approved: run once")
 		case approveAlways:
@@ -1771,7 +1815,7 @@ func (s *Sandbox) AuthorizeCommandContext(ctx context.Context, cmdStr string) st
 			return "User declined to run this command. Do not retry it; ask the user what to do instead if needed."
 		}
 	}
-	if out, ok := runHookContext(ctx, "pre_command", map[string]string{"cmd": cmdStr}); !ok {
+	if out, ok := runHookContextForRuntime(ctx, rt, "pre_command", map[string]string{"cmd": cmdStr}); !ok {
 		emitLineC(cYellow, "  ✗ blocked by pre_command hook")
 		return "ERROR: blocked by the user's pre_command hook:\n" + tail(out, 2048)
 	}

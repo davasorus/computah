@@ -635,6 +635,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// the status bar context/branch indicators once per second.
 		m.todos = append(m.todos[:0], agent.Todos()...)
 		if m.owner != nil {
+			m.todos = append(m.todos[:0], agent.TodosForSession(m.owner.ctrl.Session())...)
 			used, budget := agent.ContextSnapshot(m.owner.snapshot())
 			m.statusCtx = fmt.Sprintf("~%dk/%dk", used/1000, budget/1000)
 			if m.statusPoll%5 == 0 {
