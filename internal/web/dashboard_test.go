@@ -20,12 +20,12 @@ func TestDashboardFanOutAndRing(t *testing.T) {
 	// Pre-load ring, then connect: a new client should get the backfill.
 	d.OnEvent(core.Event{Kind: core.EvLine, Text: "old-1"})
 	d.OnEvent(core.Event{Kind: core.EvLine, Text: "old-2"})
-	c := d.addClient()
+	c := d.addClient(0)
 	got := []string{}
 	for i := 0; i < 2; i++ {
 		select {
 		case e := <-c.ch:
-			got = append(got, e.Text)
+			got = append(got, e.Event.Text)
 		case <-time.After(time.Second):
 			t.Fatal("expected backfill event")
 		}
@@ -37,7 +37,7 @@ func TestDashboardFanOutAndRing(t *testing.T) {
 	d.OnEvent(core.Event{Kind: core.EvToolCall, Tool: "read_file", Text: "x"})
 	select {
 	case e := <-c.ch:
-		if e.Tool != "read_file" {
+		if e.Event.Tool != "read_file" {
 			t.Fatalf("live event wrong: %+v", e)
 		}
 	case <-time.After(time.Second):
@@ -137,7 +137,7 @@ func TestBoundedEventPreservesUTF8AndMarksTruncation(t *testing.T) {
 
 func TestDashboardDropCounterIncrementsForSlowClient(t *testing.T) {
 	d := &dashboard{clients: map[*dashClient]bool{}}
-	c := &dashClient{ch: make(chan core.Event), done: make(chan struct{})}
+	c := &dashClient{ch: make(chan dashEvent), done: make(chan struct{})}
 	d.clients[c] = true
 	d.OnEvent(core.Event{Kind: core.EvLine, Text: "drop me"})
 	if got := d.DropCount(); got != 1 {

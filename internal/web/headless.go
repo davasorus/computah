@@ -60,8 +60,11 @@ func RunHeadless(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStor
 	}()
 
 	ctrl := agent.NewSessionController(baseURL, model, sb, st, messages)
+	agent.SetActiveController(ctrl)
+	defer agent.SetActiveController(nil)
 	defer func() {
 		ctrl.Shutdown()
+		ShutdownDashboard()
 		if st.HasTranscript() {
 			core.EmitStatus("session saved: " + st.Path() + " — resume with: computah run --resume latest")
 		}

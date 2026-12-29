@@ -13,9 +13,19 @@ func testDashboardMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", dashIndexHandler)
 	mux.HandleFunc("/dashboard.js", dashJSHandler)
+	for _, asset := range []string{"render.js", "approval.js", "sessions.js", "stream.js"} {
+		name := asset
+		mux.HandleFunc("/"+name, func(w http.ResponseWriter, r *http.Request) {
+			dashAssetHandler(w, r, name)
+		})
+	}
 	mux.HandleFunc("/api/state", dashStateHandler)
 	mux.HandleFunc("/api/submit", dashSubmitHandler)
 	mux.HandleFunc("/api/approve", dashApproveHandler)
+	mux.HandleFunc("/api/cancel", dashCancelHandler)
+	mux.HandleFunc("/api/control", dashControlHandler)
+	mux.HandleFunc("/api/sessions", dashSessionsHandler)
+	mux.HandleFunc("/api/session", dashSessionHandler)
 	return mux
 }
 
@@ -62,7 +72,7 @@ func TestIsLoopback(t *testing.T) {
 	cases := map[string]bool{
 		"127.0.0.1:7777": true,
 		"[::1]:7777":     true,
-		"localhost:7777": false,
+		"localhost:7777": true,
 		"0.0.0.0:7777":   false,
 		"::7777":         false,
 		"192.168.1.5:80": false,
@@ -306,11 +316,17 @@ func TestDashboardAccessibleControls(t *testing.T) {
 		`id="prompt"`,
 		`aria-label="Prompt for the agent"`,
 		`aria-label="Send prompt"`,
+		`id="session-feed"`,
+		`name="dash-control-token"`,
+		`<textarea id="prompt"`,
+		`src="/render.js`,
+		`src="/dashboard.js`,
 	} {
 		if !strings.Contains(dashHTML, want) {
 			t.Fatalf("dashboard markup missing accessibility attribute %q", want)
 		}
 	}
+	assets := dashJS + "\n" + dashJSEntry
 	for _, want := range []string{
 		`box.setAttribute('role', 'group')`,
 		`'Approval required for '`,
@@ -319,7 +335,7 @@ func TestDashboardAccessibleControls(t *testing.T) {
 		`always.setAttribute('aria-label', 'Always approve ' + String(ev.tool || 'tool'));`,
 		`no.setAttribute('aria-label', 'Deny approval')`,
 	} {
-		if !strings.Contains(dashJS, want) {
+		if !strings.Contains(assets, want) {
 			t.Fatalf("dashboard script missing accessibility behavior %q", want)
 		}
 	}

@@ -190,6 +190,7 @@ func (c *SessionController) SetModel(model string) {
 	c.mu.Lock()
 	c.model = model
 	c.mu.Unlock()
+	core.EmitState(CurrentDashboardState())
 }
 
 // Model returns the active model.
@@ -318,7 +319,12 @@ func (c *SessionController) SubmitInput(input string, source InputSource) TurnRe
 func (c *SessionController) beginBusy() func() {
 	emitBusy(true)
 	var once sync.Once
-	return func() { once.Do(func() { emitBusy(false) }) }
+	return func() {
+		once.Do(func() {
+			emitBusy(false)
+			core.EmitState(CurrentDashboardState())
+		})
+	}
 }
 
 // RunPrompt executes a full model turn with the shared lifecycle.
@@ -703,6 +709,38 @@ func (c *SessionController) verifyLocked() TurnResult {
 		core.EmitError(fmt.Sprintf("%s\n%s", tint(cRed, fmt.Sprintf("  ✗ verify failed (exit %d)", code)), Tail(out, 4096)))
 	}
 	return TurnResult{Handled: true, Output: out, ExitCode: code, Err: err}
+}
+
+// Busy reports whether an operation currently owns the controller. The
+// dashboard uses it for the state snapshot on connect (WEB-3).
+func (c *SessionController) Busy() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.opCancel != nil
+}
+
+// StartNewSession starts a fresh transcript while preserving the system
+// prompt. The browser control endpoint uses it in headless mode (WEB-5).
+func (c *SessionController) StartNewSession() error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	c.mu.Lock()
+	var system []Message
+	if len(c.messages) > 0 && c.messages[0].Role == "system" {
+		system = append(system, c.messages[0])
+	}
+	c.messages = system
+	c.retry = retryTurn{}
+	c.mu.Unlock()
+
+	if c.st != nil {
+		c.st.Rotate()
+	}
+	c.Persist()
+	core.EmitStatus("started a new session")
+	core.EmitState(CurrentDashboardState())
+	return nil
 }
 
 func (c *SessionController) isStopped() bool {

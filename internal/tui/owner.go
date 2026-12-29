@@ -18,6 +18,17 @@ func newTUIOwner(baseURL, model string, sb *agent.Sandbox, st *agent.SessionStor
 	return &tuiOwner{ctrl: agent.NewSessionController(baseURL, model, sb, st, messages), root: sb.Root, model: model}
 }
 
+// publishActive exposes the controller to the dashboard while the TUI owns
+// the terminal. The dashboard is read-only except for dedicated control
+// endpoints, so one controller can serve both surfaces.
+func (o *tuiOwner) publishActive() {
+	agent.SetActiveController(o.ctrl)
+}
+
+func (o *tuiOwner) clearActive() {
+	agent.SetActiveController(nil)
+}
+
 func (o *tuiOwner) snapshot() []core.Message {
 	return o.ctrl.Snapshot()
 }

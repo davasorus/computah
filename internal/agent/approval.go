@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/davasorus/computah/internal/core"
 )
 
 // approvalDecision is the normalized answer regardless of source.
@@ -199,6 +201,7 @@ func (b *approvalBrokerT) requestWeb(prompt, tok string, allowAlways bool) appro
 		"id":           p.id,
 		"allow_always": fmt.Sprintf("%t", allowAlways),
 	}})
+	core.EmitState(CurrentDashboardState())
 
 	// Block until the browser answers (or a long timeout as a safety net so
 	// a closed browser can't wedge the agent forever).
@@ -224,9 +227,26 @@ func (b *approvalBrokerT) clearPending(id string) {
 		b.pending = nil
 	}
 	b.mu.Unlock()
+	core.EmitState(CurrentDashboardState())
 }
 
-// answerWeb delivers a browser decision to the waiting request. It returns
+// pendingSnapshot returns the current web approval request, if any. The
+// dashboard uses it to restore a pending approval after an SSE reconnect
+// instead of leaving the turn blocked (WEB-3).
+func (b *approvalBrokerT) pendingSnapshot() (WebApproval, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.pending == nil {
+		return WebApproval{}, false
+	}
+	return WebApproval{
+		ID:          b.pending.id,
+		Prompt:      b.pending.prompt,
+		Tool:        b.pending.tool,
+		AllowAlways: b.pending.allowAlways,
+	}, true
+}
+
 // ApprovalNotFound when no matching pending approval exists (stale/duplicate
 // click), and ApprovalAlwaysForbidden when the action cannot store a durable
 // rule. Claiming the pending request under the lock ensures only one racing
