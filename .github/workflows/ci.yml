@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [live, main]
+    branches: [live]
   pull_request:
 
 permissions:
@@ -18,10 +18,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           cache: true
@@ -31,14 +31,16 @@ jobs:
         run: go build ./...
       - name: Vet
         run: go vet ./...
-      - uses: golangci/golangci-lint-action@v9
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
           version: v2.16.0
+      # Pin security tools as go.mod tool directives. Dependabot updates
+      # these versions. Do not use @latest in a release-blocking gate.
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go tool govulncheck ./...
       - name: actionlint and shellcheck
         run: |
-          go run github.com/rhysd/actionlint/cmd/actionlint@latest
+          go tool actionlint
           shellcheck scripts/*.sh
       - name: Dashboard script syntax
         run: node --check internal/web/dashboard.js
@@ -58,10 +60,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           cache: true

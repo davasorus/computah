@@ -1,70 +1,197 @@
 name: Release
 
+# A tag push starts the release. The image is built, smoke-tested, attested,
+# and pushed before the GitHub Release exists. If any image step fails, no
+# release is visible and no manifest points at missing images.
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/davasorus/computah
 
 jobs:
-  goreleaser:
+  # ---- VERIFY: read-only. Test the exact tagged commit before publishing. ----
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     permissions:
-      contents: write
-      packages: write
+      contents: read
       checks: read
-      id-token: write
-      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v7
+          persist-credentials: false
+
+      - name: check the tag is on live
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin live
+          git merge-base --is-ancestor "$(git rev-parse HEAD)" FETCH_HEAD || {
+            echo "tag commit $(git rev-parse HEAD) is not on live" >&2
+            exit 1
+          }
+
+      # Keep this wait in the tag workflow. A tag can also be pushed by hand.
+      - name: wait for CI and CodeQL on the release commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/require-checks.sh "$(git rev-parse HEAD)"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: "go.mod"
           cache: true
 
-      - name: Resolve and verify release commit
-        id: commit
+      - name: test
+        run: go test -race -shuffle=on -count=1 ./...
+
+  # ---- BUILD: build, smoke-test, attest, and push the image. ----
+  build:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: version
+        id: version
         run: |
           set -euo pipefail
-          sha="$(git rev-parse HEAD)"
-          git fetch --no-tags origin live
-          git merge-base --is-ancestor "$sha" FETCH_HEAD || {
-            echo "tag commit $sha is not on live" >&2
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+            echo "invalid release tag: $GITHUB_REF_NAME" >&2
             exit 1
           }
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-
-      - name: Wait for CI and CodeQL on the release commit
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash scripts/require-checks.sh "${{ steps.commit.outputs.sha }}"
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Install Syft (SBOM generation)
-        uses: anchore/sbom-action/download-syft@v0.24.4
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: v1.38.2
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+      - name: Build release images and artifacts
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          version: v2.20.7
+          # Snapshot builds local images and archives. It does not push.
+          # SNAPSHOT_VERSION keeps the embedded binary version equal to the
+          # tag instead of the maintenance -next version.
+          args: release --snapshot --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SNAPSHOT_VERSION: ${{ steps.version.outputs.version }}
+
+      - name: smoke test the release image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: bash scripts/smoke-image.sh "${IMAGE}:${VERSION}-amd64"
+
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: push per-arch images and create the manifest
+        id: manifest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            docker push "${IMAGE}:${VERSION}-${arch}"
+          done
+          tags=("--tag" "${IMAGE}:${VERSION}")
+          if [[ "$GITHUB_REF_NAME" != *-* ]]; then
+            for arch in amd64 arm64; do
+              docker tag "${IMAGE}:${VERSION}-${arch}" "${IMAGE}:latest-${arch}"
+              docker push "${IMAGE}:latest-${arch}"
+            done
+            tags+=("--tag" "${IMAGE}:latest")
+          fi
+          docker buildx imagetools create \
+            "${tags[@]}" \
+            "${IMAGE}:${VERSION}-amd64" \
+            "${IMAGE}:${VERSION}-arm64"
+          digest="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          [[ "$digest" == sha256:* ]] || { echo "bad manifest digest: $digest" >&2; exit 1; }
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "### Image"
+          echo ""
+          echo "- \`${IMAGE}:${VERSION}\`"
+          echo "- Digest: \`${digest}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: attest image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+  # ---- RELEASE: publish the GitHub Release only after the image is live. ----
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Install Syft (SBOM generation)
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: v1.38.2
+
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v7
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           version: v2.20.7
-          args: release --clean
+          # The build job published and attested the images. Publish only
+          # the archives, checksums, SBOMs, and release notes here.
+          args: release --clean --skip=docker
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Attest release artifacts
-        uses: actions/attest-build-provenance@v4.2.2
+      - name: attest release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-checksums: dist/checksums.txt

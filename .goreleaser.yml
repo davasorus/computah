@@ -1,8 +1,13 @@
-# GoReleaser config for computah — multi-arch binaries + a GHCR container image.
-version: 2
-
+# GoReleaser config for computah — multi-arch binaries and a GHCR image.
+#
 # Release inputs must equal tested inputs. CI checks `go mod tidy -diff`.
 # Do not run module-changing hooks here.
+version: 2
+
+before:
+  hooks:
+    - go mod verify
+
 builds:
   - id: computah
     main: .
@@ -22,9 +27,7 @@ archives:
     format_overrides:
       - goos: windows
         formats: [zip]
-    name_template: >-
-      {{ .ProjectName }}_{{ .Version }}_
-      {{ .Os }}_{{ .Arch }}
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
 
 checksum:
   name_template: checksums.txt
@@ -34,39 +37,34 @@ sboms:
     artifacts: archive
 
 snapshot:
-  version_template: "{{ incpatch .Version }}-next"
+  # Weekly maintenance uses the -next suffix. The release workflow supplies
+  # the real tag version so the image binary and metadata match the tag.
+  version_template: '{{ if index .Env "SNAPSHOT_VERSION" }}{{ .Env.SNAPSHOT_VERSION }}{{ else }}{{ incpatch .Version }}-next{{ end }}'
 
-dockers:
-  - image_templates:
-      - "ghcr.io/davasorus/computah:{{ .Version }}-amd64"
-    use: buildx
+# dockers_v2 builds one multi-arch image per tag in a single buildx call.
+# It needs no QEMU because the Dockerfile only copies a cross-compiled
+# static binary. `sbom: true` asks BuildKit for an image SBOM attestation.
+dockers_v2:
+  - id: computah
+    ids: [computah]
     dockerfile: Dockerfile
-    build_flag_templates:
-      - "--platform=linux/amd64"
-      - "--label=org.opencontainers.image.source=https://github.com/davasorus/computah"
-      - "--label=org.opencontainers.image.version={{ .Version }}"
-      - "--label=org.opencontainers.image.licenses=MIT"
-    goarch: amd64
-  - image_templates:
-      - "ghcr.io/davasorus/computah:{{ .Version }}-arm64"
-    use: buildx
-    dockerfile: Dockerfile
-    build_flag_templates:
-      - "--platform=linux/arm64"
-      - "--label=org.opencontainers.image.source=https://github.com/davasorus/computah"
-      - "--label=org.opencontainers.image.version={{ .Version }}"
-      - "--label=org.opencontainers.image.licenses=MIT"
-    goarch: arm64
-
-docker_manifests:
-  - name_template: "ghcr.io/davasorus/computah:{{ .Version }}"
-    image_templates:
-      - "ghcr.io/davasorus/computah:{{ .Version }}-amd64"
-      - "ghcr.io/davasorus/computah:{{ .Version }}-arm64"
-  - name_template: "ghcr.io/davasorus/computah:latest"
-    image_templates:
-      - "ghcr.io/davasorus/computah:{{ .Version }}-amd64"
-      - "ghcr.io/davasorus/computah:{{ .Version }}-arm64"
+    images:
+      - "ghcr.io/davasorus/computah"
+    # The release workflow adds latest only after a stable tag passes all
+    # image checks. Never promote a prerelease to latest.
+    tags:
+      - "{{ .Version }}"
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    labels:
+      "org.opencontainers.image.title": "{{ .ProjectName }}"
+      "org.opencontainers.image.description": "A terminal AI coding agent for local model servers"
+      "org.opencontainers.image.source": "https://github.com/davasorus/computah"
+      "org.opencontainers.image.revision": "{{ .FullCommit }}"
+      "org.opencontainers.image.version": "{{ .Version }}"
+      "org.opencontainers.image.licenses": "MIT"
+    sbom: true
 
 changelog:
   sort: asc
@@ -107,9 +105,14 @@ changelog:
     exclude:
       - '^wip:'
       - '^Merge '
-      - typo
+      # Do not drop every subject that contains "typo": real feat/fix
+      # commits can contain that word.
+      - '^chore\([^)]*\): (fix|correct) typos?'
 
 release:
+  github:
+    owner: davasorus
+    name: computah
   header: |
     ## computah {{ .Tag }}
 
@@ -123,3 +126,5 @@ release:
     ```
     docker pull ghcr.io/davasorus/computah:{{ trimprefix .Tag "v" }}
     ```
+    The image includes `bash`, `git`, and CA certificates. Mount a project
+    at `/work` and pass `--url` for the model server.
