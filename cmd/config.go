@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/davasorus/computah/internal/agent"
+	"github.com/davasorus/computah/internal/config"
 )
 
 func writeConfigOut(cmd *cobra.Command, format string, args ...any) error {
@@ -52,7 +53,7 @@ var configPathCmd = &cobra.Command{
 	Short: "Print the config file path",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		p, err := agent.ConfigPath()
+		p, err := config.Path()
 		if err != nil {
 			return err
 		}
@@ -65,15 +66,15 @@ var configShowCmd = &cobra.Command{
 	Short: "Print the current effective config as JSON",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, found, err := agent.LoadConfigFrom()
+		cfg, found, err := config.Load()
 		if err != nil {
 			return err
 		}
 		if !found {
-			p, _ := agent.ConfigPath()
+			p, _ := config.Path()
 			fmt.Fprintf(os.Stderr, "no config at %s (using defaults); run `computah config init`\n", p)
 		}
-		out, err := json.MarshalIndent(agent.RedactedConfig(cfg), "", "  ")
+		out, err := json.MarshalIndent(config.Redacted(cfg), "", "  ")
 		if err != nil {
 			return err
 		}
@@ -89,18 +90,18 @@ var configInitCmd = &cobra.Command{
 	Long:  "Create ~/.agent/config.json with a minimal starter. Refuses to overwrite an existing file unless --force.",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		p, err := agent.ConfigPath()
+		p, err := config.Path()
 		if err != nil {
 			return err
 		}
-		if _, found, _ := agent.LoadConfigFrom(); found && !configInitForce {
+		if _, found, _ := config.Load(); found && !configInitForce {
 			return fmt.Errorf("%s already exists; use --force to overwrite (a .bak is kept)", p)
 		}
 		// Minimal, sensible starter: point at a common local server port.
-		starter := agent.Config{
+		starter := config.Config{
 			URL: "http://localhost:1234/v1",
 		}
-		backup, err := agent.SaveConfig(starter)
+		backup, err := config.Save(starter)
 		if err != nil {
 			return err
 		}
@@ -116,13 +117,13 @@ var configGetCmd = &cobra.Command{
 	Short: "Print a single config value",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, _, err := agent.LoadConfigFrom()
+		cfg, _, err := config.Load()
 		if err != nil {
 			return err
 		}
 		// Round-trip through JSON so the key names match the file exactly. Redact
 		// secret fields just as config show does; diagnostics must not expose them.
-		out, err := json.Marshal(agent.RedactedConfig(cfg))
+		out, err := json.Marshal(config.Redacted(cfg))
 		if err != nil {
 			return err
 		}
@@ -150,15 +151,15 @@ var configSetCmd = &cobra.Command{
 	Args: cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		key, val := args[0], args[1]
-		cfg, _, err := agent.LoadConfigFrom()
+		cfg, _, err := config.Load()
 		if err != nil {
 			return err
 		}
-		updated, err := agent.SetConfigValue(cfg, key, val)
+		updated, err := config.SetValue(cfg, key, val)
 		if err != nil {
 			return err
 		}
-		backup, err := agent.SaveConfig(updated)
+		backup, err := config.Save(updated)
 		if err != nil {
 			return err
 		}
@@ -174,15 +175,15 @@ var configUnsetCmd = &cobra.Command{
 	Short: "Reset a config value to its default",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, _, err := agent.LoadConfigFrom()
+		cfg, _, err := config.Load()
 		if err != nil {
 			return err
 		}
-		updated, err := agent.UnsetConfigValue(cfg, args[0])
+		updated, err := config.UnsetValue(cfg, args[0])
 		if err != nil {
 			return err
 		}
-		backup, err := agent.SaveConfig(updated)
+		backup, err := config.Save(updated)
 		if err != nil {
 			return err
 		}
@@ -198,14 +199,14 @@ var configValidateCmd = &cobra.Command{
 	Short: "Validate the config file",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, found, err := agent.LoadConfigFrom()
+		cfg, found, err := config.Load()
 		if err != nil {
 			return err
 		}
 		if !found {
 			return writeConfigLine(cmd, "no config file; defaults are valid")
 		}
-		if err := agent.ValidateConfig(cfg); err != nil {
+		if err := config.Validate(cfg); err != nil {
 			return err
 		}
 		return writeConfigLine(cmd, "config is valid")
@@ -217,12 +218,12 @@ var configEditCmd = &cobra.Command{
 	Short: "Open the config in $EDITOR",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		p, err := agent.ConfigPath()
+		p, err := config.Path()
 		if err != nil {
 			return err
 		}
 		if _, err := os.Stat(p); os.IsNotExist(err) {
-			if _, err := agent.SaveConfig(agent.Config{}); err != nil {
+			if _, err := config.Save(config.Config{}); err != nil {
 				return err
 			}
 		}
@@ -239,11 +240,11 @@ var configEditCmd = &cobra.Command{
 		if err := edit.Run(); err != nil {
 			return err
 		}
-		cfg, _, err := agent.LoadConfigFrom()
+		cfg, _, err := config.Load()
 		if err != nil {
 			return err
 		}
-		return agent.ValidateConfig(cfg)
+		return config.Validate(cfg)
 	},
 }
 
@@ -307,14 +308,14 @@ var configAddMCPCmd = &cobra.Command{
 		if mcpTokenEnvName != "" && os.Getenv(mcpTokenEnvName) == "" {
 			return fmt.Errorf("environment variable %q is not set", mcpTokenEnvName)
 		}
-		cfg, _, err := agent.LoadConfigFrom()
+		cfg, _, err := config.Load()
 		if err != nil {
 			return err
 		}
 		if cfg.MCPServers == nil {
-			cfg.MCPServers = map[string]agent.MCPServerConfig{}
+			cfg.MCPServers = map[string]config.MCPServerConfig{}
 		}
-		srv := agent.MCPServerConfig{
+		srv := config.MCPServerConfig{
 			Command:    mcpCommand,
 			Args:       mcpArgs,
 			URL:        mcpURL,
@@ -351,8 +352,8 @@ var configAddMCPCmd = &cobra.Command{
 				srv.NoPrefix = existing.NoPrefix
 			}
 		}
-		cfg.MCPServers[name] = agent.MergeMCPServerConfig(existing, srv, mcpReplace)
-		backup, err := agent.SaveConfig(cfg)
+		cfg.MCPServers[name] = config.MergeMCPServerConfig(existing, srv, mcpReplace)
+		backup, err := config.Save(cfg)
 		if err != nil {
 			return err
 		}
@@ -373,7 +374,7 @@ var configRemoveMCPCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-		cfg, _, err := agent.LoadConfigFrom()
+		cfg, _, err := config.Load()
 		if err != nil {
 			return err
 		}
@@ -381,7 +382,7 @@ var configRemoveMCPCmd = &cobra.Command{
 			return fmt.Errorf("no MCP server named %q", name)
 		}
 		delete(cfg.MCPServers, name)
-		backup, err := agent.SaveConfig(cfg)
+		backup, err := config.Save(cfg)
 		if err != nil {
 			return err
 		}
@@ -416,7 +417,7 @@ var configSetHookCmd = &cobra.Command{
 		default:
 			return fmt.Errorf("unknown hook %q (want post_edit, pre_command, or post_turn)", name)
 		}
-		cfg, _, err := agent.LoadConfigFrom()
+		cfg, _, err := config.Load()
 		if err != nil {
 			return err
 		}
@@ -424,7 +425,7 @@ var configSetHookCmd = &cobra.Command{
 			cfg.Hooks = map[string]string{}
 		}
 		cfg.Hooks[name] = command
-		backup, err := agent.SaveConfig(cfg)
+		backup, err := config.Save(cfg)
 		if err != nil {
 			return err
 		}
@@ -441,7 +442,7 @@ var configRemoveHookCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-		cfg, _, err := agent.LoadConfigFrom()
+		cfg, _, err := config.Load()
 		if err != nil {
 			return err
 		}
@@ -449,7 +450,7 @@ var configRemoveHookCmd = &cobra.Command{
 			return fmt.Errorf("no hook named %q", name)
 		}
 		delete(cfg.Hooks, name)
-		backup, err := agent.SaveConfig(cfg)
+		backup, err := config.Save(cfg)
 		if err != nil {
 			return err
 		}

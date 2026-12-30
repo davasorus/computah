@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/davasorus/computah/internal/agent"
+	"github.com/davasorus/computah/internal/config"
 )
 
 func writeOAuthCredentialForTest(t *testing.T, home, name, serverURL string, token map[string]any) {
@@ -62,7 +63,7 @@ func TestMCPStatusAndLogout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mcp logout: %v\n%s", err, out)
 	}
-	if status := agent.MCPOAuthStatusFor("remote", agent.MCPServerConfig{URL: serverURL}); !status.NeedsLogin {
+	if status := agent.MCPOAuthStatusFor("remote", config.MCPServerConfig{URL: serverURL}); !status.NeedsLogin {
 		t.Fatalf("credential survived logout: %#v", status)
 	}
 }
@@ -82,7 +83,7 @@ func TestConfigRemoveMCPDeletesOAuthCredentials(t *testing.T) {
 	if !strings.Contains(out, "removed saved OAuth credentials") {
 		t.Fatalf("remove-mcp output = %q", out)
 	}
-	if status := agent.MCPOAuthStatusFor("remote", agent.MCPServerConfig{URL: serverURL}); !status.NeedsLogin {
+	if status := agent.MCPOAuthStatusFor("remote", config.MCPServerConfig{URL: serverURL}); !status.NeedsLogin {
 		t.Fatalf("credential survived remove-mcp: %#v", status)
 	}
 }

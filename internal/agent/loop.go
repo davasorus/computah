@@ -236,7 +236,7 @@ func runTurnContextResultWithPolicySession(ctx context.Context, rt *Runtime, ses
 		// the canonical transcript back: the wire prefix is replaced with
 		// the original messages and only newly produced messages are
 		// appended. Plan and verify turns use this same boundary.
-		wire := distill(messages, sb)
+		wire := distillForSession(messages, sb, session)
 		core.EmitStatusC(cDim, fmt.Sprintf("  (context v2: sending %s tokens distilled from %s)",
 			formatTokenEstimate(estimateTokens(wire)), formatTokenEstimate(estimateTokens(messages))))
 		out, err := runTurnContextLoopSession(ctx, rt, session, baseURL, model, sb, &SessionStore{}, wire, policy)

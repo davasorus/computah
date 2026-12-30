@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -718,57 +717,8 @@ var curRoot = "."
 
 // ---------- Protected paths ----------
 //
-// Some files should be un-writable by the agent no matter what got
-// approved: key material and credential stores above all. Defaults cover
-// common private-key, certificate, environment, and cloud/SSH/Kubernetes
-// credential names; config "protected" adds patterns (matched with
-// filepath.Match against both the relative path and the bare filename).
-// Matching is case-insensitive so case-variant filesystems cannot bypass a
-// default such as ".ENV". This guards write_file, edit_file, and /undo
-// restores. HONEST LIMIT: run_command is not filtered — a shell command can
-// touch anything the user approves; the pre_command hook is the lever for
-// policing commands.
-var protectedPatterns = []string{
-	"*.pem", "*.key", "id_rsa*", "id_ed25519*", "*.pfx", "*.p12", "*.keystore",
-	".env", ".env.*", "*.env",
-	".npmrc", ".pypirc", ".netrc", ".git-credentials", ".htpasswd",
-	".aws/credentials", ".aws/config", "credentials", "credentials.json",
-	"authorized_keys", "known_hosts", "*.kdbx", "*.ovpn",
-	".docker/config.json", ".kube/config",
-}
-
-func isProtected(rel string) bool {
-	parts := strings.Split(strings.ToLower(path.Clean(filepath.ToSlash(rel))), "/")
-	for _, p := range parts {
-		if p == ".git" { // config and hooks execute code
-			return true
-		}
-	}
-	for _, raw := range protectedPatterns {
-		pat := strings.ToLower(raw)
-		dir, tree := strings.CutSuffix(pat, "/*")
-		for i := range parts {
-			if protectedMatch(pat, strings.Join(parts[i:], "/")) {
-				return true
-			}
-			for j := i + 1; tree && j < len(parts); j++ {
-				if protectedMatch(dir, strings.Join(parts[i:j], "/")) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func protectedMatch(pattern, name string) bool {
-	ok, _ := filepath.Match(pattern, name)
-	if ok {
-		return true
-	}
-	ok, _ = filepath.Match(pattern, strings.ToLower(name))
-	return ok
-}
+// Protected path policy lives in internal/policy. The compatibility wrappers
+// and legacy storage are in policy_compat.go.
 
 // runHook executes a configured hook. Returns the output and whether it
 // succeeded; (_, true) when no such hook is configured. Values are delivered

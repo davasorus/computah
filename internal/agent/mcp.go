@@ -39,7 +39,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -47,40 +46,11 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/davasorus/computah/internal/config"
 	"github.com/davasorus/computah/internal/core"
 )
 
-type MCPServerConfig struct {
-	// stdio transport: a child process speaking JSON-RPC on stdin/stdout.
-	Command string            `json:"command,omitempty"`
-	Args    []string          `json:"args,omitempty"`
-	Env     map[string]string `json:"env,omitempty"` // extra environment for the child (e.g. SEARXNG_URL, API keys)
-	// HTTP (Streamable HTTP) transport: a URL instead of a command.
-	URL string `json:"url,omitempty"`
-	// Auth selects the HTTP authentication mode: "api_key", "oauth", or
-	// "none". Empty preserves the legacy auto-detection: a token or
-	// token_env means api_key; otherwise oauth is attempted.
-	Auth     string            `json:"auth,omitempty"`
-	Token    string            `json:"token,omitempty"`
-	TokenEnv string            `json:"token_env,omitempty"` // environment variable that supplies the bearer token
-	Headers  map[string]string `json:"headers,omitempty"`
-	Insecure bool              `json:"insecure,omitempty"`  // skip TLS verify (self-signed loopback certs)
-	NoPrefix bool              `json:"no_prefix,omitempty"` // register tools under their own names
-	Prefer   bool              `json:"prefer,omitempty"`    // steer the model to this server in the system prompt
-	// Tool policy is explicit. Server-provided annotations are hints and are
-	// never trusted. ReadOnly classifies all tools as read-only and skips
-	// their prompts. AutoApprove skips prompts without granting read-only or
-	// plan-mode access.
-	ReadOnly         bool     `json:"read_only,omitempty"`
-	AutoApprove      bool     `json:"auto_approve,omitempty"`
-	ReadOnlyTools    []string `json:"read_only_tools,omitempty"`
-	AutoApproveTools []string `json:"auto_approve_tools,omitempty"`
-	DisabledTools    []string `json:"disabled_tools,omitempty"`
-	// PreferHint overrides the default (notes-server) steering text used when
-	// Prefer is set, so a non-notes server (e.g. a code sandbox) can describe
-	// how the model should use it. Empty = the default knowledge/notes wording.
-	PreferHint string `json:"prefer_hint,omitempty"`
-}
+type MCPServerConfig = config.MCPServerConfig
 
 const (
 	mcpCallTimeout       = 60 * time.Second
@@ -624,48 +594,9 @@ func (s *mcpServer) setConfig(cfg MCPServerConfig) {
 }
 
 // MCPBearerToken resolves a configured literal token or a token read from
-// the named environment variable. TokenEnv keeps the secret out of config
-// files and shell history. A configured variable must exist and be non-empty.
+// the named environment variable.
 func MCPBearerToken(cfg MCPServerConfig) (string, error) {
-	if cfg.TokenEnv == "" {
-		return cfg.Token, nil
-	}
-	token, ok := os.LookupEnv(cfg.TokenEnv)
-	if !ok || token == "" {
-		return "", fmt.Errorf("MCP server token environment variable %q is not set", cfg.TokenEnv)
-	}
-	return token, nil
-}
-
-// EffectiveAuthMode resolves the configured HTTP authentication mode.
-// Explicit auth values are api_key, oauth, and none. An empty value keeps
-// legacy behavior: token or token_env selects api_key; otherwise OAuth is
-// attempted for URL servers.
-func (c MCPServerConfig) EffectiveAuthMode() string {
-	switch normalizeMCPAuthMode(c.Auth) {
-	case "api_key":
-		return "api_key"
-	case "oauth":
-		return "oauth"
-	case "none":
-		return "none"
-	}
-	if c.Token != "" || c.TokenEnv != "" {
-		return "api_key"
-	}
-	return "oauth"
-}
-
-func normalizeMCPAuthMode(mode string) string {
-	return strings.ToLower(strings.TrimSpace(mode))
-}
-
-func validMCPAuthMode(mode string) bool {
-	switch normalizeMCPAuthMode(mode) {
-	case "", "api_key", "oauth", "none":
-		return true
-	}
-	return false
+	return cfg.MCPBearerToken()
 }
 
 func (s *mcpServer) mcpTransport(processCtx context.Context) (mcp.Transport, *exec.Cmd, error) {

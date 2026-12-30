@@ -23,10 +23,8 @@ import (
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math"
-	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -39,50 +37,11 @@ import (
 // embedFn is swappable for tests.
 var embedFn = embedTexts
 
-// embedTexts calls the OpenAI-compatible embeddings endpoint under the active
-// turn context, so Ctrl+C aborts indexing and query requests.
+// embedTexts calls the OpenAI-compatible embeddings endpoint through the
+// agent's authenticated model client, under the active turn context so Ctrl+C
+// aborts indexing and query requests.
 func embedTexts(ctx context.Context, texts []string) ([][]float32, error) {
-	body, err := json.Marshal(map[string]any{"model": core.EmbedModel, "input": texts})
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, agent.CurBaseURL()+"/v1/embeddings", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	agent.SetAuth(req)
-	resp, err := agent.HTTPClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var out struct {
-		Data []struct {
-			Index     int       `json:"index"`
-			Embedding []float32 `json:"embedding"`
-		} `json:"data"`
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
-	}
-	if out.Error != nil {
-		return nil, fmt.Errorf("embeddings: %s", out.Error.Message)
-	}
-	if len(out.Data) != len(texts) {
-		return nil, fmt.Errorf("embeddings: got %d vectors for %d inputs", len(out.Data), len(texts))
-	}
-	vecs := make([][]float32, len(texts))
-	for _, d := range out.Data {
-		if d.Index < 0 || d.Index >= len(vecs) {
-			return nil, fmt.Errorf("embeddings: bad index %d", d.Index)
-		}
-		vecs[d.Index] = d.Embedding
-	}
-	return vecs, nil
+	return agent.EmbedTexts(ctx, agent.CurBaseURL(), core.EmbedModel, texts)
 }
 
 func cosine(a, b []float32) float64 {
