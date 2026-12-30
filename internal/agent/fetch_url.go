@@ -112,9 +112,22 @@ func fetchTransport() *http.Transport {
 				return nil, fmt.Errorf("%w: %s resolves to %s", errFetchBlocked, host, ip.IP)
 			}
 		}
-		// Pin the first validated address. The Host header and TLS SNI still
-		// use the original hostname through the Transport's request handling.
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		// Try every validated address in resolver order. The first address can
+		// be unreachable (for example IPv6 on an IPv4-only network), so one
+		// failure must not discard the remaining valid addresses. Every
+		// address has already passed fetchIPAllowed, so trying the next one
+		// cannot widen the destination policy. The Host header and TLS SNI
+		// still use the original hostname through the Transport's request
+		// handling.
+		var errs []string
+		for _, ip := range ips {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			errs = append(errs, fmt.Sprintf("%s: %v", ip.IP, err))
+		}
+		return nil, fmt.Errorf("fetch_url: all addresses for %s failed: %s", host, strings.Join(errs, "; "))
 	}
 	return base
 }

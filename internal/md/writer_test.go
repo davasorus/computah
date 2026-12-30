@@ -77,6 +77,35 @@ func TestMDDoesNotTreatComparisonsAsHTML(t *testing.T) {
 	}
 }
 
+func TestMDKeepsPlaceholdersAndIntrawordAsterisks(t *testing.T) {
+	// MD-1: angle-bracket placeholders and unknown tag-like text are code.
+	for _, src := range []string{
+		"Use List<string> for the result.",
+		"Pass --out <dir> to the command.",
+		"if a < b > c then continue",
+		"generic <T> and <dir>",
+	} {
+		got := RenderMarkdownBlock(src, true, 80)
+		for _, want := range []string{"<string>", "<dir>", "< b >", "<T>"} {
+			if strings.Contains(src, want) && !strings.Contains(got, want) {
+				t.Fatalf("placeholder %q was removed from %q", want, got)
+			}
+		}
+	}
+	// MD-2: intraword asterisks are multiplication, not emphasis.
+	for _, src := range []string{"2*3*4", "x * y = z", "a*b*c"} {
+		got := RenderMarkdownBlock(src, true, 80)
+		if strings.Contains(got, "\033[3m") {
+			t.Fatalf("intraword asterisk became emphasis in %q", got)
+		}
+	}
+	// Real emphasis still renders.
+	got := RenderMarkdownBlock("use **bold** and *italic* here", true, 80)
+	if !strings.Contains(got, "\033[1mbold\033[22m") || !strings.Contains(got, "\033[3mitalic\033[23m") {
+		t.Fatalf("balanced emphasis did not render: %q", got)
+	}
+}
+
 func TestRenderMarkdownBlockStripsDetails(t *testing.T) {
 	src := "### Done\n\n<details>\n<summary>Checklist</summary>\n\n- [x] A\n- [ ] B\n\n</details>"
 	out := RenderMarkdownBlock(src, true, 80)

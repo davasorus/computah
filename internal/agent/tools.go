@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"net/http"
@@ -1428,6 +1429,30 @@ func (s *Sandbox) toolGlob(a toolArgs) string {
 	return b.String()
 }
 
+// gitSearchablePaths returns the set of absolute paths that Git considers
+// part of the work tree: tracked files plus untracked files that are not
+// ignored. It returns nil outside a repository or when Git fails, so the
+// caller can fall back to a full filesystem walk. Generated artifacts such
+// as .bak files and build output are omitted when they are ignored.
+func gitSearchablePaths(ctx context.Context, root string) map[string]bool {
+	out, code, err := ExecGitReadContext(ctx, root, "ls-files", "-co", "--exclude-standard")
+	if err != nil || code != 0 {
+		return nil
+	}
+	paths := make(map[string]bool)
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		paths[filepath.Join(root, filepath.FromSlash(line))] = true
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	return paths
+}
+
 func (s *Sandbox) toolSearchFiles(a toolArgs) string {
 	re, err := regexp.Compile(a.str("pattern"))
 	if err != nil {
@@ -1444,6 +1469,11 @@ func (s *Sandbox) toolSearchFiles(a toolArgs) string {
 	var b strings.Builder
 	matches := 0
 	skipped := 0
+	// In a Git work tree, search only tracked files plus untracked files
+	// that Git would not ignore. This keeps generated output, .bak files,
+	// and ignored secrets out of the model's context. Outside a repository,
+	// or when Git is unavailable, fall back to the full walk.
+	searchable := gitSearchablePaths(a.context(), root)
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			skipped++
@@ -1464,6 +1494,9 @@ func (s *Sandbox) toolSearchFiles(a toolArgs) string {
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if searchable != nil && !searchable[p] {
+			return nil // Git-ignored or untracked generated file
 		}
 		if info, err := d.Info(); err != nil || info.Size() > maxFileSize {
 			return nil
@@ -1608,7 +1641,85 @@ func (s *Sandbox) toolFetchURL(a toolArgs) string {
 		truncated = "\n...[truncated at 100KB]"
 	}
 	emitLineC(cDim, fmt.Sprintf("    (fetched %d bytes, HTTP %d)", len(body), resp.StatusCode))
-	return fmt.Sprintf("HTTP %d, %s\n\n%s%s", resp.StatusCode, resp.Header.Get("Content-Type"), text, truncated)
+	contentType := resp.Header.Get("Content-Type")
+	if strings.Contains(strings.ToLower(contentType), "text/html") {
+		text = htmlToText(text)
+	}
+	return fmt.Sprintf("HTTP %d, %s\n\n%s%s", resp.StatusCode, contentType, text, truncated)
+}
+
+// htmlToText extracts readable text from an HTML document with the standard
+// library only. fetch_url must not return raw markup: a page can be 100 KB of
+// tags around a few paragraphs, which wastes the model's context. The
+// extractor drops script, style, head, and comment content, turns block
+// boundaries into newlines, decodes entities, and collapses whitespace. It
+// is intentionally small and not a full HTML5 parser.
+func htmlToText(src string) string {
+	var out strings.Builder
+	// skipTag is the raw-text element whose content is not prose. Only the
+	// closing tag of that same element ends the skip.
+	skipTag := ""
+	for i := 0; i < len(src); {
+		if src[i] != '<' {
+			next := strings.IndexByte(src[i:], '<')
+			if next < 0 {
+				next = len(src) - i
+			}
+			if skipTag == "" {
+				out.WriteString(html.UnescapeString(src[i : i+next]))
+			}
+			i += next
+			continue
+		}
+		end := strings.IndexByte(src[i:], '>')
+		if end < 0 {
+			break // truncated tag at end of input
+		}
+		tag := src[i+1 : i+end]
+		i += end + 1
+		if strings.HasPrefix(tag, "!--") {
+			// A comment can contain '>' characters. When the first '>' did
+			// not close the comment, skip to the real "-->" terminator.
+			if !strings.HasSuffix(strings.TrimSpace(tag), "--") {
+				if closeRel := strings.Index(src[i:], "-->"); closeRel >= 0 {
+					i += closeRel + 3
+				}
+			}
+			continue
+		}
+		trimmed := strings.TrimSpace(tag)
+		closing := strings.HasPrefix(trimmed, "/")
+		name := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
+		if idx := strings.IndexAny(name, " \t\r\n/"); idx >= 0 {
+			name = name[:idx]
+		}
+		if skipTag != "" {
+			if closing && name == skipTag {
+				skipTag = ""
+			}
+			continue
+		}
+		switch name {
+		case "script", "style", "head", "template", "noscript", "svg":
+			if !closing {
+				skipTag = name
+			}
+			continue
+		case "br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+			"section", "article", "header", "footer", "ul", "ol", "table", "pre",
+			"blockquote", "hr", "title":
+			out.WriteByte('\n')
+		}
+	}
+	lines := strings.Split(out.String(), "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.Join(strings.Fields(line), " ")
+		if line != "" {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\n")
 }
 
 // execShell runs a command via bash in dir with the shared timeout, killing
