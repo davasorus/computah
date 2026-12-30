@@ -1098,7 +1098,7 @@ func handleAllow(arg string) {
 		}
 		core.EmitStatus(fmt.Sprintf("user rules (%s):", allowFile()))
 		for i, rule := range user {
-			core.EmitStatus(fmt.Sprintf("  %d. %s", i+1, core.LogSafe(rule.describe())))
+			core.EmitStatus(fmt.Sprintf("  %d. %s", i+1, core.LogSafe(describeAllowRule(rule))))
 		}
 		core.EmitStatus("revoke with /allow revoke <number>")
 		return
@@ -1114,7 +1114,7 @@ func handleAllow(arg string) {
 			core.EmitError("error: " + msg)
 			return
 		}
-		core.EmitStatus("revoked allow rule " + core.LogSafe(rule.describe()))
+		core.EmitStatus("revoked allow rule " + core.LogSafe(describeAllowRule(rule)))
 		return
 	}
 	rule, err := parseAllowRule(arg)
@@ -1129,7 +1129,7 @@ func handleAllow(arg string) {
 		core.EmitError("error: " + msg)
 		return
 	}
-	core.EmitStatus("added allow rule " + core.LogSafe(rule.describe()) + " (effective immediately)")
+	core.EmitStatus("added allow rule " + core.LogSafe(describeAllowRule(rule)) + " (effective immediately)")
 }
 
 // Tail returns the last n bytes of s (for showing the end of long output,
