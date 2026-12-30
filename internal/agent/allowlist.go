@@ -1,4 +1,6 @@
-// Approval rules for run_command and command tools.
+// Approval rule parsing, matching, and storage helpers. Conservative
+// read-only prefix decisions live in internal/policy; this file retains file
+// I/O and interactive integration.
 //
 // The legacy allowlist stored one line per approved token: approving
 // "go test ./..." silently approved every later "go " command. Rules now
@@ -235,75 +237,7 @@ func writeAllowRules(rules []allowRule) string {
 	return ""
 }
 
-// allowRuleSafe reports whether a prefix rule names a conservative read-only
-// command family. Candidate arguments are checked again at match time because
-// an approved prefix must not make an unsafe trailing option auto-approvable.
-func allowRuleSafe(rule allowRule) bool {
-	words, ok := splitShellWords(rule.Value)
-	if !ok || len(words) == 0 {
-		return false
-	}
-	if len(words) > 1 && !safeReadOnlyCommand(rule.Value) {
-		return false
-	}
-	switch words[0] {
-	case "cat", "cut", "df", "du", "echo", "grep", "head", "id", "ls",
-		"printf", "pwd", "stat", "tail", "uname", "wc", "which", "whoami":
-		return true
-	case "file", "rg", "tree":
-		return true
-	default:
-		return false
-	}
-}
-
-// safeReadOnlyCommand reports whether command remains non-mutating when run
-// unattended. It applies to commands that are only read-only for some argv.
-func safeReadOnlyCommand(command string) bool {
-	words, ok := splitShellWords(command)
-	if !ok || len(words) == 0 {
-		return false
-	}
-	switch words[0] {
-	case "rg":
-		for _, arg := range words[1:] {
-			if arg == "--pre" || strings.HasPrefix(arg, "--pre=") ||
-				arg == "--hostname-bin" || strings.HasPrefix(arg, "--hostname-bin=") {
-				return false
-			}
-		}
-		return true
-	case "tree":
-		for _, arg := range words[1:] {
-			if arg == "-o" || arg == "--output" || strings.HasPrefix(arg, "--output=") ||
-				(strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.Contains(arg[1:], "o")) {
-				return false
-			}
-		}
-		return true
-	case "file":
-		for _, arg := range words[1:] {
-			if arg == "-C" || arg == "-c" || arg == "--compile" || arg == "-m" ||
-				arg == "--magic-file" || strings.HasPrefix(arg, "--magic-file=") {
-				return false
-			}
-		}
-		return true
-	case "which":
-		for _, arg := range words[1:] {
-			if arg == "-a" || arg == "--all" || arg == "--read-alias" || arg == "--read-functions" {
-				continue
-			}
-		}
-		return true
-	case "cat", "cut", "df", "du", "echo", "grep", "head", "id", "ls",
-		"printf", "pwd", "stat", "tail", "uname", "wc", "whoami":
-		return true
-	default:
-		return false
-	}
-}
-
+// allowRuleSafe and safeReadOnlyCommand live in internal/policy.
 // appendAllowRule adds a rule unless it already exists.
 func appendAllowRule(rule allowRule) string {
 	if rule.Kind == allowKindPrefix && !allowRuleSafe(rule) {

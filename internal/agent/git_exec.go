@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/davasorus/computah/internal/policy"
 )
 
 // emptyGitTree is the object ID of the empty tree. It exists in every Git
@@ -319,76 +321,8 @@ func parseGitReadArgv(command string) ([]string, bool) {
 	return words[1:], true
 }
 
-// splitShellWords handles the quoting needed by read-only Git commands (for
-// example --pretty=format:'%h %s' or a path containing spaces). It performs
-// no parameter, command, arithmetic, or pathname expansion. Unbalanced quotes,
-// expansion syntax, and shell control operators are rejected.
+// splitShellWords splits a command without shell expansion. The parser
+// lives in internal/policy so approval checks share one implementation.
 func splitShellWords(s string) ([]string, bool) {
-	var words []string
-	var b strings.Builder
-	inWord := false
-	flush := func() {
-		if inWord {
-			words = append(words, b.String())
-			b.Reset()
-			inWord = false
-		}
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch c {
-		case ' ', '\t', '\r', '\n':
-			flush()
-		case '\'':
-			inWord = true
-			j := strings.IndexByte(s[i+1:], '\'')
-			if j < 0 {
-				return nil, false
-			}
-			b.WriteString(s[i+1 : i+1+j])
-			i += j + 1
-		case '"':
-			inWord = true
-			i++
-			closed := false
-			for ; i < len(s); i++ {
-				switch s[i] {
-				case '"':
-					closed = true
-				case '\\':
-					if i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\' || s[i+1] == '$' || s[i+1] == '`') {
-						i++
-						b.WriteByte(s[i])
-					} else {
-						b.WriteByte(s[i])
-					}
-				case '$', '`':
-					return nil, false
-				default:
-					b.WriteByte(s[i])
-				}
-				if closed {
-					break
-				}
-			}
-			if !closed {
-				return nil, false
-			}
-		case '\\':
-			if i+1 >= len(s) {
-				return nil, false
-			}
-			i++
-			b.WriteByte(s[i])
-			inWord = true
-		default:
-			if strings.ContainsRune(";|`<>&()$\"", rune(c)) {
-				return nil, false
-			}
-			b.WriteByte(c)
-			inWord = true
-		}
-	}
-	flush()
-	return words, len(words) > 0
+	return policy.SplitShellWords(s)
 }
