@@ -75,7 +75,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -83,6 +82,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/davasorus/computah/internal/config"
 	"github.com/davasorus/computah/internal/core"
 )
 
@@ -260,43 +260,9 @@ func isWSL() bool {
 
 // ---------- Config file ----------
 
-// ~/.agent/config.json persists defaults so you don't pass flags every
-// launch. Command-line flags always override the file. Every field optional.
-type Config struct {
-	URL               string                     `json:"url,omitempty"`
-	APIKey            string                     `json:"api_key,omitempty"` // Bearer token for authenticated endpoints (cloud/proxied OpenAI-compatible); empty for local servers
-	Model             string                     `json:"model,omitempty"`
-	CompactTokens     int                        `json:"compact_tokens,omitempty"`
-	CommandTimeoutSec int                        `json:"command_timeout_sec,omitempty"`   // run_command limit (default 300)
-	MaxTokens         int                        `json:"max_tokens,omitempty"`            // per-generation cap (default 8192)
-	MaxTurnIters      int                        `json:"max_turn_iters,omitempty"`        // hard per-turn tool-call budget (default 40)
-	Protected         []string                   `json:"protected,omitempty"`             // extra write-protected glob patterns (e.g. ".env", "secrets/*")
-	ContextV2         *bool                      `json:"context_v2,omitempty"`            // distilled per-turn wire context; nil = on, false = opt out
-	BudgetMinutes     int                        `json:"budget_minutes,omitempty"`        // warn when a session exceeds this wall-clock (0 = off)
-	BudgetKTokens     int                        `json:"budget_ktokens,omitempty"`        // warn when generated+reasoning tokens exceed this many thousand (0 = off)
-	VerifyCommand     string                     `json:"verify_command,omitempty"`        // e.g. "go build ./... && go test ./..."
-	AuxModel          string                     `json:"aux_model,omitempty"`             // smaller model for compaction/titles/commit messages
-	PlanModel         string                     `json:"plan_model,omitempty"`            // stronger model for /plan turns; falls back to the main model when unset
-	FastModel         string                     `json:"fast_model,omitempty"`            // cheaper/faster model for trivial follow-up turns (empty = always use the main model)
-	ReadOnlyTools     []string                   `json:"read_only_tools,omitempty"`       // command tool names explicitly classified as read-only
-	AutoApproveTools  []string                   `json:"auto_approve_tools,omitempty"`    // command tool names approved without a prompt
-	PriceInPerM       float64                    `json:"price_in_per_m,omitempty"`        // USD per 1M input (prompt) tokens — enables session cost in /stats (0 = off, e.g. local)
-	PriceOutPerM      float64                    `json:"price_out_per_m,omitempty"`       // USD per 1M output (generated+reasoning) tokens
-	EmbedModel        string                     `json:"embed_model,omitempty"`           // embedding model id — enables semantic code_search
-	ReasoningEffort   string                     `json:"reasoning_effort,omitempty"`      // low|medium|high — thinking budget for normal turns
-	PlanEffort        string                     `json:"plan_reasoning_effort,omitempty"` // thinking budget for /plan turns (deep thinking earns its time there)
-	NotifySec         *int                       `json:"notify_sec,omitempty"`            // toast+bell for turns longer than this (default 10; 0 = off)
-	NoCheckpoints     bool                       `json:"no_checkpoints,omitempty"`        // disable per-turn git snapshots
-	Hooks             map[string]string          `json:"hooks,omitempty"`                 // post_edit ($COMPUTAH_HOOK_FILE), pre_command ($COMPUTAH_HOOK_CMD), post_turn
-	MCPServers        map[string]MCPServerConfig `json:"mcp_servers,omitempty"`
-	MaxFixAttempts    int                        `json:"max_fix_attempts,omitempty"`    // verify-loop fix retries (default 2)
-	ChatRetryAttempts int                        `json:"chat_retry_attempts,omitempty"` // streamChat retry attempts on transient failure (default 2)
-	CapNudgeLimit     int                        `json:"cap_nudge_limit,omitempty"`     // cap-stall recovery nudges per turn (default 2)
-	ResumeTail        int                        `json:"resume_tail,omitempty"`         // messages restored by -resume (default 30)
-	SubtaskMaxDepth   int                        `json:"subtask_max_depth,omitempty"`   // subtask nesting cap (default 1)
-	ContextV2Budget   int                        `json:"context_v2_budget,omitempty"`   // v2 distilled-context token budget (default 6000)
-	ContextV2Window   int                        `json:"context_v2_window,omitempty"`   // v2 recent-dialogue message window (default 12)
-}
+// Config is the persisted user configuration schema. The implementation
+// lives in internal/config.
+type Config = config.Config
 
 // loadConfig reads the startup config. A malformed file is fatal: silently
 // replacing it with zero values would disable safety settings without telling
@@ -318,7 +284,7 @@ func loadConfig() (Config, error) {
 		return cfg, nil
 	}
 	var unknown []string
-	for _, key := range unknownConfigKeys(data) {
+	for _, key := range config.UnknownKeys(data) {
 		if !strings.HasPrefix(key, "//") {
 			unknown = append(unknown, key)
 		}
@@ -329,152 +295,19 @@ func loadConfig() (Config, error) {
 	return cfg, nil
 }
 
-// RedactedConfig returns a copy safe for diagnostic output. Secrets are
-// replaced rather than removed so the user can see that a value is set.
-func RedactedConfig(cfg Config) Config {
-	if cfg.APIKey != "" {
-		cfg.APIKey = "[redacted]"
-	}
-	if cfg.MCPServers != nil {
-		servers := make(map[string]MCPServerConfig, len(cfg.MCPServers))
-		for name, server := range cfg.MCPServers {
-			if server.Token != "" {
-				server.Token = "[redacted]"
-			}
-			if server.TokenEnv != "" {
-				server.TokenEnv = "[redacted]"
-			}
-			if len(server.Headers) > 0 {
-				headers := make(map[string]string, len(server.Headers))
-				for key := range server.Headers {
-					headers[key] = "[redacted]"
-				}
-				server.Headers = headers
-			}
-			servers[name] = server
-		}
-		cfg.MCPServers = servers
-	}
-	return cfg
-}
+func RedactedConfig(cfg Config) Config { return config.Redacted(cfg) }
 
 func redactedConfig(cfg Config) Config { return RedactedConfig(cfg) }
 
-// ConfigPath returns the absolute path to the agent config file
-// (~/.agent/config.json), creating no files. It is the single source of truth
-// for the config location, used by both the agent and the `config` command.
-func ConfigPath() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".agent", "config.json"), nil
-}
+func ConfigPath() (string, error) { return config.Path() }
 
-// LoadConfigFrom reads and parses the config at ConfigPath. A missing file is
-// not an error — it returns a zero Config and found=false. A malformed file is
-// reported with its byte offset. Startup and the `config` command both use
-// this fail-closed behavior.
-func LoadConfigFrom() (cfg Config, found bool, err error) {
-	p, err := ConfigPath()
-	if err != nil {
-		return Config{}, false, err
-	}
-	data, err := os.ReadFile(p)
-	if os.IsNotExist(err) {
-		return Config{}, false, nil
-	}
-	if err != nil {
-		return Config{}, false, err
-	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return Config{}, true, configParseError(p, err)
-	}
-	return cfg, true, nil
-}
+func LoadConfigFrom() (cfg Config, found bool, err error) { return config.Load() }
 
-// configParseError adds the byte offset for JSON syntax and type errors so a
-// user can find the bad byte in a hand-edited config.
-func configParseError(path string, err error) error {
-	var syntax *json.SyntaxError
-	if errors.As(err, &syntax) {
-		return fmt.Errorf("parse %s at byte %d: %w", path, syntax.Offset, err)
-	}
-	var typeErr *json.UnmarshalTypeError
-	if errors.As(err, &typeErr) {
-		return fmt.Errorf("parse %s at byte %d: %w", path, typeErr.Offset, err)
-	}
-	return fmt.Errorf("parse %s: %w", path, err)
-}
+func configParseError(path string, err error) error { return config.ParseError(path, err) }
 
-// configKnownKeys returns the set of json keys the Config struct understands.
-func configKnownKeys() map[string]bool {
-	known := map[string]bool{}
-	t := reflect.TypeOf(Config{})
-	for i := 0; i < t.NumField(); i++ {
-		tag := t.Field(i).Tag.Get("json")
-		if tag == "" || tag == "-" {
-			continue
-		}
-		name := strings.SplitN(tag, ",", 2)[0]
-		if name != "" {
-			known[name] = true
-		}
-	}
-	return known
-}
+func unknownConfigKeys(data []byte) []string { return config.UnknownKeys(data) }
 
-// unknownConfigKeys returns any top-level keys present in the on-disk config
-// that the Config struct does not model — hand-added comment keys ("// ..."),
-// or fields from a newer/older version. Used to decide whether a rewrite would
-// lose information and therefore needs a backup first.
-func unknownConfigKeys(data []byte) []string {
-	var raw map[string]json.RawMessage
-	if json.Unmarshal(data, &raw) != nil {
-		return nil
-	}
-	known := configKnownKeys()
-	var unknown []string
-	for k := range raw {
-		if !known[k] {
-			unknown = append(unknown, k)
-		}
-	}
-	sort.Strings(unknown)
-	return unknown
-}
-
-// SaveConfig writes cfg to ConfigPath as indented JSON, creating ~/.agent if
-// needed. Every existing file is copied to <path>.bak before the rewrite, so
-// an overwrite cannot silently discard secrets or unmodeled keys. Returns the
-// backup path when one was made (else "").
-func SaveConfig(cfg Config) (backup string, err error) {
-	p, err := ConfigPath()
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return "", err
-	}
-	// Back up first if the target exists. This covers both model-known keys
-	// and unknown keys: `--force` must never lose a user's API key.
-	if existing, readErr := os.ReadFile(p); readErr == nil {
-		backup = p + ".bak"
-		if err := os.WriteFile(backup, existing, 0o600); err != nil {
-			return "", fmt.Errorf("backup: %w", err)
-		}
-	} else if !os.IsNotExist(readErr) {
-		return "", fmt.Errorf("read existing config: %w", readErr)
-	}
-	out, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return backup, err
-	}
-	if err := WriteConfigFile(p, out); err != nil {
-		return backup, err
-	}
-	return backup, nil
-}
+func SaveConfig(cfg Config) (backup string, err error) { return config.Save(cfg) }
 
 // gitContext returns a short repo-state summary for the system prompt, or ""
 // if the working directory isn't a git repo. Read-only; safe at startup.

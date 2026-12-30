@@ -124,6 +124,40 @@ func TestRunTurnResultDistillsWireRequestButReturnsCanonical(t *testing.T) {
 	}
 }
 
+func TestControllerDistillUsesSessionTodos(t *testing.T) {
+	preserveRuntime(t)
+	StartRuntime()
+	t.Cleanup(CancelRuntime)
+	oldTodos := currentTodos()
+	setTodos([]todoItem{{Text: "global checklist"}})
+	t.Cleanup(func() { setTodos(oldTodos) })
+
+	srv := newRequestCaptureServer(t, []string{"done"})
+	rt := NewRuntime()
+	rt.SetContextV2(true)
+	rt.SetVerifyCommand("")
+	root := t.TempDir()
+	st := NewSessionStore(root)
+	t.Cleanup(st.Close)
+	session := rt.NewSession()
+	ctrl := NewSessionControllerWithSession(rt, session, srv.URL, "test-model",
+		&Sandbox{Root: root}, st, []Message{{Role: "system", Content: "sys", Origin: OriginSystem}})
+	t.Cleanup(ctrl.Shutdown)
+	session.setTodos([]todoItem{{Text: "session checklist"}})
+
+	res := ctrl.RunPrompt("do work")
+	if res.Err != nil {
+		t.Fatal(res.Err)
+	}
+	text := requestText(srv.request(t, 0))
+	if !strings.Contains(text, "session checklist") {
+		t.Fatalf("session checklist missing from distilled request: %s", text)
+	}
+	if strings.Contains(text, "global checklist") {
+		t.Fatalf("global checklist leaked into session request: %s", text)
+	}
+}
+
 func TestVerifyLoopRequestRetainsLiveFeedbackAndDropsToolTraffic(t *testing.T) {
 	preserveRuntime(t)
 	StartRuntime()

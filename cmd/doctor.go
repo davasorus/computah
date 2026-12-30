@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/davasorus/computah/internal/agent"
+	"github.com/davasorus/computah/internal/config"
 )
 
 type doctorCheck struct {
@@ -35,14 +36,14 @@ var doctorCmd = &cobra.Command{
 		}
 		var checks []doctorCheck
 
-		cfg, found, cfgErr := agent.LoadConfigFrom()
+		cfg, found, cfgErr := config.Load()
 		switch {
 		case cfgErr != nil:
 			checks = append(checks, doctorCheck{Name: "config", Detail: cfgErr.Error()})
 		case !found:
 			checks = append(checks, doctorCheck{Name: "config", OK: true, Detail: "defaults (no config file)"})
 		default:
-			if err := agent.ValidateConfig(cfg); err != nil {
+			if err := config.Validate(cfg); err != nil {
 				checks = append(checks, doctorCheck{Name: "config", Detail: err.Error()})
 			} else {
 				checks = append(checks, doctorCheck{Name: "config", OK: true, Detail: "config loaded"})
@@ -162,7 +163,7 @@ func doctorToolCheckIn(dir, name, command string, args ...string) doctorCheck {
 	return doctorCheck{Name: name, OK: true, Detail: path}
 }
 
-func doctorMCPServer(name string, cfg agent.MCPServerConfig) (bool, string) {
+func doctorMCPServer(name string, cfg config.MCPServerConfig) (bool, string) {
 	if cfg.URL != "" {
 		switch cfg.EffectiveAuthMode() {
 		case "none":

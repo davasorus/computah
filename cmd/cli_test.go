@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/davasorus/computah/internal/agent"
+	"github.com/davasorus/computah/internal/config"
 )
 
 func resetCommandFlags(cmd *cobra.Command) {
@@ -357,13 +358,13 @@ func writeCmdConfig(t *testing.T, home, text string) {
 	}
 }
 
-func readCmdConfig(t *testing.T, home string) agent.Config {
+func readCmdConfig(t *testing.T, home string) config.Config {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(home, ".agent", "config.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cfg agent.Config
+	var cfg config.Config
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		t.Fatal(err)
 	}

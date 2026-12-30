@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/davasorus/computah/internal/agent"
+	"github.com/davasorus/computah/internal/config"
 )
 
 var mcpCmd = &cobra.Command{
@@ -30,7 +31,7 @@ var mcpLoginCmd = &cobra.Command{
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
-		cfg, _, err := agent.LoadConfigFrom()
+		cfg, _, err := config.Load()
 		if err != nil {
 			return err
 		}
@@ -76,7 +77,7 @@ var mcpStatusCmd = &cobra.Command{
 	Short: "Show OAuth credential status for configured HTTP MCP servers",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, _, err := agent.LoadConfigFrom()
+		cfg, _, err := config.Load()
 		if err != nil {
 			return err
 		}
@@ -98,7 +99,7 @@ var mcpStatusCmd = &cobra.Command{
 	},
 }
 
-func sortedMCPNames(servers map[string]agent.MCPServerConfig) []string {
+func sortedMCPNames(servers map[string]config.MCPServerConfig) []string {
 	names := make([]string, 0, len(servers))
 	for name := range servers {
 		names = append(names, name)

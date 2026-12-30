@@ -106,13 +106,20 @@ func trailingHarnessMessages(messages []Message) []Message {
 // messages[0] must be the system prompt; the last message must be the new
 // user instruction.
 func distill(messages []Message, sb *Sandbox) []Message {
+	return distillForSession(messages, sb, compatSession)
+}
+
+// distillForSession builds the wire context with state from the active
+// session. The compatibility wrapper keeps legacy tests and callers on the
+// historical global checklist.
+func distillForSession(messages []Message, sb *Sandbox, session *Session) []Message {
 	if len(messages) < 2 {
 		return messages
 	}
 	wire := []Message{messages[0]}
 
 	// Session state block: the ground truth that must never scroll away.
-	wire = append(wire, harnessUserMessage(promptSessionState(sb.ModifiedFiles(), currentTodos())))
+	wire = append(wire, harnessUserMessage(promptSessionState(sb.ModifiedFiles(), currentTodosForSession(session))))
 	if summary, ok := compactCarryOver(messages[1:]); ok {
 		wire = append(wire, summary)
 	}
