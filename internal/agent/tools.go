@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/davasorus/computah/internal/core"
+	"github.com/davasorus/computah/internal/policy"
 )
 
 // ---------- Tool registry ----------
@@ -543,7 +544,7 @@ func builtinAutoApprovedIn(cmd, dir string) bool {
 // closed to a prompt rather than silently reading outside the workspace.
 func autoReadPathsSafe(command, root string) bool {
 	for _, segment := range strings.Split(command, "&&") {
-		words, ok := splitShellWords(strings.TrimSpace(segment))
+		words, ok := policy.SplitShellWords(strings.TrimSpace(segment))
 		if !ok || len(words) == 0 {
 			return false
 		}

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/davasorus/computah/internal/gitx"
-	"github.com/davasorus/computah/internal/policy"
 )
 
 // GitResult is a completed Git read. Callers must check OK before using the
@@ -76,8 +75,4 @@ func inGitRepo(root string) bool {
 	ctx, cancel := operationContextFrom(RuntimeContext(), commandTimeout)
 	defer cancel()
 	return gitx.InRepo(ctx, root)
-}
-
-func splitShellWords(s string) ([]string, bool) {
-	return policy.SplitShellWords(s)
 }
