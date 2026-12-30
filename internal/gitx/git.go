@@ -1,4 +1,6 @@
-package agent
+// Package gitx owns Git command execution and read-only command parsing.
+// It has no dependency on the agent runtime or session state.
+package gitx
 
 import (
 	"context"
@@ -16,7 +18,18 @@ import (
 // repository .gitattributes files are not consulted at all.
 const emptyGitTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
-// ExecGitRead runs a Git read command with repository-supplied executable
+// Result is a completed Git read. Callers must check OK before using the
+// output; a non-zero exit is normal Git behavior, not a Go error.
+type Result struct {
+	Output   string
+	ExitCode int
+	Err      error
+}
+
+// OK reports whether Git ran and exited successfully.
+func (r Result) OK() bool { return r.Err == nil && r.ExitCode == 0 }
+
+// ReadResult runs a Git read command with repository-supplied executable
 // helpers disabled. It is intended for commands that are presented to the
 // user as read-only (status, diff, log, show, ls-files, blame, stash list).
 //
@@ -32,31 +45,12 @@ const emptyGitTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 //   - use Git's --no-ext-diff and --no-textconv options;
 //   - enumerate configured filter/diff drivers and make their commands no-ops.
 //
-// Callers must still pass direct argv (never a shell). Use ExecGitRead for all
-// built-in Git reads so the safe path is also the convenient path.
-//
-// GitResult is a completed Git read. Callers must check OK before using the
-// output; a non-zero exit is normal Git behavior, not a Go error.
-type GitResult struct {
-	Output   string
-	ExitCode int
-	Err      error
-}
-
-// OK reports whether Git ran and exited successfully.
-func (r GitResult) OK() bool { return r.Err == nil && r.ExitCode == 0 }
-
-// ExecGitReadResult is ExecGitRead with a single result value so exit status
-// cannot be mistaken for success.
-func ExecGitReadResult(dir string, args ...string) GitResult {
-	return ExecGitReadResultContext(RuntimeContext(), dir, args...)
-}
-
-// ExecGitReadResultContext is ExecGitReadResult with the caller's operation
-// context.
-func ExecGitReadResultContext(parent context.Context, dir string, args ...string) GitResult {
-	ctx, cancel := operationContextFrom(parent, commandTimeout)
-	defer cancel()
+// Callers must still pass direct argv (never a shell). The caller supplies
+// the operation context and its deadline.
+func ReadResult(ctx context.Context, dir string, args ...string) Result {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	env := sanitizedGitEnv()
 	full := append(gitReadGlobalArgs(), gitReadOverrides(ctx, dir, env)...)
@@ -88,27 +82,40 @@ func ExecGitReadResultContext(parent context.Context, dir string, args ...string
 	out := buf.String()
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return GitResult{Output: out, ExitCode: -1, Err: context.DeadlineExceeded}
+			return Result{Output: out, ExitCode: -1, Err: context.DeadlineExceeded}
 		}
 		if ee, ok := err.(*exec.ExitError); ok {
-			return GitResult{Output: out, ExitCode: ee.ExitCode()}
+			return Result{Output: out, ExitCode: ee.ExitCode()}
 		}
-		return GitResult{Output: out, ExitCode: -1, Err: err}
+		return Result{Output: out, ExitCode: -1, Err: err}
 	}
-	return GitResult{Output: out}
+	return Result{Output: out}
 }
 
-// ExecGitRead runs a Git read and returns its output, exit code, and process
-// error. Prefer ExecGitReadResult in new code so the exit code is checked.
-func ExecGitRead(dir string, args ...string) (string, int, error) {
-	r := ExecGitReadResult(dir, args...)
+// Read runs a Git read and returns its output, exit code, and process error.
+// Prefer ReadResult so the exit code is checked.
+func Read(ctx context.Context, dir string, args ...string) (string, int, error) {
+	r := ReadResult(ctx, dir, args...)
 	return r.Output, r.ExitCode, r.Err
 }
 
-// ExecGitReadContext is ExecGitRead with the caller's operation context.
-func ExecGitReadContext(ctx context.Context, dir string, args ...string) (string, int, error) {
-	r := ExecGitReadResultContext(ctx, dir, args...)
-	return r.Output, r.ExitCode, r.Err
+// Run executes a normal Git command with the user's configuration. It is for
+// checkpoint and commit operations that intentionally write the object
+// database. Callers must provide the appropriate context deadline.
+func Run(ctx context.Context, dir string, args ...string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-pager"}, args...)...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// InRepo reports whether dir is inside a Git work tree.
+func InRepo(ctx context.Context, dir string) bool {
+	r := ReadResult(ctx, dir, "rev-parse", "--is-inside-work-tree")
+	return r.OK() && strings.TrimSpace(r.Output) == "true"
 }
 
 // sanitizedGitEnv keeps the user's normal process environment (PATH, HOME,
@@ -284,12 +291,12 @@ func attributeDriverNames(dir string) (filters, diffs []string) {
 	return filters, diffs
 }
 
-// parseGitReadArgv recognizes the Git read commands that may run without
+// ParseReadArgv recognizes the Git read commands that may run without
 // approval. It parses shell-like quoting without performing expansion. The
 // command must be exactly: git <read-subcommand> [args]. Global Git options,
 // aliases, shell expansion, and command chaining are rejected here.
-func parseGitReadArgv(command string) ([]string, bool) {
-	words, ok := splitShellWords(command)
+func ParseReadArgv(command string) ([]string, bool) {
+	words, ok := policy.SplitShellWords(command)
 	if !ok || len(words) < 2 || words[0] != "git" {
 		return nil, false
 	}
@@ -321,8 +328,28 @@ func parseGitReadArgv(command string) ([]string, bool) {
 	return words[1:], true
 }
 
-// splitShellWords splits a command without shell expansion. The parser
-// lives in internal/policy so approval checks share one implementation.
-func splitShellWords(s string) ([]string, bool) {
-	return policy.SplitShellWords(s)
+// ParseObjectID extracts a full object ID from command output that may also
+// contain Git warnings (for example, CRLF conversion notices on Windows).
+// Only a complete hexadecimal object ID is accepted.
+func ParseObjectID(out string) string {
+	for _, field := range strings.Fields(out) {
+		if len(field) != 40 && len(field) != 64 {
+			continue
+		}
+		valid := true
+		for _, r := range field {
+			if !isHexDigit(r) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return field
+		}
+	}
+	return ""
+}
+
+func isHexDigit(r rune) bool {
+	return r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F'
 }

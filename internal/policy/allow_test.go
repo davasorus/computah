@@ -14,7 +14,7 @@ func TestSplitShellWords(t *testing.T) {
 		{"git status --short", []string{"git", "status", "--short"}, true},
 		{`git log --pretty=format:'%h %s'`, []string{"git", "log", "--pretty=format:%h %s"}, true},
 		{`rg "a b" src`, []string{"rg", "a b", "src"}, true},
-		{`echo a	b`, []string{"echo", "a", "b"}, true},
+		{"echo a\tb", []string{"echo", "a", "b"}, true},
 		{`echo "a b"`, []string{"echo", "a b"}, true},
 		{`echo "a$b"`, nil, false},
 		{"echo $(id)", nil, false},
@@ -27,6 +27,13 @@ func TestSplitShellWords(t *testing.T) {
 		{`echo trailing\`, nil, false},
 		{"", nil, false},
 		{"   ", nil, false},
+		{`one two`, []string{"one", "two"}, true},
+		{"  one\t two  ", []string{"one", "two"}, true},
+		{`one\ two`, []string{"one two"}, true},
+		{`'one two'`, []string{"one two"}, true},
+		{`a"b"c`, []string{"abc"}, true},
+		{`"a\"b"`, []string{`a"b`}, true},
+		{`"a\\b"`, []string{`a\b`}, true},
 	}
 	for _, tc := range cases {
 		got, ok := SplitShellWords(tc.in)

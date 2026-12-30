@@ -1,6 +1,7 @@
-package agent
+package gitx
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testGit(t *testing.T, dir string, args ...string) {
@@ -27,10 +29,22 @@ func testGit(t *testing.T, dir string, args ...string) {
 	}
 }
 
-func TestExecGitReadDisablesRepositoryHelpers(t *testing.T) {
+func requireGit(t *testing.T) {
+	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
 	}
+}
+
+func testContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func TestReadDisablesRepositoryHelpers(t *testing.T) {
+	requireGit(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("test helpers use POSIX shell scripts")
 	}
@@ -79,8 +93,8 @@ func TestExecGitReadDisablesRepositoryHelpers(t *testing.T) {
 		{"stash", "list"},
 		{"ls-files"},
 	} {
-		if out, code, err := ExecGitRead(dir, args...); err != nil || code != 0 {
-			t.Fatalf("ExecGitRead(%v) code=%d err=%v\n%s", args, code, err, out)
+		if out, code, err := Read(testContext(t), dir, args...); err != nil || code != 0 {
+			t.Fatalf("Read(%v) code=%d err=%v\n%s", args, code, err, out)
 		}
 	}
 	if b, err := os.ReadFile(marker); err == nil {
@@ -88,7 +102,7 @@ func TestExecGitReadDisablesRepositoryHelpers(t *testing.T) {
 	}
 }
 
-func TestParseGitReadArgv(t *testing.T) {
+func TestParseReadArgv(t *testing.T) {
 	valid := []struct {
 		in   string
 		want []string
@@ -106,13 +120,13 @@ func TestParseGitReadArgv(t *testing.T) {
 		{`git diff -- 'say \"hi\"'`, []string{"diff", "--", `say \"hi\"`}},
 	}
 	for _, c := range valid {
-		got, ok := parseGitReadArgv(c.in)
+		got, ok := ParseReadArgv(c.in)
 		if !ok {
-			t.Errorf("parseGitReadArgv(%q) rejected a valid read", c.in)
+			t.Errorf("ParseReadArgv(%q) rejected a valid read", c.in)
 			continue
 		}
 		if !reflect.DeepEqual(got, c.want) {
-			t.Errorf("parseGitReadArgv(%q) = %q, want %q", c.in, got, c.want)
+			t.Errorf("ParseReadArgv(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 	invalid := []string{
@@ -140,61 +154,108 @@ func TestParseGitReadArgv(t *testing.T) {
 		`git status "unterminated\"`,
 	}
 	for _, in := range invalid {
-		if got, ok := parseGitReadArgv(in); ok {
-			t.Errorf("parseGitReadArgv(%q) accepted unsafe input: %q", in, got)
+		if got, ok := ParseReadArgv(in); ok {
+			t.Errorf("ParseReadArgv(%q) accepted unsafe input: %q", in, got)
 		}
 	}
 }
 
-func TestSplitShellWords(t *testing.T) {
-	cases := []struct {
-		in   string
-		want []string
-	}{
-		{"one two", []string{"one", "two"}},
-		{"  one\t two  ", []string{"one", "two"}},
-		{`one\ two`, []string{"one two"}},
-		{`'one two'`, []string{"one two"}},
-		{`"one two"`, []string{"one two"}},
-		{`a"b"c`, []string{"abc"}},
-		{`"a\"b"`, []string{`a"b`}},
-		{`"a\\b"`, []string{`a\b`}},
-	}
-	for _, c := range cases {
-		got, ok := splitShellWords(c.in)
-		if !ok {
-			t.Errorf("splitShellWords(%q) rejected valid input", c.in)
-			continue
-		}
-		if !reflect.DeepEqual(got, c.want) {
-			t.Errorf("splitShellWords(%q) = %q, want %q", c.in, got, c.want)
-		}
-	}
-}
-
-func TestParseGitReadArgvRejectsFileExfiltrationOptions(t *testing.T) {
+func TestParseReadArgvRejectsFileExfiltrationOptions(t *testing.T) {
 	for _, in := range []string{
 		"git diff --no-index /dev/null /etc/passwd",
 		"git blame --contents /etc/passwd -- /dev/null",
 		"git diff --src-prefix=/etc/ -- /tmp/x",
 	} {
-		if gitAutoApproved(in) || builtinAutoApproved(in) {
-			t.Errorf("auto-approved file-exfiltration command: %q", in)
-		}
-		if _, ok := parseGitReadArgv(in); ok {
+		if _, ok := ParseReadArgv(in); ok {
 			t.Errorf("accepted file-exfiltration command: %q", in)
 		}
 	}
-	if !strings.Contains(strings.Join(mustGitReadArgs(t, "git diff"), " "), "--no-ext-diff") {
+	args, ok := ParseReadArgv("git diff")
+	if !ok {
+		t.Fatal("git diff rejected")
+	}
+	if !strings.Contains(strings.Join(gitReadSubcommandArgs(args), " "), "--no-ext-diff") {
 		t.Fatal("git diff must force --no-ext-diff")
 	}
 }
 
-func mustGitReadArgs(t *testing.T, in string) []string {
-	t.Helper()
-	args, ok := parseGitReadArgv(in)
-	if !ok {
-		t.Fatalf("parseGitReadArgv(%q) rejected", in)
+func TestReadResultRejectsNonRepo(t *testing.T) {
+	requireGit(t)
+	r := ReadResult(testContext(t), t.TempDir(), "rev-parse", "--abbrev-ref", "HEAD")
+	if r.OK() {
+		t.Fatal("non-repository Git read must not be OK")
 	}
-	return gitReadSubcommandArgs(args)
+	if r.ExitCode == 0 {
+		t.Fatalf("non-repository exit code = 0, want non-zero: %+v", r)
+	}
+}
+
+func TestReadOutputIsBounded(t *testing.T) {
+	requireGit(t)
+	dir := t.TempDir()
+	testGit(t, dir, "init", "-q")
+	testGit(t, dir, "config", "user.name", "Test")
+	testGit(t, dir, "config", "user.email", "test@example.com")
+	large := filepath.Join(dir, "large.txt")
+	line := strings.Repeat("x", 1000) + "\n"
+	var b strings.Builder
+	for b.Len() < 200*1024 {
+		b.WriteString(line)
+	}
+	if err := os.WriteFile(large, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, dir, "add", "large.txt")
+	testGit(t, dir, "commit", "-qm", "test: add large file")
+	r := ReadResult(testContext(t), dir, "log", "-p", "--max-count=1")
+	if !r.OK() {
+		t.Fatalf("git log failed: %+v", r)
+	}
+	if len(r.Output) > 100*1024+200 {
+		t.Fatalf("git read output is not bounded: %d bytes", len(r.Output))
+	}
+}
+
+func TestInRepo(t *testing.T) {
+	requireGit(t)
+	if InRepo(testContext(t), t.TempDir()) {
+		t.Fatal("temporary directory must not be a Git repository")
+	}
+	dir := t.TempDir()
+	testGit(t, dir, "init", "-q")
+	if !InRepo(testContext(t), dir) {
+		t.Fatal("initialized directory must be a Git repository")
+	}
+}
+
+func TestReadHonorsCanceledContext(t *testing.T) {
+	requireGit(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := ReadResult(ctx, t.TempDir(), "status")
+	if r.Err == nil || r.OK() {
+		t.Fatalf("canceled read must fail: %+v", r)
+	}
+}
+
+func TestParseObjectID(t *testing.T) {
+	const id40 = "0123456789abcdef0123456789abcdef01234567"
+	const id64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{id40, id40},
+		{"warning: LF will be replaced by CRLF\n" + id40 + "\n", id40},
+		{id64, id64},
+		{"abc123", ""},
+		{"not-an-object-id", ""},
+		{"0123456789abcdef0123456789abcdef0123456g", ""},
+		{"short " + id40[:39], ""},
+	}
+	for _, tc := range cases {
+		if got := ParseObjectID(tc.in); got != tc.want {
+			t.Errorf("ParseObjectID(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
 }
