@@ -302,18 +302,7 @@ func buildToolSchemas() {
 func buildToolSchemasLocked() {
 	tools = tools[:0]
 	for _, t := range registry {
-		if t.RawSchema != nil {
-			tools = append(tools, map[string]any{
-				"type": "function",
-				"function": map[string]any{
-					"name":        t.Name,
-					"description": t.Desc,
-					"parameters":  sanitizeSchema(t.RawSchema),
-				},
-			})
-			continue
-		}
-		tools = append(tools, toolDef(t.Name, t.Desc, t.Props, t.Required))
+		tools = append(tools, toolSchema(t))
 	}
 }
 
