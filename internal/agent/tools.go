@@ -21,6 +21,7 @@ import (
 	"github.com/davasorus/computah/internal/core"
 	"github.com/davasorus/computah/internal/policy"
 	toolutil "github.com/davasorus/computah/internal/tools"
+	filetool "github.com/davasorus/computah/internal/tools/file"
 	"github.com/davasorus/computah/internal/tools/schema"
 )
 
@@ -811,39 +812,7 @@ func emitToolResultSummary(name, result string) {
 }
 
 func (s *Sandbox) toolReadFile(a toolArgs) string {
-	path, err := s.resolve(a.str("path"))
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	content := string(data)
-	// Optional line window for huge files.
-	if offset, limit := a.num("offset"), a.num("limit"); offset > 0 || limit > 0 {
-		lines := strings.Split(content, "\n")
-		start := 0
-		if offset > 0 {
-			start = offset - 1
-		}
-		if start >= len(lines) {
-			return fmt.Sprintf("ERROR: offset %d beyond end of file (%d lines)", offset, len(lines))
-		}
-		end := len(lines)
-		if limit > 0 && start+limit < end {
-			end = start + limit
-		}
-		return fmt.Sprintf("(lines %d-%d of %d)\n%s", start+1, end, len(lines),
-			strings.Join(lines[start:end], "\n"))
-	}
-	// Generous limit — with a 262k-context model, big files are fine;
-	// this only guards against accidentally reading something enormous.
-	const limit = 256 * 1024
-	if len(content) > limit {
-		return content[:limit] + "\n...[truncated at 256KB — use offset/limit to read further]"
-	}
-	return content
+	return filetool.Root{Path: s.Root}.Read(a.str("path"), a.num("offset"), a.num("limit"))
 }
 
 func (s *Sandbox) toolWriteFile(a toolArgs) string {
@@ -1086,82 +1055,11 @@ func fuzzyFind(content, want string) (string, bool) {
 }
 
 func (s *Sandbox) toolListDir(a toolArgs) string {
-	path, err := s.resolve(a.str("path"))
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	var b strings.Builder
-	for _, e := range entries {
-		if e.IsDir() {
-			b.WriteString(e.Name() + "/\n")
-		} else {
-			b.WriteString(e.Name() + "\n")
-		}
-	}
-	if b.Len() == 0 {
-		return "(empty directory)"
-	}
-	return b.String()
+	return filetool.Root{Path: s.Root}.ListDir(a.str("path"))
 }
 
 func (s *Sandbox) toolGlob(a toolArgs) string {
-	pattern := strings.TrimSpace(a.str("pattern"))
-	if pattern == "" {
-		return "ERROR: pattern must not be empty"
-	}
-	root, err := s.resolve(a.str("path"))
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	const maxMatches = 500
-	skip := map[string]bool{".git": true, "node_modules": true, ".vscode": true, "vendor": true}
-	var b strings.Builder
-	matches := 0
-	skipped := 0
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			skipped++
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if matches >= maxMatches {
-			return filepath.SkipAll
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return nil // never follow a link out of the sandbox
-		}
-		if d.IsDir() {
-			if skip[d.Name()] {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if ok, _ := filepath.Match(pattern, d.Name()); ok {
-			relp, _ := filepath.Rel(root, p)
-			b.WriteString(relp + "\n")
-			matches++
-		}
-		return nil
-	})
-	if matches == 0 {
-		if skipped > 0 {
-			return fmt.Sprintf("(no files match; %d unreadable path(s) skipped)", skipped)
-		}
-		return "(no files match)"
-	}
-	if matches >= maxMatches {
-		b.WriteString("...[match limit reached; narrow the pattern or path]\n")
-	}
-	if skipped > 0 {
-		fmt.Fprintf(&b, "...[%d unreadable path(s) skipped]\n", skipped)
-	}
-	return b.String()
+	return filetool.Root{Path: s.Root}.Glob(a.str("pattern"), a.str("path"))
 }
 
 // gitSearchablePaths returns the set of absolute paths that Git considers
@@ -1271,69 +1169,7 @@ func (s *Sandbox) toolSearchFiles(a toolArgs) string {
 }
 
 func (s *Sandbox) toolTree(a toolArgs) string {
-	root, err := s.resolve(a.str("path"))
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	maxDepth := a.num("depth")
-	if maxDepth <= 0 {
-		maxDepth = 3
-	}
-	skip := map[string]bool{".git": true, "node_modules": true, ".vscode": true, "vendor": true, "dist": true, "build": true}
-	const maxEntries = 500
-	var b strings.Builder
-	count := 0
-	var walk func(dir, prefix string, depth int) bool // returns false if truncated
-	walk = func(dir, prefix string, depth int) bool {
-		if depth > maxDepth {
-			return true
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return true
-		}
-		// dirs first, then files, each alphabetical (ReadDir already sorts)
-		var dirs, files []os.DirEntry
-		for _, e := range entries {
-			if e.IsDir() {
-				dirs = append(dirs, e)
-			} else {
-				files = append(files, e)
-			}
-		}
-		ordered := append(dirs, files...)
-		for i, e := range ordered {
-			if count >= maxEntries {
-				b.WriteString(prefix + "…[tree truncated at 500 entries]\n")
-				return false
-			}
-			last := i == len(ordered)-1
-			branch, cont := "├── ", "│   "
-			if last {
-				branch, cont = "└── ", "    "
-			}
-			name := e.Name()
-			if e.IsDir() {
-				if skip[name] {
-					b.WriteString(prefix + branch + name + "/ …(skipped)\n")
-					count++
-					continue
-				}
-				b.WriteString(prefix + branch + name + "/\n")
-				count++
-				if !walk(filepath.Join(dir, name), prefix+cont, depth+1) {
-					return false
-				}
-			} else {
-				b.WriteString(prefix + branch + name + "\n")
-				count++
-			}
-		}
-		return true
-	}
-	b.WriteString(root + "\n")
-	walk(root, "", 1)
-	return b.String()
+	return filetool.Root{Path: s.Root}.Tree(a.str("path"), a.num("depth"))
 }
 
 func (s *Sandbox) toolFetchURL(a toolArgs) string {

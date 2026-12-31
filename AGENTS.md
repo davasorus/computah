@@ -9,7 +9,7 @@ Computah is a terminal tool for AI coding agents. It uses Go as the primary lang
 - `internal/web/`: Offers a web dashboard view.
 - `internal/md/`: Handles markdown rendering in the terminal.
 - `internal/tools_ext/`: Additional tools: structured edits, embeddings, git.
-- `internal/tools/`, `internal/tools/fetch/`, `internal/tools/schema/`: Tool argument validation, result caps, fetch transport, and schema helpers.
+- `internal/tools/`, `internal/tools/fetch/`, `internal/tools/file/`, `internal/tools/schema/`: Tool argument validation, result caps, fetch transport, file inspection, and schema helpers.
 - `internal/toolregistry/`: Concurrent tool registration storage.
 
 # Build and Test
