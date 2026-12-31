@@ -3,6 +3,7 @@ package toolrender
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestCall(t *testing.T) {
@@ -114,5 +115,19 @@ func TestResultTruncatesProse(t *testing.T) {
 	}
 	if got := Result("read_file", "ERROR: broken\nsecond"); !strings.HasPrefix(got, "ERROR") {
 		t.Fatalf("error result = %q", got)
+	}
+}
+
+func TestResultTruncatesAtRuneBoundary(t *testing.T) {
+	long := strings.Repeat("界", 200)
+	got := Result("code_search", long)
+	if !utf8.ValidString(got) {
+		t.Fatalf("result summary is not valid UTF-8: %q", got)
+	}
+	if count := utf8.RuneCountInString(got); count != 141 {
+		t.Fatalf("result summary has %d runes, want 140 plus ellipsis", count)
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Fatalf("result summary lacks ellipsis: %q", got)
 	}
 }

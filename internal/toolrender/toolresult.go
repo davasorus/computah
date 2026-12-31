@@ -68,8 +68,28 @@ func firstLine(s string, max int) string {
 		s = s[:i]
 	}
 	s = strings.TrimSpace(s)
-	if len(s) > max {
-		return s[:max] + "…"
+	if truncated := truncateRunes(s, max); truncated != s {
+		return truncated + "…"
+	}
+	return s
+}
+
+// truncateRunes returns s unchanged when it has at most max runes. When it
+// must cut, the result ends at a rune boundary so the transcript never
+// contains a split UTF-8 sequence.
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		if s == "" {
+			return s
+		}
+		return ""
+	}
+	n := 0
+	for i := range s {
+		if n == max {
+			return s[:i]
+		}
+		n++
 	}
 	return s
 }
