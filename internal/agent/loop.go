@@ -175,7 +175,8 @@ func streamChatContextWithPolicySession(ctx context.Context, rt *Runtime, sessio
 		// printed yet (retrying after partial output would duplicate it),
 		// and the failure is classified as worth retrying — a fatal error
 		// (bad model, malformed request, HTTP 4xx) surfaces immediately
-		// instead of waiting out a pointless 1-second sleep first.
+		// instead of waiting out a pointless delay first. Transient failures
+		// honor a bounded Retry-After value when the server sends one.
 		if err != nil && !intr && !streamed {
 			if !retryable(err) {
 				// Let the caller report the terminal error once. Printing here
@@ -183,11 +184,14 @@ func streamChatContextWithPolicySession(ctx context.Context, rt *Runtime, sessio
 				break
 			}
 			if attempt < maxAttempts {
-				core.EmitStatus(fmt.Sprintf("  (request failed: %v — retrying once)", err))
+				delay := retryDelay(err)
+				core.EmitStatus(fmt.Sprintf("  (request failed: %v — retrying once in %s)", err, delay.Round(100*time.Millisecond)))
+				timer := time.NewTimer(delay)
 				select {
 				case <-ctx.Done():
+					timer.Stop()
 					return reply, finish, true, nil
-				case <-time.After(time.Second):
+				case <-timer.C:
 				}
 				continue
 			}

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -97,6 +98,14 @@ var apiKey string
 var httpClient = llm.DefaultHTTPClient
 
 func retryable(err error) bool { return llm.Retryable(err) }
+
+func retryDelay(err error) time.Duration {
+	var ce *ChatError
+	if errors.As(err, &ce) && ce != nil && ce.RetryAfter > 0 {
+		return ce.RetryAfter
+	}
+	return time.Second
+}
 
 func toolDef(name, desc string, props map[string]any, required []string) map[string]any {
 	return schema.Definition(name, desc, props, required)
