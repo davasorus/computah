@@ -17,12 +17,23 @@ var (
 
 // shellCommand uses Git Bash on Windows. The bash.exe on PATH can be the WSL
 // launcher, which does not understand Windows paths and starts a different
-// filesystem environment.
+// filesystem environment. Commands use -c: login profiles are read once by
+// the environment capture, not for every command.
 func shellCommand(command string) (string, []string) {
+	return shellCommandWithArgs(command, "-c")
+}
+
+// loginShellCommand is shellCommand with a login shell. It is used only to
+// capture the environment once.
+func loginShellCommand(command string) (string, []string) {
+	return shellCommandWithArgs(command, "-lc")
+}
+
+func shellCommandWithArgs(command, flag string) (string, []string) {
 	resolvedShellOnce.Do(func() {
 		resolvedShell = findGitBash()
 	})
-	return resolvedShell, []string{"-lc", command}
+	return resolvedShell, []string{flag, command}
 }
 
 func findGitBash() string {

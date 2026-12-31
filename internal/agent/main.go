@@ -98,6 +98,7 @@ var (
 	planModel     string // config plan_model: used for plan-mode turns; empty falls back to main model
 	fastModel     string // config fast_model: used for trivial follow-up turns; empty falls back to main model
 	verifyCommand string // config: runs after any turn that modified files
+	shellEnvMode  string // config: login (default) or inherit
 	assumeYes     bool   // -yes: auto-approve mutating commands (non-interactive modes)
 )
 
@@ -481,6 +482,7 @@ func Run(opts Options) int {
 	setRuntimeContextV2(cfg.ContextV2 == nil || *cfg.ContextV2)
 	DefaultRuntime().SetBudgetConfig(cfg.BudgetMinutes, cfg.BudgetKTokens)
 	setRuntimeVerifyCommand(cfg.VerifyCommand)
+	DefaultRuntime().SetShellEnv(cfg.ShellEnv)
 	assumeYes = *yesFlag
 	forceEval = *forceEvalFlag
 	if cfg.NotifySec != nil {

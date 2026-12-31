@@ -122,6 +122,7 @@ drops anything. `set` rejects unknown keys, so a typo can't corrupt the file.
 | `max_tokens` | 8192 | per-generation output cap |
 | `max_turn_iters` | 40 | hard per-turn tool-call budget |
 | `command_timeout_sec` | 300 | `run_command` time limit |
+| `shell_env` | `login` | `login` captures the login-shell environment once; `inherit` uses the process environment |
 | `budget_minutes` / `budget_ktokens` | 0 (off) | warn past a wall-clock / token budget |
 | `protected` | built-in list | extra write-protected globs (e.g. `.env`, `secrets/*`) |
 | `verify_command` | — | command the agent can run to self-check (e.g. `go build ./... && go test ./...`) |

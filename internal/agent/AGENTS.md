@@ -2,7 +2,7 @@
 
 This package has three state scopes. Use the correct scope.
 
-- **Process scope:** `Runtime` owns server configuration. This scope includes the base URL, model names, API key, reasoning effort, context mode, verify command, checkpoint setting, hooks, tool registry, and approval broker. Use the `Runtime` accessors. Use `Runtime.mu` to protect runtime fields.
+- **Process scope:** `Runtime` owns server configuration. This scope includes the base URL, model names, API key, shell environment mode, reasoning effort, context mode, verify command, checkpoint setting, hooks, tool registry, and approval broker. Use the `Runtime` accessors. Use `Runtime.mu` to protect runtime fields. The login-shell environment is captured once per process and shared by child processes.
 - **Session scope:** `SessionController` and its `Session` own conversation data. `SessionController` owns canonical messages, retry state, lifecycle state, and checkpoint history. `Session` owns todos, request stats, and budget counters. Use the controller and session methods. Do not share this state between sessions.
 - **Turn scope:** Use this scope for one request. Turn policy, SSE callbacks, and finish reason must move as values through the call stack. Do not store turn state in globals.
 

@@ -21,6 +21,7 @@
   "max_tokens": 8192,
   "max_turn_iters": 40,
   "command_timeout_sec": 300,
+  "// shell_env": "login (default) captures the login-shell environment once; set inherit to use the process environment",
   "budget_minutes": 0,
   "budget_ktokens": 0,
   "max_fix_attempts": 2,

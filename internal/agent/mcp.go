@@ -679,7 +679,7 @@ func (s *mcpServer) mcpTransport(processCtx context.Context) (mcp.Transport, *ex
 		// Go rejects a Cancel function on a command created by exec.Command.
 		cmd := exec.CommandContext(processCtx, cfg.Command, cfg.Args...)
 		if len(cfg.Env) > 0 {
-			cmd.Env = commandEnvironment()
+			cmd.Env = commandEnvironmentFor(s.rt)
 			for k, v := range cfg.Env {
 				cmd.Env = append(cmd.Env, k+"="+v)
 			}

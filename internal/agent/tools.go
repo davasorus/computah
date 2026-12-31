@@ -541,25 +541,12 @@ func runHookContextForRuntime(ctx context.Context, rt *Runtime, name string, val
 	return runHookWithEnvContext(ctx, cmdStr, values)
 }
 
-func commandEnvironment() []string {
-	env := make([]string, 0, len(os.Environ()))
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		switch strings.ToUpper(key) {
-		case "COMPUTAH_API_KEY", "COMPUTAH_DASH_TOKEN":
-			continue
-		}
-		env = append(env, entry)
-	}
-	return env
-}
-
 func runHookWithEnv(cmdStr string, values map[string]string) (string, bool) {
 	return runHookWithEnvContext(RuntimeContext(), cmdStr, values)
 }
 
 func runHookWithEnvContext(ctx context.Context, cmdStr string, values map[string]string) (string, bool) {
-	env := commandEnvironment()
+	env := commandEnvironmentFor(RuntimeFromContext(ctx))
 	for key, value := range values {
 		envName := "COMPUTAH_HOOK_" + strings.ToUpper(key)
 		env = append(env, envName+"="+value)
@@ -1426,7 +1413,7 @@ func ExecArgvContext(parent context.Context, dir string, name string, args ...st
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
-	cmd.Env = commandEnvironment()
+	cmd.Env = commandEnvironmentFor(RuntimeFromContext(parent))
 	setProcessGroup(cmd)
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
@@ -1461,7 +1448,9 @@ func ExecShellContext(parent context.Context, cmdStr, dir string, live bool) (st
 	}
 	// Running a model-proposed shell command is the core, intended function of
 	// this agent. It deliberately uses the platform shell (Git Bash on Windows,
-	// bash -lc elsewhere) so real dev workflows (pipes, redirects, env) work.
+	// bash -c elsewhere) so real dev workflows (pipes, redirects, env) work.
+	// Login profiles are read once when the shell environment is captured;
+	// each command then starts with that environment under bash -c.
 	// The security controls are (1) the approval gate in toolRunCommand —
 	// mutating commands are declined by default and require explicit y/always
 	// plus an optional pre_command hook — and (2) VetCommand above. Static
@@ -1471,7 +1460,7 @@ func ExecShellContext(parent context.Context, cmdStr, dir string, live bool) (st
 	shell, shellArgs := shellCommand(cmdStr)
 	cmd := exec.CommandContext(ctx, shell, shellArgs...)
 	cmd.Dir = dir
-	cmd.Env = commandEnvironment()
+	cmd.Env = commandEnvironmentFor(RuntimeFromContext(parent))
 	setProcessGroup(cmd)            // platform-specific: kill the whole process tree on cancel
 	cmd.WaitDelay = 5 * time.Second // don't block forever on inherited pipes
 	const outputLimit = 100 * 1024

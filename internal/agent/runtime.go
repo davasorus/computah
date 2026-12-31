@@ -36,6 +36,7 @@ type Runtime struct {
 	fastModel       string
 	auxModel        string
 	verifyCommand   string
+	shellEnv        string
 	apiKey          string
 	reasoningEffort string
 	planEffort      string
@@ -223,6 +224,17 @@ func (r *Runtime) VerifyCommand() string {
 	return r.verifyCommand
 }
 
+// ShellEnv returns the configured shell-environment mode. The default is
+// "login": capture the login shell environment once and reuse it.
+func (r *Runtime) ShellEnv() string {
+	if r == nil || r.legacy {
+		return runtimeShellEnv()
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.shellEnv
+}
+
 func (r *Runtime) APIKey() string {
 	if r == nil || r.legacy {
 		return runtimeAPIKey()
@@ -340,6 +352,16 @@ func (r *Runtime) SetVerifyCommand(cmd string) {
 	}
 	r.mu.Lock()
 	r.verifyCommand = cmd
+	r.mu.Unlock()
+}
+
+func (r *Runtime) SetShellEnv(mode string) {
+	if r == nil || r.legacy {
+		setRuntimeShellEnv(mode)
+		return
+	}
+	r.mu.Lock()
+	r.shellEnv = mode
 	r.mu.Unlock()
 }
 

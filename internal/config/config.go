@@ -22,6 +22,7 @@ type Config struct {
 	Model             string                     `json:"model,omitempty"`
 	CompactTokens     int                        `json:"compact_tokens,omitempty"`
 	CommandTimeoutSec int                        `json:"command_timeout_sec,omitempty"`   // run_command limit (default 300)
+	ShellEnv          string                     `json:"shell_env,omitempty"`             // login (default) captures the login-shell environment once; inherit uses the process environment
 	MaxTokens         int                        `json:"max_tokens,omitempty"`            // per-generation cap (default 8192)
 	MaxTurnIters      int                        `json:"max_turn_iters,omitempty"`        // hard per-turn tool-call budget (default 40)
 	Protected         []string                   `json:"protected,omitempty"`             // extra write-protected glob patterns (e.g. ".env", "secrets/*")

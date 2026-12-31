@@ -22,7 +22,7 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 		URL: "http://localhost:1234/v1", Model: "m", MaxTokens: 16384,
 		MaxFixAttempts: 3, ChatRetryAttempts: 4, CapNudgeLimit: 5,
 		ResumeTail: 60, SubtaskMaxDepth: 2, ContextV2Budget: 9000,
-		ContextV2Window: 20,
+		ContextV2Window: 20, ShellEnv: "inherit",
 	}
 	backup, err := Save(want)
 	if err != nil {
@@ -39,7 +39,7 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 		got.MaxFixAttempts != want.MaxFixAttempts || got.ChatRetryAttempts != want.ChatRetryAttempts ||
 		got.CapNudgeLimit != want.CapNudgeLimit || got.ResumeTail != want.ResumeTail ||
 		got.SubtaskMaxDepth != want.SubtaskMaxDepth || got.ContextV2Budget != want.ContextV2Budget ||
-		got.ContextV2Window != want.ContextV2Window {
+		got.ContextV2Window != want.ContextV2Window || got.ShellEnv != want.ShellEnv {
 		t.Fatalf("round-trip mismatch:\n got %+v\nwant %+v", got, want)
 	}
 	if p := filepath.Join(home, ".agent", "config.json"); !fileExists(p) {
@@ -287,6 +287,17 @@ func TestMCPAuthAndBearerToken(t *testing.T) {
 	}
 	if _, err := (MCPServerConfig{TokenEnv: "COMPUTAH_CONFIG_MISSING_TOKEN"}).MCPBearerToken(); err == nil {
 		t.Fatal("missing token environment variable passed")
+	}
+}
+
+func TestValidateShellEnv(t *testing.T) {
+	for _, value := range []string{"", "login", "inherit", " LOGIN "} {
+		if err := Validate(Config{ShellEnv: value}); err != nil {
+			t.Fatalf("Validate(%q): %v", value, err)
+		}
+	}
+	if err := Validate(Config{ShellEnv: "profile"}); err == nil {
+		t.Fatal("invalid shell_env was accepted")
 	}
 }
 
