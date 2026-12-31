@@ -582,37 +582,19 @@ var readOnlyTools = map[string]bool{
 	"glob":         true,
 }
 
+func init() {
+	for name := range readOnlyTools {
+		defaultToolRegistry.setReadOnly(name, true)
+	}
+}
+
 // ---------- Plan mode ----------
 
 // currentTools returns the tool schemas for the next request, honoring the
 // turn's policy. Used by chat() instead of the raw global. The schema slice
 // and all classification reads are protected against MCP reconnect updates.
 func currentTools(policy turnPolicy) []map[string]any {
-	return legacyCurrentTools(policy)
-}
-
-func legacyCurrentTools(policy turnPolicy) []map[string]any {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	if policy.noTools {
-		return nil
-	}
-	if !policy.plan {
-		out := make([]map[string]any, len(tools))
-		copy(out, tools)
-		return out
-	}
-	var ro []map[string]any
-	for _, t := range tools {
-		fn, _ := t["function"].(map[string]any)
-		if fn == nil {
-			continue
-		}
-		if name, _ := fn["name"].(string); readOnlyTools[name] {
-			ro = append(ro, t)
-		}
-	}
-	return ro
+	return DefaultRuntime().ToolRegistry().currentTools(policy)
 }
 
 // runPlanContextTurnResultSession explores read-only, produces a plan, and on approval

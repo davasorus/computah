@@ -103,15 +103,13 @@ type Session struct {
 }
 
 // NewRuntime creates a process-scoped runtime with an isolated tool registry
-// and approval broker. Built-in tools are copied from the compatibility
-// registry so a fresh Runtime is usable without global registration.
+// and approval broker. Built-in tools are copied from the default registry so
+// a fresh Runtime is usable without global registration.
 func NewRuntime() *Runtime {
-	rt := &Runtime{
-		tools:     newToolRegistry(),
+	return &Runtime{
+		tools:     cloneToolRegistry(defaultToolRegistry),
 		approvals: &approvalBrokerT{},
 	}
-	rt.tools = cloneToolRegistry(DefaultRuntime().ToolRegistry())
-	return rt
 }
 
 // cloneToolRegistry snapshots a registry into isolated storage.
@@ -120,13 +118,7 @@ func cloneToolRegistry(src *toolRegistry) *toolRegistry {
 	if src == nil {
 		return dst
 	}
-	for _, t := range src.snapshot() {
-		dst.register(t)
-	}
-	for name := range src.readOnlySnapshot() {
-		dst.setReadOnly(name, true)
-	}
-	dst.buildSchemas()
+	dst.store.ReplaceAll(src.entries(), src.readOnlySnapshot())
 	return dst
 }
 

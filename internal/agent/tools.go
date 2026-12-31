@@ -41,10 +41,9 @@ type Tool struct {
 	RawSchema map[string]any
 	Handler   func(s *Sandbox, args toolArgs) string
 
-	// owner identifies the MCP server that registered this tool. It is empty
-	// for built-ins and command tools. Unexported so external registrars
-	// cannot claim ownership of another provider's tools.
-	owner string
+	// Owner identifies the MCP server that registered this tool. It is empty
+	// for built-ins and command tools.
+	Owner string
 }
 
 // toolArgs wraps the decoded argument map with typed accessors.
@@ -102,215 +101,43 @@ func (a toolArgs) num(key string) int {
 	return 0
 }
 
-// registry is populated in tools.go-style init below; toolByName indexes it.
-var registry []Tool
-var toolByName = map[string]Tool{}
-
-// registryMu protects the registry, its derived schema payload, and the
-// read-only classification map. MCP supervision updates tools from a
-// background goroutine while a turn builds requests and executes calls.
-var registryMu sync.RWMutex
-
-// defaultToolRegistry is the compatibility view of the package-level
-// registry. New runtimes created with NewRuntime get isolated registries;
-// the default runtime and legacy callers use this one.
-// Its declaration lives in registry.go.
-
-// replaceOwnedTools atomically replaces the tools owned by owner. MCP
-// reconnects use this to remove stale tool names before publishing the
-// server's current tools/list result. Built-ins and command tools have an
-// empty owner and are never removed by this operation.
-func replaceOwnedTools(owner string, ts []Tool, readOnly map[string]bool) []string {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	removeOwnedLocked(owner)
-	var skipped []string
-	for _, t := range ts {
-		if current, exists := toolByName[t.Name]; exists && current.owner != owner {
-			// Never steal a name from a built-in, command tool, or another
-			// MCP server. The owner can reclaim it if that provider releases
-			// it before the next tools/list refresh.
-			skipped = append(skipped, t.Name)
-			continue
-		}
-		t.owner = owner
-		registerLocked(t)
-		if readOnly[t.Name] {
-			readOnlyTools[t.Name] = true
-		} else {
-			delete(readOnlyTools, t.Name)
-		}
-	}
-	buildToolSchemasLocked()
-	return skipped
-}
-
-// unregisterOwnedTools removes only the names still owned by owner. A tool
-// name reused by another MCP server must survive this cleanup.
-func unregisterOwnedTools(owner string, names ...string) {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	if len(names) == 0 {
-		removeOwnedLocked(owner)
-	} else {
-		removeOwnedNamesLocked(owner, names)
-	}
-	buildToolSchemasLocked()
-}
-
-func removeOwnedLocked(owner string) {
-	kept := registry[:0]
-	for _, t := range registry {
-		if t.owner == owner {
-			deleteOwnedIndexLocked(owner, t.Name)
-			continue
-		}
-		kept = append(kept, t)
-	}
-	registry = kept
-}
-
-func removeOwnedNamesLocked(owner string, names []string) {
-	drop := make(map[string]bool, len(names))
-	for _, name := range names {
-		drop[name] = true
-	}
-	kept := registry[:0]
-	for _, t := range registry {
-		if t.owner == owner && drop[t.Name] {
-			deleteOwnedIndexLocked(owner, t.Name)
-			continue
-		}
-		kept = append(kept, t)
-	}
-	registry = kept
-}
-
-// deleteOwnedIndexLocked deletes the name index only when it still points to
-// a tool owned by owner. A same-name tool registered by another provider must
-// survive this server's cleanup.
-func deleteOwnedIndexLocked(owner, name string) {
-	t, ok := toolByName[name]
-	if !ok || t.owner != owner {
-		return
-	}
-	delete(toolByName, name)
-	delete(readOnlyTools, name)
-}
-
-func registerLocked(t Tool) {
-	if _, exists := toolByName[t.Name]; !exists {
-		registry = append(registry, t)
-	} else {
-		// Replace in place so re-registration (tests, re-init) updates
-		// rather than duplicating — a duplicate would list twice in
-		// /tools and bloat the schema payload.
-		for i := range registry {
-			if registry[i].Name == t.Name {
-				registry[i] = t
-				break
-			}
-		}
-	}
-	toolByName[t.Name] = t
-}
-
-func registerTools(ts ...Tool) {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	for _, t := range ts {
-		// Built-ins and command tools are unowned. Preserve the caller's
-		// owner only through the owner-scoped MCP replacement APIs.
-		t.owner = ""
-		registerLocked(t)
-	}
-}
-
-// unregisterTools removes tools by name from the registry and index — used
-// to suppress redundant tools (e.g. when an MCP server supersedes a
-// built-in tool). buildToolSchemas must be called after.
-func unregisterTools(names ...string) {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	drop := map[string]bool{}
-	for _, n := range names {
-		drop[n] = true
-		delete(toolByName, n)
-		delete(readOnlyTools, n)
-	}
-	kept := registry[:0]
-	for _, t := range registry {
-		if !drop[t.Name] {
-			kept = append(kept, t)
-		}
-	}
-	registry = kept
-}
-
-func lookupRegisteredTool(name string) (Tool, bool) {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	t, ok := toolByName[name]
-	return t, ok
-}
-
-// canClaimToolName reports whether owner may register name without
-// displacing a built-in, command tool, or another MCP server. Existing tools
-// owned by the same server are replaceable across reconnects.
-func canClaimToolName(owner, name string) bool {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	t, ok := toolByName[name]
-	return !ok || t.owner == owner
-}
-
-// registeredTools returns a point-in-time copy of the registry for display
-// and tests. The copy is safe after the lock is released; handlers and schema
-// maps are immutable once published.
-func registeredTools() []Tool {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	out := make([]Tool, len(registry))
-	copy(out, registry)
-	return out
-}
-
-func toolIsReadOnly(name string) bool {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	return readOnlyTools[name]
-}
-
-func setToolReadOnly(name string, readOnly bool) {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	if readOnly {
-		readOnlyTools[name] = true
-	} else {
-		delete(readOnlyTools, name)
-	}
-}
-
-var tools []map[string]any
-
-func buildToolSchemas() {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	buildToolSchemasLocked()
-}
-
-func buildToolSchemasLocked() {
-	tools = tools[:0]
-	for _, t := range registry {
-		tools = append(tools, toolSchema(t))
-	}
-}
-
 // sanitizeSchema preserves the agent-local name used by tests and registry
 // compatibility paths.
 func sanitizeSchema(s map[string]any) map[string]any {
 	return schema.Sanitize(s)
 }
+
+// Compatibility wrappers keep the tool-package API and legacy callers on the
+// default Runtime's registry. New code should use Runtime.ToolRegistry().
+func replaceOwnedTools(owner string, ts []Tool, readOnly map[string]bool) []string {
+	return DefaultRuntime().ToolRegistry().replaceOwned(owner, ts, readOnly)
+}
+
+func unregisterOwnedTools(owner string, names ...string) {
+	DefaultRuntime().ToolRegistry().unregisterOwned(owner, names...)
+}
+
+func registerTools(ts ...Tool) { DefaultRuntime().ToolRegistry().register(ts...) }
+
+func unregisterTools(names ...string) { DefaultRuntime().ToolRegistry().remove(names...) }
+
+func lookupRegisteredTool(name string) (Tool, bool) {
+	return DefaultRuntime().ToolRegistry().lookup(name)
+}
+
+func canClaimToolName(owner, name string) bool {
+	return DefaultRuntime().ToolRegistry().canClaim(owner, name)
+}
+
+func registeredTools() []Tool { return DefaultRuntime().ToolRegistry().snapshot() }
+
+func toolIsReadOnly(name string) bool { return DefaultRuntime().ToolRegistry().isReadOnly(name) }
+
+func setToolReadOnly(name string, readOnly bool) {
+	DefaultRuntime().ToolRegistry().setReadOnly(name, readOnly)
+}
+
+func buildToolSchemas() { DefaultRuntime().ToolRegistry().buildSchemas() }
 
 func init() {
 	registerTools(

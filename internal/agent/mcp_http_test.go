@@ -35,10 +35,17 @@ func buildTestMCPServer() *mcp.Server {
 }
 
 func clearMCPTools() {
-	for _, n := range []string{"vault_patch", "search_simple", "vault_vault_patch", "vault_search_simple"} {
-		delete(toolByName, n)
-	}
+	unregisterTools("vault_patch", "search_simple", "vault_vault_patch", "vault_search_simple")
 	preferredMCP = nil
+}
+
+func toolByNameForTest(t *testing.T, name string) Tool {
+	t.Helper()
+	tool, ok := lookupRegisteredTool(name)
+	if !ok {
+		t.Fatalf("tool %s not registered", name)
+	}
+	return tool
 }
 
 func TestMCPHTTPTransport(t *testing.T) {
@@ -68,10 +75,10 @@ func TestMCPHTTPTransport(t *testing.T) {
 		t.Fatalf("want 2 tools, got %d", n)
 	}
 	// no_prefix → bare names, no vault_ doubling.
-	if _, ok := toolByName["vault_patch"]; !ok {
+	if _, ok := lookupRegisteredTool("vault_patch"); !ok {
 		t.Fatal("no_prefix must register bare tool names")
 	}
-	if _, bad := toolByName["vault_vault_patch"]; bad {
+	if _, bad := lookupRegisteredTool("vault_vault_patch"); bad {
 		t.Fatal("must not double-prefix")
 	}
 	// prefer → recorded for the system prompt.
@@ -85,7 +92,7 @@ func TestMCPHTTPTransport(t *testing.T) {
 		t.Fatal("prefer must record the server name")
 	}
 	// A call round-trips through the real SDK client+server.
-	out := toolByName["vault_patch"].Handler(&Sandbox{Root: t.TempDir()}, toolArgs{"path": "n.md"})
+	out := toolByNameForTest(t, "vault_patch").Handler(&Sandbox{Root: t.TempDir()}, toolArgs{"path": "n.md"})
 	if !strings.Contains(out, "did vault_patch n.md") {
 		t.Fatalf("tool call must round-trip: %q", out)
 	}
@@ -195,7 +202,7 @@ func TestToolDefNeverNullRequired(t *testing.T) {
 	}
 	// Verify EVERY registered built-in tool is clean (the real guarantee).
 	buildToolSchemas()
-	for i, td := range tools {
+	for i, td := range DefaultRuntime().ToolRegistry().currentTools(turnPolicy{}) {
 		data, _ := json.Marshal(td)
 		if strings.Contains(string(data), `"required":null`) {
 			t.Fatalf("tool %d ships required:null: %s", i, data)
@@ -204,38 +211,30 @@ func TestToolDefNeverNullRequired(t *testing.T) {
 }
 
 func TestUnregisterTools(t *testing.T) {
-	// Save/restore global registry state.
-	savedReg, savedIdx := registry, toolByName
-	registry = []Tool{
-		{Name: "vault_search"}, {Name: "vault_read"}, {Name: "vault_note"},
-		{Name: "read_file"}, {Name: "edit_file"},
-	}
-	toolByName = map[string]Tool{}
-	for _, tl := range registry {
-		toolByName[tl.Name] = tl
-	}
-	defer func() { registry, toolByName = savedReg, savedIdx }()
+	saved := SnapshotRegistry()
+	defer RestoreRegistry(saved)
+	ResetRegistry()
+	registerTools(
+		Tool{Name: "vault_search"}, Tool{Name: "vault_read"}, Tool{Name: "vault_note"},
+		Tool{Name: "read_file"}, Tool{Name: "edit_file"},
+	)
 
 	unregisterTools("vault_search", "vault_read", "vault_note")
 
-	if len(registry) != 2 {
-		t.Fatalf("expected 2 tools left, got %d", len(registry))
+	remaining := DefaultRuntime().ToolRegistry().snapshot()
+	if len(remaining) != 2 {
+		t.Fatalf("expected 2 tools left, got %d", len(remaining))
 	}
 	for _, gone := range []string{"vault_search", "vault_read", "vault_note"} {
-		if _, ok := toolByName[gone]; ok {
-			t.Fatalf("%s must be removed from the index", gone)
-		}
-		for _, tl := range registry {
-			if tl.Name == gone {
-				t.Fatalf("%s must be removed from the registry", gone)
-			}
+		if _, ok := lookupRegisteredTool(gone); ok {
+			t.Fatalf("%s must be removed from the registry", gone)
 		}
 	}
 	// The code tools survive untouched.
-	if _, ok := toolByName["read_file"]; !ok {
+	if _, ok := lookupRegisteredTool("read_file"); !ok {
 		t.Fatal("read_file must survive")
 	}
-	if _, ok := toolByName["edit_file"]; !ok {
+	if _, ok := lookupRegisteredTool("edit_file"); !ok {
 		t.Fatal("edit_file must survive")
 	}
 }

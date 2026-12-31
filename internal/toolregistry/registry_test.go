@@ -115,6 +115,26 @@ func TestEntriesPreserveOwners(t *testing.T) {
 	}
 }
 
+func TestReplaceAllRestoresOwnersAndReadOnly(t *testing.T) {
+	r := testRegistry()
+	r.Register(testTool{Name: "builtin"})
+	r.ReplaceOwned("mcp:a", []testTool{{Name: "remote", Desc: "old"}}, map[string]bool{"remote": true})
+	entries := r.Entries()
+	readOnly := r.ReadOnlySnapshot()
+
+	r.ReplaceAll(nil, nil)
+	r.ReplaceAll(entries, readOnly)
+
+	got := r.Entries()
+	want := []Entry[testTool]{{Value: testTool{Name: "builtin"}}, {Value: testTool{Name: "remote", Desc: "old"}, Owner: "mcp:a"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("entries = %#v, want %#v", got, want)
+	}
+	if !r.IsReadOnly("remote") || r.IsReadOnly("builtin") {
+		t.Fatalf("read-only classifications = %#v", r.ReadOnlySnapshot())
+	}
+}
+
 func TestConcurrentReadAndOwnerReplacement(t *testing.T) {
 	r := testRegistry()
 	r.Register(testTool{Name: "builtin", Desc: "built-in"})

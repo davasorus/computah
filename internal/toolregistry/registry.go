@@ -40,6 +40,27 @@ func New[T any](nameOf func(T) string, schemaOf func(T) map[string]any) *Registr
 	}
 }
 
+// ReplaceAll replaces the complete registry contents, including owners and
+// read-only classifications. It supports compatibility snapshots and clones.
+func (r *Registry[T]) ReplaceAll(entries []Entry[T], readOnly map[string]bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.entries = nil
+	r.byName = map[string]entry[T]{}
+	r.readOnly = map[string]bool{}
+	for _, item := range entries {
+		r.registerLocked(entry[T]{value: item.Value, owner: item.Owner})
+	}
+	for name, allowed := range readOnly {
+		if allowed {
+			r.readOnly[name] = true
+		} else {
+			delete(r.readOnly, name)
+		}
+	}
+	r.rebuildSchemasLocked()
+}
+
 // Register adds or replaces values with an empty owner. Re-registration keeps
 // the original position, so callers see a stable tool order.
 func (r *Registry[T]) Register(values ...T) {

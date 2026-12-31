@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/davasorus/computah/internal/core"
+	"github.com/davasorus/computah/internal/toolregistry"
 )
 
 // engine_api.go is the exported surface the presentation packages (tui, web)
@@ -277,45 +278,31 @@ func SetAuth(req *http.Request) { setAuth(req) }
 
 // RegistrySnapshot captures the tool registry state for save/restore in tests.
 type RegistrySnapshot struct {
-	reg []Tool
-	idx map[string]Tool
+	entries  []toolregistry.Entry[Tool]
+	readOnly map[string]bool
 }
 
 // SnapshotRegistry returns the current registry state.
 func SnapshotRegistry() RegistrySnapshot {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	idx := make(map[string]Tool, len(toolByName))
-	for k, v := range toolByName {
-		idx[k] = v
-	}
-	return RegistrySnapshot{reg: append([]Tool(nil), registry...), idx: idx}
+	reg := DefaultRuntime().ToolRegistry()
+	return RegistrySnapshot{entries: reg.entries(), readOnly: reg.readOnlySnapshot()}
 }
 
 // RestoreRegistry restores a previously captured registry state.
 func RestoreRegistry(s RegistrySnapshot) {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	registry, toolByName = s.reg, s.idx
-	buildToolSchemasLocked()
+	DefaultRuntime().ToolRegistry().store.ReplaceAll(s.entries, s.readOnly)
 }
 
 // ResetRegistry clears the registry (tests set up a known state after).
 func ResetRegistry() {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	registry, toolByName = nil, map[string]Tool{}
+	DefaultRuntime().ToolRegistry().reset()
 }
 
 // LookupTool returns a registered tool by name.
 func LookupTool(name string) (Tool, bool) { return lookupRegisteredTool(name) }
 
 // DeleteTool removes a tool from the registry by name.
-func DeleteTool(name string) {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	delete(toolByName, name)
-}
+func DeleteTool(name string) { unregisterTools(name) }
 
 // UnregisterTools removes tools by name from the registry (used by tests and
 // the tool-dedup path).
