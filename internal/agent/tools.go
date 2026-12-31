@@ -115,19 +115,12 @@ func unregisterOwnedTools(owner string, names ...string) {
 	DefaultRuntime().ToolRegistry().unregisterOwned(owner, names...)
 }
 
-func registerTools(ts ...Tool) { DefaultRuntime().ToolRegistry().register(ts...) }
-
+func registerTools(ts ...Tool)        { DefaultRuntime().ToolRegistry().register(ts...) }
 func unregisterTools(names ...string) { DefaultRuntime().ToolRegistry().remove(names...) }
 
 func lookupRegisteredTool(name string) (Tool, bool) {
 	return DefaultRuntime().ToolRegistry().lookup(name)
 }
-
-func canClaimToolName(owner, name string) bool {
-	return DefaultRuntime().ToolRegistry().canClaim(owner, name)
-}
-
-func registeredTools() []Tool { return DefaultRuntime().ToolRegistry().snapshot() }
 
 func toolIsReadOnly(name string) bool { return DefaultRuntime().ToolRegistry().isReadOnly(name) }
 

@@ -20,10 +20,6 @@ func fetchIPAllowed(ip net.IP) bool {
 	return toolfetch.IPAllowed(ip)
 }
 
-func fetchTransport() *http.Transport {
-	return toolfetch.Transport()
-}
-
 func fetchClient() *http.Client {
 	return toolfetch.Client()
 }
