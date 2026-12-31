@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/davasorus/computah/internal/agent"
 	"github.com/davasorus/computah/internal/core"
@@ -158,7 +159,47 @@ func toolGitShow(s *agent.Sandbox, a agent.ToolArgs) string {
 	if res == "" {
 		return "No output for ref " + ref + "."
 	}
-	return "git show " + ref + ":\n" + agent.Tail(res, 6144)
+	return "git show " + ref + ":\n" + formatGitShow(res, 6144)
+}
+
+// formatGitShow keeps the commit metadata, stat, and beginning of the patch.
+// Tail-only truncation loses the commit message and file list when a large
+// patch exceeds the tool budget. Limits count bytes but never split UTF-8.
+func formatGitShow(out string, budget int) string {
+	if budget < 128 {
+		budget = 128
+	}
+	if len(out) <= budget {
+		return out
+	}
+
+	// The message and stat precede the first patch header. Reserve most of
+	// the budget for that context, then include the start of the patch. This
+	// avoids the tail-only failure where a large patch erases the commit
+	// message and file list.
+	patchReserve := budget / 3
+	contextLimit := budget - patchReserve
+	patch := strings.Index(out, "diff --git ")
+	if patch < 0 {
+		return cutUTF8(out, budget)
+	}
+
+	context := cutUTF8(out[:patch], contextLimit)
+	remaining := budget - len(context) - len("\n...[patch truncated]\n")
+	if remaining < 1 {
+		return context
+	}
+	return context + "\n...[patch truncated]\n" + cutUTF8(out[patch:], remaining)
+}
+
+func cutUTF8(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit]
 }
 
 // RegisterGitTools adds the read-only semantic git tools to the engine.
