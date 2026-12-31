@@ -14,13 +14,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/davasorus/computah/internal/core"
 	"github.com/davasorus/computah/internal/policy"
+	toolutil "github.com/davasorus/computah/internal/tools"
 	"github.com/davasorus/computah/internal/tools/schema"
 )
 
@@ -991,52 +991,15 @@ func (s *Sandbox) executeContext(ctx context.Context, name string, args map[stri
 // capToolResult bounds every tool result in one place. Individual tools may
 // use a smaller limit, but no MCP or built-in result can flood the context.
 func capToolResult(s string) string {
-	const limit = 100 * 1024
-	if len(s) <= limit {
-		return s
-	}
-	return s[:limit] + "\n...[tool result truncated at 100KB]"
+	return toolutil.CapResult(s)
 }
 
 func decodeToolArguments(name, raw string) (map[string]any, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil, fmt.Errorf("ERROR: %s arguments are not valid JSON: empty arguments. Re-send the tool call with a complete JSON object", name)
-	}
-	var args map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
-		return nil, fmt.Errorf("ERROR: %s arguments are not valid JSON: %v. Re-send the tool call with a complete JSON object", name, err)
-	}
-	if args == nil {
-		args = map[string]any{}
-	}
-	return args, nil
+	return toolutil.DecodeArguments(name, raw)
 }
 
 func validateRequiredToolArgs(t Tool, args map[string]any) string {
-	for _, name := range t.Required {
-		if _, ok := args[name]; !ok {
-			return "ERROR: " + t.Name + " missing required argument " + strconv.Quote(name) + " (requires parameter)"
-		}
-	}
-	if t.RawSchema != nil {
-		required, _ := t.RawSchema["required"].([]string)
-		if required == nil {
-			if vals, ok := t.RawSchema["required"].([]any); ok {
-				for _, v := range vals {
-					if s, ok := v.(string); ok {
-						required = append(required, s)
-					}
-				}
-			}
-		}
-		for _, name := range required {
-			if _, ok := args[name]; !ok {
-				return "ERROR: " + t.Name + " missing required argument " + strconv.Quote(name) + " (requires parameter)"
-			}
-		}
-	}
-	return ""
+	return toolutil.ValidateRequired(t.Name, t.Required, t.RawSchema, args)
 }
 func emitToolResultSummary(name, result string) {
 	if summary := summarizeToolResult(name, result); summary != "" {
