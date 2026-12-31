@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/davasorus/computah/internal/llm"
+	"github.com/davasorus/computah/internal/tools/schema"
 )
 
 // ---------- OpenAI-compatible API compatibility surface ----------
@@ -98,24 +99,7 @@ var httpClient = llm.DefaultHTTPClient
 func retryable(err error) bool { return llm.Retryable(err) }
 
 func toolDef(name, desc string, props map[string]any, required []string) map[string]any {
-	if required == nil {
-		required = []string{}
-	}
-	if props == nil {
-		props = map[string]any{}
-	}
-	return map[string]any{
-		"type": "function",
-		"function": map[string]any{
-			"name":        name,
-			"description": desc,
-			"parameters": map[string]any{
-				"type":       "object",
-				"properties": props,
-				"required":   required,
-			},
-		},
-	}
+	return schema.Definition(name, desc, props, required)
 }
 
 func setAuth(req *http.Request) {
