@@ -26,7 +26,7 @@ The code is split into focused packages under `internal/`:
 - **md** — markdown rendering for the terminal.
 - **tui** — the full-screen Bubble Tea interface.
 - **web** — the read-only / two-way / headless web dashboard.
-- **tools_ext** — engine tool plug-ins (decision, structured edits, embeddings, vault).
+- **tools_ext** — engine tool plug-ins (structured edits, embeddings, git).
 - **cmd** — the Cobra command tree; wires the UI and tool packages into the engine via hooks.
 
 Presentation and tool packages depend on `agent`; `agent` never imports them —

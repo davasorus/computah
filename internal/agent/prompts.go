@@ -1,8 +1,7 @@
 // Prompt construction — every model-facing prompt string lives here,
 // separate from the execution loop that decides WHEN to send it. Extracted
 // from loop.go, session.go, context.go, and checkpoint.go as a pure
-// text-building layer: no I/O, no globals mutated, explicit inputs. See
-// docs/PHASE4_LOGIC_DECOUPLING.md for the rationale and rollout plan.
+// text-building layer: no I/O, no globals mutated, explicit inputs.
 //
 // buildSystemPrompt (main.go) stays where it is — it was already its own
 // function and moving it would be pure churn.

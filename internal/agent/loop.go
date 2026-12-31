@@ -199,8 +199,9 @@ func streamChatContextWithPolicySession(ctx context.Context, rt *Runtime, sessio
 
 // runTurn is the agent loop: send the conversation, stream the reply,
 // execute any tool calls (read-only ones concurrently), append results, and
-// repeat until the model answers with plain text. No iteration cap by
-// design — the loop breaker and the user's Ctrl+C are the exits.
+// repeat until the model answers with plain text. A hard per-turn tool-call
+// budget stops runaway turns. The repeat-call loop breaker and the user's
+// Ctrl+C also stop the turn.
 //
 // RunTurn keeps the historical message-only signature for callers that
 // render the transcript themselves. The controller uses runTurnResult so a
@@ -355,8 +356,7 @@ func runTurnContextLoopSession(ctx context.Context, rt *Runtime, session *Sessio
 		if len(reply.ToolCalls) > 0 {
 			// Loop breaker (native path), two-stage. A model re-issuing the
 			// exact same single call after seeing it fail can't recover by
-			// repetition — and with no iteration cap, that's an infinite
-			// loop. Stage 1: refuse the call but keep the turn ALIVE with
+			// repetition. Stage 1: refuse the call but keep the turn ALIVE with
 			// corrective guidance — in practice the model usually has a
 			// viable plan B (rewrite the file) and cutting the turn there
 			// just forces the user to type "continue". Stage 2 (it repeats

@@ -190,7 +190,7 @@ func VerifyCommand() string { return runtimeVerifyCommand() }
 // setup; normal updates flow through the update_todos tool.
 func SetTodos(items []TodoItem) { setTodos(items) }
 
-// --- tool-plugin API: lets tool packages (decision, structured, embed) live
+// --- tool-plugin API: lets tool packages (structured, embed) live
 // outside the engine while still registering into its tool registry. ---
 
 // ToolArgs is the argument map passed to a tool handler.
