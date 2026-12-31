@@ -1,18 +1,15 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -1087,85 +1084,16 @@ func gitSearchablePaths(ctx context.Context, root string) map[string]bool {
 }
 
 func (s *Sandbox) toolSearchFiles(a toolArgs) string {
-	re, err := regexp.Compile(a.str("pattern"))
-	if err != nil {
-		return "ERROR: invalid regex: " + err.Error()
-	}
 	root, err := s.resolve(a.str("path"))
 	if err != nil {
 		return "ERROR: " + err.Error()
 	}
-	const (
-		maxMatches  = 200
-		maxFileSize = 1 << 20 // skip files over 1MB
-	)
-	var b strings.Builder
-	matches := 0
-	skipped := 0
-	// In a Git work tree, search only tracked files plus untracked files
-	// that Git would not ignore. This keeps generated output, .bak files,
-	// and ignored secrets out of the model's context. Outside a repository,
-	// or when Git is unavailable, fall back to the full walk.
 	searchable := gitSearchablePaths(a.context(), root)
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			skipped++
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if matches >= maxMatches {
-			return filepath.SkipAll
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return nil // never follow a link out of the sandbox
-		}
-		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "node_modules", ".vscode":
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if searchable != nil && !searchable[p] {
-			return nil // Git-ignored or untracked generated file
-		}
-		if info, err := d.Info(); err != nil || info.Size() > maxFileSize {
-			return nil
-		}
-		data, err := os.ReadFile(p)
-		if err != nil || bytes.IndexByte(data[:min(len(data), 512)], 0) != -1 {
-			return nil // unreadable or binary
-		}
-		relp, _ := filepath.Rel(root, p)
-		for i, line := range strings.Split(string(data), "\n") {
-			if matches >= maxMatches {
-				break
-			}
-			if re.MatchString(line) {
-				if len(line) > 200 {
-					line = line[:200] + "..."
-				}
-				fmt.Fprintf(&b, "%s:%d: %s\n", relp, i+1, strings.TrimSpace(line))
-				matches++
-			}
-		}
-		return nil
-	})
-	if matches == 0 {
-		if skipped > 0 {
-			return fmt.Sprintf("(no matches; %d unreadable path(s) skipped)", skipped)
-		}
-		return "(no matches)"
+	var include func(string) bool
+	if searchable != nil {
+		include = func(path string) bool { return searchable[path] }
 	}
-	if matches >= maxMatches {
-		b.WriteString("...[match limit reached; narrow the pattern or path]\n")
-	}
-	if skipped > 0 {
-		fmt.Fprintf(&b, "...[%d unreadable path(s) skipped]\n", skipped)
-	}
-	return b.String()
+	return filetool.Root{Path: root}.Search(a.str("pattern"), ".", include)
 }
 
 func (s *Sandbox) toolTree(a toolArgs) string {

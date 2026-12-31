@@ -75,12 +75,57 @@ func TestRootGlobAndTree(t *testing.T) {
 func TestRootRejectsEscape(t *testing.T) {
 	root := Root{Path: t.TempDir()}
 	for name, got := range map[string]string{
-		"list": root.ListDir(".."),
-		"glob": root.Glob("*", ".."),
-		"tree": root.Tree("..", 2),
+		"list":   root.ListDir(".."),
+		"glob":   root.Glob("*", ".."),
+		"search": root.Search("needle", "..", nil),
+		"tree":   root.Tree("..", 2),
 	} {
 		if !strings.HasPrefix(got, "ERROR:") {
 			t.Errorf("%s escape = %q", name, got)
 		}
+	}
+}
+
+func TestRootSearch(t *testing.T) {
+	root := Root{Path: t.TempDir()}
+	outside := t.TempDir()
+	for name, body := range map[string]string{
+		"src/hit.txt":    "first needle here\n",
+		"src/other.txt":  "second needle here\n",
+		"src/skip.txt":   "nothing to find\n",
+		"src/binary.dat": "\x00needle\n",
+		"node_modules/x": "needle in dependency\n",
+	} {
+		path := filepath.Join(root.Path, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("TOP-SECRET-MARKER\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(root.Path, "src", "linked.txt")); err != nil {
+		t.Logf("symlink unavailable: %v", err)
+	}
+	got := root.Search("needle", ".", nil)
+	if !strings.Contains(got, "hit.txt:1: first needle here") {
+		t.Fatalf("Search missing text match: %q", got)
+	}
+	for _, unwanted := range []string{"skip.txt", "binary.dat", "node_modules", "linked.txt", "outside", "TOP-SECRET-MARKER"} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("Search returned %q: %q", unwanted, got)
+		}
+	}
+	if got := root.Search("[", ".", nil); !strings.HasPrefix(got, "ERROR: invalid regex:") {
+		t.Fatalf("invalid regex = %q", got)
+	}
+	included := root.Search("needle", ".", func(path string) bool {
+		return filepath.Base(path) == "other.txt"
+	})
+	if !strings.Contains(included, "other.txt") || strings.Contains(included, "hit.txt") {
+		t.Fatalf("Include filter did not restrict results: %q", included)
 	}
 }

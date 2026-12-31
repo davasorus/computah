@@ -3,10 +3,12 @@
 package file
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/davasorus/computah/internal/core"
@@ -130,6 +132,87 @@ func (r Root) Glob(pattern, path string) string {
 			return fmt.Sprintf("(no files match; %d unreadable path(s) skipped)", skipped)
 		}
 		return "(no files match)"
+	}
+	if matches >= maxMatches {
+		b.WriteString("...[match limit reached; narrow the pattern or path]\n")
+	}
+	if skipped > 0 {
+		fmt.Fprintf(&b, "...[%d unreadable path(s) skipped]\n", skipped)
+	}
+	return b.String()
+}
+
+// Search finds text that matches a Go regular expression below path.
+// include can filter files, for example with Git's tracked and untracked
+// work-tree set. A nil function includes every file. Paths are absolute.
+// Search never follows symbolic links.
+func (r Root) Search(pattern, path string, include func(path string) bool) string {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return "ERROR: invalid regex: " + err.Error()
+	}
+	root, err := r.Resolve(path)
+	if err != nil {
+		return "ERROR: " + err.Error()
+	}
+	const (
+		maxMatches  = 200
+		maxFileSize = 1 << 20 // skip files over 1MB
+	)
+	skip := map[string]bool{".git": true, "node_modules": true, ".vscode": true}
+	var b strings.Builder
+	matches := 0
+	skipped := 0
+	_ = filepath.WalkDir(root, func(p string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			skipped++
+			if entry != nil && entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if matches >= maxMatches {
+			return filepath.SkipAll
+		}
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return nil // never follow a link out of the root
+		}
+		if entry.IsDir() {
+			if skip[entry.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if include != nil && !include(p) {
+			return nil
+		}
+		if info, err := entry.Info(); err != nil || info.Size() > maxFileSize {
+			return nil
+		}
+		data, err := os.ReadFile(p)
+		if err != nil || bytes.IndexByte(data[:min(len(data), 512)], 0) != -1 {
+			return nil // unreadable or binary
+		}
+		relp, _ := filepath.Rel(root, p)
+		for i, line := range strings.Split(string(data), "\n") {
+			if matches >= maxMatches {
+				break
+			}
+			if re.MatchString(line) {
+				if len(line) > 200 {
+					line = line[:200] + "..."
+				}
+				fmt.Fprintf(&b, "%s:%d: %s\n", relp, i+1, strings.TrimSpace(line))
+				matches++
+			}
+		}
+		return nil
+	})
+	if matches == 0 {
+		if skipped > 0 {
+			return fmt.Sprintf("(no matches; %d unreadable path(s) skipped)", skipped)
+		}
+		return "(no matches)"
 	}
 	if matches >= maxMatches {
 		b.WriteString("...[match limit reached; narrow the pattern or path]\n")
