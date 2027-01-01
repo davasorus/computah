@@ -444,11 +444,14 @@ func runCommandTool(s *Sandbox, m cmdToolManifest, root string, timeout time.Dur
 		return "ERROR: blocked by the user's pre_command hook:\n" + tail(out, 2048)
 	}
 	stdinJSON, _ := json.Marshal(args.public())
+	// Environment capture can run the login shell once and must not consume the
+	// command's execution budget. Prepare it before starting the timeout.
+	cmdEnv := commandEnvironmentFor(rt)
 	cmdCtx, cancel := operationContextFrom(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, argv[0], argv[1:]...)
 	cmd.Dir = root
-	cmd.Env = commandEnvironmentFor(rt)
+	cmd.Env = cmdEnv
 	cmd.Stdin = bytes.NewReader(stdinJSON)
 	setProcessGroup(cmd)
 	cmd.WaitDelay = 5 * time.Second
