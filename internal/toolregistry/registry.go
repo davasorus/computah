@@ -185,6 +185,18 @@ func (r *Registry[T]) Snapshot() []T {
 func (r *Registry[T]) Entries() []Entry[T] {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	return r.entriesLocked()
+}
+
+// SnapshotState returns values, owners, and read-only classifications from
+// one consistent point in time. Use ReplaceAll to restore the snapshot.
+func (r *Registry[T]) SnapshotState() ([]Entry[T], map[string]bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.entriesLocked(), r.readOnlySnapshotLocked()
+}
+
+func (r *Registry[T]) entriesLocked() []Entry[T] {
 	out := make([]Entry[T], len(r.entries))
 	for i, current := range r.entries {
 		out[i] = Entry[T]{Value: current.value, Owner: current.owner}
@@ -227,6 +239,10 @@ func (r *Registry[T]) IsReadOnly(name string) bool {
 func (r *Registry[T]) ReadOnlySnapshot() map[string]bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	return r.readOnlySnapshotLocked()
+}
+
+func (r *Registry[T]) readOnlySnapshotLocked() map[string]bool {
 	out := make(map[string]bool, len(r.readOnly))
 	for name, readOnly := range r.readOnly {
 		if readOnly {

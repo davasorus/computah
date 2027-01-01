@@ -115,12 +115,11 @@ func TestEntriesPreserveOwners(t *testing.T) {
 	}
 }
 
-func TestReplaceAllRestoresOwnersAndReadOnly(t *testing.T) {
+func TestSnapshotStateAndReplaceAllRestoreOwnersAndReadOnly(t *testing.T) {
 	r := testRegistry()
 	r.Register(testTool{Name: "builtin"})
 	r.ReplaceOwned("mcp:a", []testTool{{Name: "remote", Desc: "old"}}, map[string]bool{"remote": true})
-	entries := r.Entries()
-	readOnly := r.ReadOnlySnapshot()
+	entries, readOnly := r.SnapshotState()
 
 	r.ReplaceAll(nil, nil)
 	r.ReplaceAll(entries, readOnly)
@@ -133,6 +132,44 @@ func TestReplaceAllRestoresOwnersAndReadOnly(t *testing.T) {
 	if !r.IsReadOnly("remote") || r.IsReadOnly("builtin") {
 		t.Fatalf("read-only classifications = %#v", r.ReadOnlySnapshot())
 	}
+}
+
+func TestConcurrentSnapshotStateIsConsistent(t *testing.T) {
+	r := testRegistry()
+	r.Register(testTool{Name: "builtin", Desc: "built-in"})
+	r.ReplaceOwned("mcp:a", []testTool{{Name: "remote-a"}}, map[string]bool{"remote-a": true})
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			name := fmt.Sprintf("remote-%d", i%2)
+			r.ReplaceOwned("mcp:a", []testTool{{Name: name}}, map[string]bool{name: true})
+		}
+	}()
+
+	for i := 0; i < 100; i++ {
+		entries, readOnly := r.SnapshotState()
+		if len(entries) != 2 {
+			t.Fatalf("snapshot contains %d entries, want built-in and one owner tool", len(entries))
+		}
+		if entries[0].Value.Name != "builtin" || entries[0].Owner != "" {
+			t.Fatalf("built-in entry changed: %#v", entries[0])
+		}
+		remote := entries[1]
+		if remote.Owner != "mcp:a" || !readOnly[remote.Value.Name] {
+			t.Fatalf("snapshot mixed owner state: entries=%#v read-only=%#v", entries, readOnly)
+		}
+	}
+	close(stop)
+	wg.Wait()
 }
 
 func TestConcurrentReadAndOwnerReplacement(t *testing.T) {

@@ -119,7 +119,8 @@ func cloneToolRegistry(src *toolRegistry) *toolRegistry {
 	if src == nil {
 		return dst
 	}
-	dst.store.ReplaceAll(src.entries(), src.readOnlySnapshot())
+	entries, readOnly := src.snapshotState()
+	dst.replaceAll(entries, readOnly)
 	return dst
 }
 

@@ -563,8 +563,8 @@ func preserveReadOnlyTools(t *testing.T) {
 	t.Helper()
 	reg := DefaultRuntime().ToolRegistry()
 	old := reg.readOnlySnapshot()
-	reg.store.ReplaceAll(reg.entries(), nil)
-	t.Cleanup(func() { reg.store.ReplaceAll(reg.entries(), old) })
+	reg.replaceAll(reg.entries(), nil)
+	t.Cleanup(func() { reg.replaceAll(reg.entries(), old) })
 }
 
 // TestMCPPublishToolsCollisionKeepsOwnerClassification proves a no_prefix
