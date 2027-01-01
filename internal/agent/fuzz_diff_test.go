@@ -1,12 +1,12 @@
 package agent
 
-import "testing"
+import (
+	"testing"
 
-// FuzzParseUnifiedDiffDoesNotPanic exercises the production gopls-diff parser
-// and hunk applicator. Parsed patches are applied to fixed content so the
-// fuzzer can reach apply-time bounds and consistency checks without touching
-// the filesystem.
-func FuzzParseUnifiedDiffDoesNotPanic(f *testing.F) {
+	"github.com/davasorus/computah/internal/diff"
+)
+
+func TestUnifiedDiffCompatibilitySeeds(t *testing.T) {
 	seeds := []string{
 		"",
 		"--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n",
@@ -18,22 +18,15 @@ func FuzzParseUnifiedDiffDoesNotPanic(f *testing.F) {
 		"--- a/../escape.go\n+++ b/../escape.go\n@@ -1 +1 @@\n-old\n+new\n",
 	}
 	for _, seed := range seeds {
-		f.Add(seed)
-	}
-	f.Fuzz(func(t *testing.T, patch string) {
-		files, err := parseUnifiedDiff([]byte(patch))
+		files, err := diff.ParsePatch([]byte(seed))
 		if err != nil {
-			return
+			continue
 		}
 		for _, file := range files {
-			if len(file.hunks) == 0 {
+			if len(file.Hunks) == 0 {
 				continue
 			}
-			// The result is allowed to be either a successful application or a
-			// classified mismatch/range error. It must never panic.
-			_, _ = applyFileHunks("context\nold\nline\n", file.hunks)
+			_, _ = diff.ApplyPatchHunks("context\nold\nline\n", file.Hunks)
 		}
-	})
+	}
 }
-
-// FuzzDiffLinesRender moved to internal/diff with the renderer.
