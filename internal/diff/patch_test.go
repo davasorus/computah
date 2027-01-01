@@ -60,17 +60,74 @@ func TestParsePatchPath(t *testing.T) {
 }
 
 func TestApplyPatchHunksNoNewlineMarker(t *testing.T) {
-	patch := []byte("--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n")
+	tests := []struct {
+		name    string
+		content string
+		patch   string
+		want    string
+	}{
+		{
+			name:    "new side has no newline",
+			content: "old\n",
+			patch:   "--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n",
+			want:    "new",
+		},
+		{
+			name:    "old side has no newline",
+			content: "old",
+			patch:   "--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n",
+			want:    "new\n",
+		},
+		{
+			name:    "both sides have no newline",
+			content: "old",
+			patch:   "--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n",
+			want:    "new",
+		},
+		{
+			name:    "context line keeps existing newline",
+			content: "same\nold\n",
+			patch:   "--- a/a.go\n+++ b/a.go\n@@ -1,2 +1,2 @@\n same\n-old\n+new\n",
+			want:    "same\nnew\n",
+		},
+		{
+			name:    "deleted final unterminated line keeps previous newline",
+			content: "keep\nremove",
+			patch:   "--- a/a.go\n+++ b/a.go\n@@ -1,2 +1,1 @@\n keep\n-remove\n\\ No newline at end of file\n",
+			want:    "keep\n",
+		},
+		{
+			name:    "new file without final newline",
+			content: "",
+			patch:   "--- /dev/null\n+++ b/a.go\n@@ -0,0 +1,1 @@\n+new\n\\ No newline at end of file\n",
+			want:    "new",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			files, err := ParsePatch([]byte(tt.patch))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := ApplyPatchHunks(tt.content, files[0].Hunks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Fatalf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestApplyPatchHunksRejectsMisplacedNewlineMarker(t *testing.T) {
+	patch := []byte("--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n\\ No newline at end of file\n-old\n+new\n")
 	files, err := ParsePatch(patch)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := ApplyPatchHunks("old\n", files[0].Hunks)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "new\n" {
-		t.Fatalf("got %q", got)
+	if _, err := ApplyPatchHunks("old\n", files[0].Hunks); err == nil {
+		t.Fatal("expected a misplaced newline marker to fail")
 	}
 }
 
