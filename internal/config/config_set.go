@@ -80,6 +80,11 @@ func MergeMCPServerConfig(existing MCPServerConfig, update MCPServerConfig, repl
 
 // Validate checks semantic constraints that JSON types cannot express.
 func Validate(cfg Config) error {
+	switch strings.ToLower(strings.TrimSpace(cfg.ShellEnv)) {
+	case "", "login", "inherit":
+	default:
+		return fmt.Errorf("shell_env must be login or inherit")
+	}
 	for name, server := range cfg.MCPServers {
 		if !validAuthMode(server.Auth) {
 			return fmt.Errorf("mcp_servers.%s.auth must be api_key, oauth, or none", name)

@@ -20,10 +20,10 @@ func TestRepoCommandToolsRequireTrust(t *testing.T) {
 	})
 
 	loadCommandTools(root)
-	if _, ok := toolByName["untrusted_status"]; ok {
+	if _, ok := lookupRegisteredTool("untrusted_status"); ok {
 		t.Fatal("untrusted repository tool must not register")
 	}
-	if readOnlyTools["untrusted_status"] {
+	if toolIsReadOnly("untrusted_status") {
 		t.Fatal("untrusted repository tool must not self-grant read-only privilege")
 	}
 }
@@ -45,10 +45,10 @@ func TestRepoCommandToolsTrustBindsManifestContents(t *testing.T) {
 	}
 
 	loadCommandTools(root)
-	if _, ok := toolByName["trusted_status"]; !ok {
+	if _, ok := lookupRegisteredTool("trusted_status"); !ok {
 		t.Fatal("trusted repository tool must register")
 	}
-	if readOnlyTools["trusted_status"] {
+	if toolIsReadOnly("trusted_status") {
 		t.Fatal("repository manifest must not grant its own read-only privilege")
 	}
 
@@ -57,9 +57,9 @@ func TestRepoCommandToolsTrustBindsManifestContents(t *testing.T) {
 	manifest.Command = []string{"echo", "changed"}
 	writeManifest(t, dir, "status.json", manifest)
 	unregisterTools("trusted_status")
-	delete(readOnlyTools, "trusted_status")
+	setToolReadOnly("trusted_status", false)
 	loadCommandTools(root)
-	if _, ok := toolByName["trusted_status"]; ok {
+	if _, ok := lookupRegisteredTool("trusted_status"); ok {
 		t.Fatal("changed manifest must not load under the old trust decision")
 	}
 }
@@ -135,7 +135,7 @@ func TestPersonalCommandToolsRemainTrusted(t *testing.T) {
 		ReadOnly: true,
 	})
 	loadCommandTools(t.TempDir())
-	if _, ok := toolByName["personal_tool"]; !ok {
+	if _, ok := lookupRegisteredTool("personal_tool"); !ok {
 		t.Fatal("personal tool must still load without repository trust")
 	}
 }

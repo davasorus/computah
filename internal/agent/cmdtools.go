@@ -448,7 +448,7 @@ func runCommandTool(s *Sandbox, m cmdToolManifest, root string, timeout time.Dur
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, argv[0], argv[1:]...)
 	cmd.Dir = root
-	cmd.Env = commandEnvironment()
+	cmd.Env = commandEnvironmentFor(rt)
 	cmd.Stdin = bytes.NewReader(stdinJSON)
 	setProcessGroup(cmd)
 	cmd.WaitDelay = 5 * time.Second

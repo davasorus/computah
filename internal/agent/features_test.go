@@ -186,11 +186,11 @@ func TestCurrentToolsFiltersInPlanMode(t *testing.T) {
 	for _, tl := range currentTools(turnPolicy{plan: true}) {
 		fn := tl["function"].(map[string]any)
 		name := fn["name"].(string)
-		if !readOnlyTools[name] {
+		if !toolIsReadOnly(name) {
 			t.Fatalf("plan mode advertised mutating tool %q", name)
 		}
 	}
-	if len(currentTools(turnPolicy{})) != len(tools) {
+	if len(currentTools(turnPolicy{})) != len(DefaultRuntime().ToolRegistry().snapshot()) {
 		t.Fatal("normal mode must advertise everything")
 	}
 }

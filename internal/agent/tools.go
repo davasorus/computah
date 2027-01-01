@@ -1,25 +1,25 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/davasorus/computah/internal/core"
+	"github.com/davasorus/computah/internal/policy"
+	toolutil "github.com/davasorus/computah/internal/tools"
+	filetool "github.com/davasorus/computah/internal/tools/file"
+	"github.com/davasorus/computah/internal/tools/schema"
 )
 
 // ---------- Tool registry ----------
@@ -39,10 +39,9 @@ type Tool struct {
 	RawSchema map[string]any
 	Handler   func(s *Sandbox, args toolArgs) string
 
-	// owner identifies the MCP server that registered this tool. It is empty
-	// for built-ins and command tools. Unexported so external registrars
-	// cannot claim ownership of another provider's tools.
-	owner string
+	// Owner identifies the MCP server that registered this tool. It is empty
+	// for built-ins and command tools.
+	Owner string
 }
 
 // toolArgs wraps the decoded argument map with typed accessors.
@@ -100,258 +99,36 @@ func (a toolArgs) num(key string) int {
 	return 0
 }
 
-// registry is populated in tools.go-style init below; toolByName indexes it.
-var registry []Tool
-var toolByName = map[string]Tool{}
+// sanitizeSchema preserves the agent-local name used by tests and registry
+// compatibility paths.
+func sanitizeSchema(s map[string]any) map[string]any {
+	return schema.Sanitize(s)
+}
 
-// registryMu protects the registry, its derived schema payload, and the
-// read-only classification map. MCP supervision updates tools from a
-// background goroutine while a turn builds requests and executes calls.
-var registryMu sync.RWMutex
-
-// defaultToolRegistry is the compatibility view of the package-level
-// registry. New runtimes created with NewRuntime get isolated registries;
-// the default runtime and legacy callers use this one.
-// Its declaration lives in registry.go.
-
-// replaceOwnedTools atomically replaces the tools owned by owner. MCP
-// reconnects use this to remove stale tool names before publishing the
-// server's current tools/list result. Built-ins and command tools have an
-// empty owner and are never removed by this operation.
+// Compatibility wrappers keep the tool-package API and legacy callers on the
+// default Runtime's registry. New code should use Runtime.ToolRegistry().
 func replaceOwnedTools(owner string, ts []Tool, readOnly map[string]bool) []string {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	removeOwnedLocked(owner)
-	var skipped []string
-	for _, t := range ts {
-		if current, exists := toolByName[t.Name]; exists && current.owner != owner {
-			// Never steal a name from a built-in, command tool, or another
-			// MCP server. The owner can reclaim it if that provider releases
-			// it before the next tools/list refresh.
-			skipped = append(skipped, t.Name)
-			continue
-		}
-		t.owner = owner
-		registerLocked(t)
-		if readOnly[t.Name] {
-			readOnlyTools[t.Name] = true
-		} else {
-			delete(readOnlyTools, t.Name)
-		}
-	}
-	buildToolSchemasLocked()
-	return skipped
+	return DefaultRuntime().ToolRegistry().replaceOwned(owner, ts, readOnly)
 }
 
-// unregisterOwnedTools removes only the names still owned by owner. A tool
-// name reused by another MCP server must survive this cleanup.
 func unregisterOwnedTools(owner string, names ...string) {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	if len(names) == 0 {
-		removeOwnedLocked(owner)
-	} else {
-		removeOwnedNamesLocked(owner, names)
-	}
-	buildToolSchemasLocked()
+	DefaultRuntime().ToolRegistry().unregisterOwned(owner, names...)
 }
 
-func removeOwnedLocked(owner string) {
-	kept := registry[:0]
-	for _, t := range registry {
-		if t.owner == owner {
-			deleteOwnedIndexLocked(owner, t.Name)
-			continue
-		}
-		kept = append(kept, t)
-	}
-	registry = kept
-}
-
-func removeOwnedNamesLocked(owner string, names []string) {
-	drop := make(map[string]bool, len(names))
-	for _, name := range names {
-		drop[name] = true
-	}
-	kept := registry[:0]
-	for _, t := range registry {
-		if t.owner == owner && drop[t.Name] {
-			deleteOwnedIndexLocked(owner, t.Name)
-			continue
-		}
-		kept = append(kept, t)
-	}
-	registry = kept
-}
-
-// deleteOwnedIndexLocked deletes the name index only when it still points to
-// a tool owned by owner. A same-name tool registered by another provider must
-// survive this server's cleanup.
-func deleteOwnedIndexLocked(owner, name string) {
-	t, ok := toolByName[name]
-	if !ok || t.owner != owner {
-		return
-	}
-	delete(toolByName, name)
-	delete(readOnlyTools, name)
-}
-
-func registerLocked(t Tool) {
-	if _, exists := toolByName[t.Name]; !exists {
-		registry = append(registry, t)
-	} else {
-		// Replace in place so re-registration (tests, re-init) updates
-		// rather than duplicating — a duplicate would list twice in
-		// /tools and bloat the schema payload.
-		for i := range registry {
-			if registry[i].Name == t.Name {
-				registry[i] = t
-				break
-			}
-		}
-	}
-	toolByName[t.Name] = t
-}
-
-func registerTools(ts ...Tool) {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	for _, t := range ts {
-		// Built-ins and command tools are unowned. Preserve the caller's
-		// owner only through the owner-scoped MCP replacement APIs.
-		t.owner = ""
-		registerLocked(t)
-	}
-}
-
-// unregisterTools removes tools by name from the registry and index — used
-// to suppress redundant tools (e.g. when an MCP server supersedes a
-// built-in tool). buildToolSchemas must be called after.
-func unregisterTools(names ...string) {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	drop := map[string]bool{}
-	for _, n := range names {
-		drop[n] = true
-		delete(toolByName, n)
-		delete(readOnlyTools, n)
-	}
-	kept := registry[:0]
-	for _, t := range registry {
-		if !drop[t.Name] {
-			kept = append(kept, t)
-		}
-	}
-	registry = kept
-}
+func registerTools(ts ...Tool)        { DefaultRuntime().ToolRegistry().register(ts...) }
+func unregisterTools(names ...string) { DefaultRuntime().ToolRegistry().remove(names...) }
 
 func lookupRegisteredTool(name string) (Tool, bool) {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	t, ok := toolByName[name]
-	return t, ok
+	return DefaultRuntime().ToolRegistry().lookup(name)
 }
 
-// canClaimToolName reports whether owner may register name without
-// displacing a built-in, command tool, or another MCP server. Existing tools
-// owned by the same server are replaceable across reconnects.
-func canClaimToolName(owner, name string) bool {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	t, ok := toolByName[name]
-	return !ok || t.owner == owner
-}
-
-// registeredTools returns a point-in-time copy of the registry for display
-// and tests. The copy is safe after the lock is released; handlers and schema
-// maps are immutable once published.
-func registeredTools() []Tool {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	out := make([]Tool, len(registry))
-	copy(out, registry)
-	return out
-}
-
-func toolIsReadOnly(name string) bool {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	return readOnlyTools[name]
-}
+func toolIsReadOnly(name string) bool { return DefaultRuntime().ToolRegistry().isReadOnly(name) }
 
 func setToolReadOnly(name string, readOnly bool) {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	if readOnly {
-		readOnlyTools[name] = true
-	} else {
-		delete(readOnlyTools, name)
-	}
+	DefaultRuntime().ToolRegistry().setReadOnly(name, readOnly)
 }
 
-var tools []map[string]any
-
-func buildToolSchemas() {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	buildToolSchemasLocked()
-}
-
-func buildToolSchemasLocked() {
-	tools = tools[:0]
-	for _, t := range registry {
-		if t.RawSchema != nil {
-			tools = append(tools, map[string]any{
-				"type": "function",
-				"function": map[string]any{
-					"name":        t.Name,
-					"description": t.Desc,
-					"parameters":  sanitizeSchema(t.RawSchema),
-				},
-			})
-			continue
-		}
-		tools = append(tools, toolDef(t.Name, t.Desc, t.Props, t.Required))
-	}
-}
-
-// sanitizeSchema normalizes a JSON Schema object for strict server-side
-// validators (LM Studio rejects tools/list payloads where required is null
-// rather than an array, or properties is absent). MCP servers and the SDK
-// legitimately omit these, so we fill them in: an object schema always gets
-// a properties object and a required array. Returns a shallow copy so the
-// source schema is untouched.
-func sanitizeSchema(s map[string]any) map[string]any {
-	// Bound the input size before using it as a capacity hint. We intentionally
-	// avoid arithmetic on n (for example n+2) so size computation cannot
-	// overflow in allocation-related expressions.
-	const maxSchemaKeys = 1 << 20
-	var out map[string]any
-	if n := len(s); n <= maxSchemaKeys {
-		out = make(map[string]any, n)
-	} else {
-		out = make(map[string]any)
-	}
-	for k, v := range s {
-		out[k] = v
-	}
-	if out["type"] == nil {
-		out["type"] = "object"
-	}
-	if out["type"] == "object" {
-		if _, ok := out["properties"].(map[string]any); !ok {
-			out["properties"] = map[string]any{}
-		}
-		// required must be an array — never null/absent for strict validators.
-		switch out["required"].(type) {
-		case []any, []string:
-			// already an array; leave it
-		default:
-			out["required"] = []string{}
-		}
-	}
-	return out
-}
+func buildToolSchemas() { DefaultRuntime().ToolRegistry().buildSchemas() }
 
 func init() {
 	registerTools(
@@ -419,7 +196,7 @@ func init() {
 		},
 		Tool{
 			Name: "fetch_url",
-			Desc: "Fetch the text content of an http(s) URL (documentation, API responses, raw source). HTML is returned as-is. The user approves each fetch. Use for looking up references the user points you to or that a task requires.",
+			Desc: "Fetch the text content of an http(s) URL (documentation, API responses, raw source). HTML is converted to readable text. The user approves each fetch. Use for looking up references the user points you to or that a task requires.",
 			Props: map[string]any{
 				"url": map[string]any{"type": "string", "description": "The http(s) URL to fetch"},
 			},
@@ -542,7 +319,7 @@ func builtinAutoApprovedIn(cmd, dir string) bool {
 // closed to a prompt rather than silently reading outside the workspace.
 func autoReadPathsSafe(command, root string) bool {
 	for _, segment := range strings.Split(command, "&&") {
-		words, ok := splitShellWords(strings.TrimSpace(segment))
+		words, ok := policy.SplitShellWords(strings.TrimSpace(segment))
 		if !ok || len(words) == 0 {
 			return false
 		}
@@ -755,25 +532,12 @@ func runHookContextForRuntime(ctx context.Context, rt *Runtime, name string, val
 	return runHookWithEnvContext(ctx, cmdStr, values)
 }
 
-func commandEnvironment() []string {
-	env := make([]string, 0, len(os.Environ()))
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		switch strings.ToUpper(key) {
-		case "COMPUTAH_API_KEY", "COMPUTAH_DASH_TOKEN":
-			continue
-		}
-		env = append(env, entry)
-	}
-	return env
-}
-
 func runHookWithEnv(cmdStr string, values map[string]string) (string, bool) {
 	return runHookWithEnvContext(RuntimeContext(), cmdStr, values)
 }
 
 func runHookWithEnvContext(ctx context.Context, cmdStr string, values map[string]string) (string, bool) {
-	env := commandEnvironment()
+	env := commandEnvironmentFor(RuntimeFromContext(ctx))
 	for key, value := range values {
 		envName := "COMPUTAH_HOOK_" + strings.ToUpper(key)
 		env = append(env, envName+"="+value)
@@ -1021,52 +785,15 @@ func (s *Sandbox) executeContext(ctx context.Context, name string, args map[stri
 // capToolResult bounds every tool result in one place. Individual tools may
 // use a smaller limit, but no MCP or built-in result can flood the context.
 func capToolResult(s string) string {
-	const limit = 100 * 1024
-	if len(s) <= limit {
-		return s
-	}
-	return s[:limit] + "\n...[tool result truncated at 100KB]"
+	return toolutil.CapResult(s)
 }
 
 func decodeToolArguments(name, raw string) (map[string]any, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil, fmt.Errorf("ERROR: %s arguments are not valid JSON: empty arguments. Re-send the tool call with a complete JSON object", name)
-	}
-	var args map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
-		return nil, fmt.Errorf("ERROR: %s arguments are not valid JSON: %v. Re-send the tool call with a complete JSON object", name, err)
-	}
-	if args == nil {
-		args = map[string]any{}
-	}
-	return args, nil
+	return toolutil.DecodeArguments(name, raw)
 }
 
 func validateRequiredToolArgs(t Tool, args map[string]any) string {
-	for _, name := range t.Required {
-		if _, ok := args[name]; !ok {
-			return "ERROR: " + t.Name + " missing required argument " + strconv.Quote(name) + " (requires parameter)"
-		}
-	}
-	if t.RawSchema != nil {
-		required, _ := t.RawSchema["required"].([]string)
-		if required == nil {
-			if vals, ok := t.RawSchema["required"].([]any); ok {
-				for _, v := range vals {
-					if s, ok := v.(string); ok {
-						required = append(required, s)
-					}
-				}
-			}
-		}
-		for _, name := range required {
-			if _, ok := args[name]; !ok {
-				return "ERROR: " + t.Name + " missing required argument " + strconv.Quote(name) + " (requires parameter)"
-			}
-		}
-	}
-	return ""
+	return toolutil.ValidateRequired(t.Name, t.Required, t.RawSchema, args)
 }
 func emitToolResultSummary(name, result string) {
 	if summary := summarizeToolResult(name, result); summary != "" {
@@ -1075,39 +802,7 @@ func emitToolResultSummary(name, result string) {
 }
 
 func (s *Sandbox) toolReadFile(a toolArgs) string {
-	path, err := s.resolve(a.str("path"))
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	content := string(data)
-	// Optional line window for huge files.
-	if offset, limit := a.num("offset"), a.num("limit"); offset > 0 || limit > 0 {
-		lines := strings.Split(content, "\n")
-		start := 0
-		if offset > 0 {
-			start = offset - 1
-		}
-		if start >= len(lines) {
-			return fmt.Sprintf("ERROR: offset %d beyond end of file (%d lines)", offset, len(lines))
-		}
-		end := len(lines)
-		if limit > 0 && start+limit < end {
-			end = start + limit
-		}
-		return fmt.Sprintf("(lines %d-%d of %d)\n%s", start+1, end, len(lines),
-			strings.Join(lines[start:end], "\n"))
-	}
-	// Generous limit — with a 262k-context model, big files are fine;
-	// this only guards against accidentally reading something enormous.
-	const limit = 256 * 1024
-	if len(content) > limit {
-		return content[:limit] + "\n...[truncated at 256KB — use offset/limit to read further]"
-	}
-	return content
+	return filetool.Root{Path: s.Root}.Read(a.str("path"), a.num("offset"), a.num("limit"))
 }
 
 func (s *Sandbox) toolWriteFile(a toolArgs) string {
@@ -1350,222 +1045,52 @@ func fuzzyFind(content, want string) (string, bool) {
 }
 
 func (s *Sandbox) toolListDir(a toolArgs) string {
-	path, err := s.resolve(a.str("path"))
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	var b strings.Builder
-	for _, e := range entries {
-		if e.IsDir() {
-			b.WriteString(e.Name() + "/\n")
-		} else {
-			b.WriteString(e.Name() + "\n")
-		}
-	}
-	if b.Len() == 0 {
-		return "(empty directory)"
-	}
-	return b.String()
+	return filetool.Root{Path: s.Root}.ListDir(a.str("path"))
 }
 
 func (s *Sandbox) toolGlob(a toolArgs) string {
-	pattern := strings.TrimSpace(a.str("pattern"))
-	if pattern == "" {
-		return "ERROR: pattern must not be empty"
-	}
-	root, err := s.resolve(a.str("path"))
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	const maxMatches = 500
-	skip := map[string]bool{".git": true, "node_modules": true, ".vscode": true, "vendor": true}
-	var b strings.Builder
-	matches := 0
-	skipped := 0
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			skipped++
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if matches >= maxMatches {
-			return filepath.SkipAll
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return nil // never follow a link out of the sandbox
-		}
-		if d.IsDir() {
-			if skip[d.Name()] {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if ok, _ := filepath.Match(pattern, d.Name()); ok {
-			relp, _ := filepath.Rel(root, p)
-			b.WriteString(relp + "\n")
-			matches++
-		}
+	return filetool.Root{Path: s.Root}.Glob(a.str("pattern"), a.str("path"))
+}
+
+// gitSearchablePaths returns the set of absolute paths that Git considers
+// part of the work tree: tracked files plus untracked files that are not
+// ignored. It returns nil outside a repository or when Git fails, so the
+// caller can fall back to a full filesystem walk. Generated artifacts such
+// as .bak files and build output are omitted when they are ignored.
+func gitSearchablePaths(ctx context.Context, root string) map[string]bool {
+	out, code, err := ExecGitReadContext(ctx, root, "ls-files", "-co", "--exclude-standard")
+	if err != nil || code != 0 {
 		return nil
-	})
-	if matches == 0 {
-		if skipped > 0 {
-			return fmt.Sprintf("(no files match; %d unreadable path(s) skipped)", skipped)
+	}
+	paths := make(map[string]bool)
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
 		}
-		return "(no files match)"
+		paths[filepath.Join(root, filepath.FromSlash(line))] = true
 	}
-	if matches >= maxMatches {
-		b.WriteString("...[match limit reached; narrow the pattern or path]\n")
+	if len(paths) == 0 {
+		return nil
 	}
-	if skipped > 0 {
-		fmt.Fprintf(&b, "...[%d unreadable path(s) skipped]\n", skipped)
-	}
-	return b.String()
+	return paths
 }
 
 func (s *Sandbox) toolSearchFiles(a toolArgs) string {
-	re, err := regexp.Compile(a.str("pattern"))
-	if err != nil {
-		return "ERROR: invalid regex: " + err.Error()
-	}
 	root, err := s.resolve(a.str("path"))
 	if err != nil {
 		return "ERROR: " + err.Error()
 	}
-	const (
-		maxMatches  = 200
-		maxFileSize = 1 << 20 // skip files over 1MB
-	)
-	var b strings.Builder
-	matches := 0
-	skipped := 0
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			skipped++
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if matches >= maxMatches {
-			return filepath.SkipAll
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return nil // never follow a link out of the sandbox
-		}
-		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "node_modules", ".vscode":
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if info, err := d.Info(); err != nil || info.Size() > maxFileSize {
-			return nil
-		}
-		data, err := os.ReadFile(p)
-		if err != nil || bytes.IndexByte(data[:min(len(data), 512)], 0) != -1 {
-			return nil // unreadable or binary
-		}
-		relp, _ := filepath.Rel(root, p)
-		for i, line := range strings.Split(string(data), "\n") {
-			if matches >= maxMatches {
-				break
-			}
-			if re.MatchString(line) {
-				if len(line) > 200 {
-					line = line[:200] + "..."
-				}
-				fmt.Fprintf(&b, "%s:%d: %s\n", relp, i+1, strings.TrimSpace(line))
-				matches++
-			}
-		}
-		return nil
-	})
-	if matches == 0 {
-		if skipped > 0 {
-			return fmt.Sprintf("(no matches; %d unreadable path(s) skipped)", skipped)
-		}
-		return "(no matches)"
+	searchable := gitSearchablePaths(a.context(), root)
+	var include func(string) bool
+	if searchable != nil {
+		include = func(path string) bool { return searchable[path] }
 	}
-	if matches >= maxMatches {
-		b.WriteString("...[match limit reached; narrow the pattern or path]\n")
-	}
-	if skipped > 0 {
-		fmt.Fprintf(&b, "...[%d unreadable path(s) skipped]\n", skipped)
-	}
-	return b.String()
+	return filetool.Root{Path: root}.Search(a.str("pattern"), ".", include)
 }
 
 func (s *Sandbox) toolTree(a toolArgs) string {
-	root, err := s.resolve(a.str("path"))
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	maxDepth := a.num("depth")
-	if maxDepth <= 0 {
-		maxDepth = 3
-	}
-	skip := map[string]bool{".git": true, "node_modules": true, ".vscode": true, "vendor": true, "dist": true, "build": true}
-	const maxEntries = 500
-	var b strings.Builder
-	count := 0
-	var walk func(dir, prefix string, depth int) bool // returns false if truncated
-	walk = func(dir, prefix string, depth int) bool {
-		if depth > maxDepth {
-			return true
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return true
-		}
-		// dirs first, then files, each alphabetical (ReadDir already sorts)
-		var dirs, files []os.DirEntry
-		for _, e := range entries {
-			if e.IsDir() {
-				dirs = append(dirs, e)
-			} else {
-				files = append(files, e)
-			}
-		}
-		ordered := append(dirs, files...)
-		for i, e := range ordered {
-			if count >= maxEntries {
-				b.WriteString(prefix + "…[tree truncated at 500 entries]\n")
-				return false
-			}
-			last := i == len(ordered)-1
-			branch, cont := "├── ", "│   "
-			if last {
-				branch, cont = "└── ", "    "
-			}
-			name := e.Name()
-			if e.IsDir() {
-				if skip[name] {
-					b.WriteString(prefix + branch + name + "/ …(skipped)\n")
-					count++
-					continue
-				}
-				b.WriteString(prefix + branch + name + "/\n")
-				count++
-				if !walk(filepath.Join(dir, name), prefix+cont, depth+1) {
-					return false
-				}
-			} else {
-				b.WriteString(prefix + branch + name + "\n")
-				count++
-			}
-		}
-		return true
-	}
-	b.WriteString(root + "\n")
-	walk(root, "", 1)
-	return b.String()
+	return filetool.Root{Path: s.Root}.Tree(a.str("path"), a.num("depth"))
 }
 
 func (s *Sandbox) toolFetchURL(a toolArgs) string {
@@ -1608,7 +1133,11 @@ func (s *Sandbox) toolFetchURL(a toolArgs) string {
 		truncated = "\n...[truncated at 100KB]"
 	}
 	emitLineC(cDim, fmt.Sprintf("    (fetched %d bytes, HTTP %d)", len(body), resp.StatusCode))
-	return fmt.Sprintf("HTTP %d, %s\n\n%s%s", resp.StatusCode, resp.Header.Get("Content-Type"), text, truncated)
+	contentType := resp.Header.Get("Content-Type")
+	if strings.Contains(strings.ToLower(contentType), "text/html") {
+		text = htmlToText(text)
+	}
+	return fmt.Sprintf("HTTP %d, %s\n\n%s%s", resp.StatusCode, contentType, text, truncated)
 }
 
 // execShell runs a command via bash in dir with the shared timeout, killing
@@ -1641,7 +1170,7 @@ func ExecArgvContext(parent context.Context, dir string, name string, args ...st
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
-	cmd.Env = commandEnvironment()
+	cmd.Env = commandEnvironmentFor(RuntimeFromContext(parent))
 	setProcessGroup(cmd)
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
@@ -1676,7 +1205,9 @@ func ExecShellContext(parent context.Context, cmdStr, dir string, live bool) (st
 	}
 	// Running a model-proposed shell command is the core, intended function of
 	// this agent. It deliberately uses the platform shell (Git Bash on Windows,
-	// bash -lc elsewhere) so real dev workflows (pipes, redirects, env) work.
+	// bash -c elsewhere) so real dev workflows (pipes, redirects, env) work.
+	// Login profiles are read once when the shell environment is captured;
+	// each command then starts with that environment under bash -c.
 	// The security controls are (1) the approval gate in toolRunCommand —
 	// mutating commands are declined by default and require explicit y/always
 	// plus an optional pre_command hook — and (2) VetCommand above. Static
@@ -1686,7 +1217,7 @@ func ExecShellContext(parent context.Context, cmdStr, dir string, live bool) (st
 	shell, shellArgs := shellCommand(cmdStr)
 	cmd := exec.CommandContext(ctx, shell, shellArgs...)
 	cmd.Dir = dir
-	cmd.Env = commandEnvironment()
+	cmd.Env = commandEnvironmentFor(RuntimeFromContext(parent))
 	setProcessGroup(cmd)            // platform-specific: kill the whole process tree on cancel
 	cmd.WaitDelay = 5 * time.Second // don't block forever on inherited pipes
 	const outputLimit = 100 * 1024

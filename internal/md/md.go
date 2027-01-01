@@ -23,6 +23,8 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/davasorus/computah/internal/core"
 )
@@ -378,6 +380,26 @@ var htmlBlockTags = map[string]bool{
 	"tr": true, "ul": true,
 }
 
+// inlineHTMLTags are removed without adding a space so their text stays
+// attached to the surrounding sentence. Only known HTML tag names are
+// stripped: model text such as "List<string>", "if a < b > c", or
+// "--out <dir>" is code, not markup.
+var inlineHTMLTags = map[string]bool{
+	"a": true, "abbr": true, "b": true, "bdi": true, "bdo": true,
+	"cite": true, "code": true, "data": true, "dfn": true, "em": true,
+	"i": true, "kbd": true, "mark": true, "q": true, "rp": true,
+	"rt": true, "ruby": true, "s": true, "samp": true, "small": true,
+	"span": true, "strong": true, "sub": true, "sup": true, "time": true,
+	"u": true, "var": true, "wbr": true,
+}
+
+// knownHTMLTag reports whether name is a real HTML element. It prevents the
+// terminal renderer from eating angle-bracket placeholders and comparisons.
+func knownHTMLTag(name string) bool {
+	name = strings.ToLower(name)
+	return htmlBlockTags[name] || inlineHTMLTags[name]
+}
+
 var htmlTagName = regexp.MustCompile(`^</?\s*([A-Za-z0-9]+)`)
 var htmlDropElement = []*regexp.Regexp{
 	regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script\s*>`),
@@ -401,10 +423,17 @@ func stripHTMLForTerminalLine(s string) string {
 		}
 		part = htmlTag.ReplaceAllStringFunc(part, func(tag string) string {
 			match := htmlTagName.FindStringSubmatch(tag)
-			if len(match) == 2 && htmlBlockTags[strings.ToLower(match[1])] {
+			if len(match) != 2 {
+				return tag
+			}
+			if htmlBlockTags[strings.ToLower(match[1])] {
 				return " "
 			}
-			return ""
+			if knownHTMLTag(match[1]) {
+				return ""
+			}
+			// Unknown names are placeholders or comparisons, not markup.
+			return tag
 		})
 		parts[i] = html.UnescapeString(part)
 	}
@@ -581,32 +610,141 @@ func RenderInline(s string) string {
 }
 
 func renderEmphasis(s string) string {
-	s = replacePaired(s, "**", "\033[1m", "\033[22m") // bold
-	s = replacePaired(s, "*", "\033[3m", "\033[23m")  // italic
-	return s
+	// Process strong markers first so a bold span does not leave single
+	// asterisks for the emphasis pass. Delimiter runs follow the CommonMark
+	// flanking rules, which keeps intraword asterisks (2*3*4) and
+	// multiplication signs literal.
+	return renderDelimited(s, "*")
 }
 
-// replacePaired swaps balanced marker pairs for on/off ANSI codes, leaving
-// unbalanced markers untouched (a lone * is probably multiplication).
-func replacePaired(s, marker, on, off string) string {
-	if strings.Count(s, marker)%2 != 0 {
-		return s
+type emphMarker struct {
+	marker         string
+	start, end     int
+	canOpen        bool
+	canClose       bool
+	opener, closer int // indexes of the paired markers, -1 when unpaired
+}
+
+func renderDelimited(s, marker string) string {
+	markers := scanEmphMarkers(s, marker)
+	var stack []*emphMarker
+	for i := range markers {
+		m := &markers[i]
+		if m.canClose {
+			for j := len(stack) - 1; j >= 0; j-- {
+				open := stack[j]
+				if open.marker != m.marker {
+					continue
+				}
+				open.closer = i
+				m.opener = j
+				stack = stack[:j]
+				break
+			}
+		}
+		if m.canOpen {
+			stack = append(stack, m)
+		}
 	}
 	var b strings.Builder
-	open := false
-	for {
-		i := strings.Index(s, marker)
-		if i == -1 {
-			b.WriteString(s)
-			return b.String()
+	pos := 0
+	for i := range markers {
+		m := &markers[i]
+		b.WriteString(s[pos:m.start])
+		if m.closer >= 0 {
+			b.WriteString(emphasisOn(m.marker))
 		}
-		b.WriteString(s[:i])
-		if open {
-			b.WriteString(off)
-		} else {
-			b.WriteString(on)
+		if m.opener >= 0 {
+			b.WriteString(emphasisOff(m.marker))
 		}
-		open = !open
-		s = s[i+len(marker):]
+		if m.closer < 0 && m.opener < 0 {
+			b.WriteString(m.marker)
+		}
+		pos = m.end
 	}
+	b.WriteString(s[pos:])
+	return b.String()
+}
+
+func emphasisOn(marker string) string {
+	if marker == "**" {
+		return "\033[1m"
+	}
+	return "\033[3m"
+}
+
+func emphasisOff(marker string) string {
+	if marker == "**" {
+		return "\033[22m"
+	}
+	return "\033[23m"
+}
+
+// scanEmphMarkers finds delimiter runs. It reports the CommonMark flanking
+// properties for each run. Intraword single asterisks are neither openers
+// nor closers, so arithmetic stays literal.
+func scanEmphMarkers(s string, marker string) []emphMarker {
+	var markers []emphMarker
+	for i := 0; i < len(s); {
+		if s[i] != marker[0] {
+			i++
+			continue
+		}
+		run := 0
+		for i+run < len(s) && s[i+run] == marker[0] {
+			run++
+		}
+		// Split a run into strong markers and at most one emphasis marker.
+		pos := i
+		left := run
+		for left > 0 {
+			m := "*"
+			if left >= 2 {
+				m = "**"
+			}
+			prev := neighborBefore(s, pos)
+			next := neighborAfter(s, pos+len(m))
+			leftFlank := !isSpace(next) && (!isPunct(next) || isSpace(prev) || isPunct(prev))
+			rightFlank := !isSpace(prev) && (!isPunct(prev) || isSpace(next) || isPunct(next))
+			canOpen := leftFlank
+			canClose := rightFlank
+			if m == "*" {
+				canOpen = leftFlank && (!rightFlank || isPunct(prev))
+				canClose = rightFlank && (!leftFlank || isPunct(next))
+			}
+			markers = append(markers, emphMarker{
+				marker: m, start: pos, end: pos + len(m),
+				canOpen: canOpen, canClose: canClose,
+				opener: -1, closer: -1,
+			})
+			pos += len(m)
+			left -= len(m)
+		}
+		i += run
+	}
+	return markers
+}
+
+func neighborBefore(s string, pos int) rune {
+	if pos <= 0 {
+		return '\n'
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:pos])
+	return r
+}
+
+func neighborAfter(s string, pos int) rune {
+	if pos >= len(s) {
+		return '\n'
+	}
+	r, _ := utf8.DecodeRuneInString(s[pos:])
+	return r
+}
+
+func isSpace(r rune) bool {
+	return r == '\n' || unicode.IsSpace(r)
+}
+
+func isPunct(r rune) bool {
+	return r != '\n' && (unicode.IsPunct(r) || unicode.IsSymbol(r))
 }

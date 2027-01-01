@@ -48,6 +48,12 @@ func runtimeAPIKey() string {
 	return apiKey
 }
 
+func runtimeShellEnv() string {
+	runtimeConfigMu.RLock()
+	defer runtimeConfigMu.RUnlock()
+	return shellEnvMode
+}
+
 func runtimeEfforts() (normal, plan string) {
 	runtimeConfigMu.RLock()
 	defer runtimeConfigMu.RUnlock()
@@ -94,6 +100,12 @@ func setRuntimeAPIKey(key string) {
 	runtimeConfigMu.Lock()
 	defer runtimeConfigMu.Unlock()
 	apiKey = key
+}
+
+func setRuntimeShellEnv(mode string) {
+	runtimeConfigMu.Lock()
+	defer runtimeConfigMu.Unlock()
+	shellEnvMode = mode
 }
 
 func setRuntimeEfforts(normal, plan string) {

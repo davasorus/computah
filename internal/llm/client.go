@@ -32,10 +32,20 @@ const (
 
 // ChatError is a classified chat failure.
 type ChatError struct {
-	Kind      ChatErrorKind
-	Retryable bool
-	Status    int
-	Err       error
+	Kind       ChatErrorKind
+	Retryable  bool
+	Status     int
+	RetryAfter time.Duration
+	Err        error
+}
+
+// RetryDelay returns the server-provided delay for this failure. A zero
+// duration means that the caller should use its normal backoff.
+func (e *ChatError) RetryDelay() time.Duration {
+	if e == nil || e.RetryAfter <= 0 {
+		return 0
+	}
+	return e.RetryAfter
 }
 
 func (e *ChatError) Error() string { return e.Err.Error() }
@@ -139,7 +149,11 @@ func (c *Client) Chat(ctx context.Context, req Request, onToken func(string), cb
 		} else {
 			msgErr = fmt.Errorf("server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 		}
-		ce := &ChatError{Status: resp.StatusCode, Err: msgErr}
+		ce := &ChatError{
+			Status:     resp.StatusCode,
+			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+			Err:        msgErr,
+		}
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
 			ce.Kind, ce.Retryable = ErrKindRateLimit, true

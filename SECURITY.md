@@ -26,14 +26,18 @@ Model-proposed commands go through a human-in-the-loop approval gate
 - `-yes` mode (opt-in, for non-interactive/eval use) bypasses the prompt; use
   it only in trusted, sandboxed environments.
 
-The command string is intentionally passed to `bash -lc` unescaped — sanitizing
+The command string is intentionally passed to `bash -c` unescaped — sanitizing
 it would break the feature. The approval gate, not input escaping, is the
-primary control. As a defense-in-depth backstop, `core.VetCommand` blocks a
+primary control. Computah reads login profiles once to capture the shell
+environment, then reuses that environment for commands. Set `shell_env` to
+`inherit` to use the environment that started Computah instead. Login profiles
+can still execute code during the one-time capture. Keep profiles limited to
+environment setup. As a defense-in-depth backstop, `core.VetCommand` blocks a
 small set of catastrophic, irreversible commands (`rm -rf /`, fork bombs,
 disk-format/`dd`, `curl … | sh`) outright, regardless of approval.
 
 Static analysers (e.g. CodeQL's `go/command-injection`) will always flag the
-`bash -lc` call, because a dynamic string reaches a shell interpreter. This is
+`bash -c` call, because a dynamic string reaches a shell interpreter. This is
 inherent to any command-running agent and cannot be resolved without removing
 the feature; it is an accepted, reviewed risk given the controls above.
 

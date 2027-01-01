@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func mustJSON(t *testing.T, v any) string {
@@ -62,5 +63,20 @@ func TestToolCallDisplayCompactsJSONAndTruncates(t *testing.T) {
 	got = toolCallDisplay("unknown", "{\n  \"b\": 2,\n  \"a\": 1\n}")
 	if got != `{"b":2,"a":1}` {
 		t.Fatalf("compacted display = %q", got)
+	}
+}
+
+func TestToolCallDisplayTruncatesAtRuneBoundary(t *testing.T) {
+	long := strings.Repeat("é", 200)
+	got := toolCallDisplay("run_command", `{"command":"`+long+`"}`)
+	if !utf8.ValidString(got) {
+		t.Fatalf("tool display is not valid UTF-8: %q", got)
+	}
+	if !strings.HasSuffix(got, "... (200 chars)") {
+		t.Fatalf("tool display suffix = %q", got)
+	}
+	prefix := strings.TrimSuffix(got, "... (200 chars)")
+	if count := utf8.RuneCountInString(prefix); count != 160 {
+		t.Fatalf("tool display has %d runes before suffix, want 160", count)
 	}
 }

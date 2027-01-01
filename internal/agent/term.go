@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/muesli/cancelreader"
 	"golang.org/x/term"
@@ -840,8 +841,9 @@ func (s *spinner) Stop() {
 	})
 }
 func preview(s string) string {
-	if len(s) > 160 {
-		return s[:160] + fmt.Sprintf("... (%d chars)", len(s))
+	const maxRunes = 160
+	if truncated := cutRunes(s, maxRunes); truncated != s {
+		return truncated + fmt.Sprintf("... (%d chars)", utf8.RuneCountInString(s))
 	}
 	return s
 }

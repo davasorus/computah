@@ -36,6 +36,7 @@ type Runtime struct {
 	fastModel       string
 	auxModel        string
 	verifyCommand   string
+	shellEnv        string
 	apiKey          string
 	reasoningEffort string
 	planEffort      string
@@ -103,15 +104,13 @@ type Session struct {
 }
 
 // NewRuntime creates a process-scoped runtime with an isolated tool registry
-// and approval broker. Built-in tools are copied from the compatibility
-// registry so a fresh Runtime is usable without global registration.
+// and approval broker. Built-in tools are copied from the default registry so
+// a fresh Runtime is usable without global registration.
 func NewRuntime() *Runtime {
-	rt := &Runtime{
-		tools:     newToolRegistry(),
+	return &Runtime{
+		tools:     cloneToolRegistry(defaultToolRegistry),
 		approvals: &approvalBrokerT{},
 	}
-	rt.tools = cloneToolRegistry(DefaultRuntime().ToolRegistry())
-	return rt
 }
 
 // cloneToolRegistry snapshots a registry into isolated storage.
@@ -120,13 +119,7 @@ func cloneToolRegistry(src *toolRegistry) *toolRegistry {
 	if src == nil {
 		return dst
 	}
-	for _, t := range src.snapshot() {
-		dst.register(t)
-	}
-	for name := range src.readOnlySnapshot() {
-		dst.setReadOnly(name, true)
-	}
-	dst.buildSchemas()
+	dst.store.ReplaceAll(src.entries(), src.readOnlySnapshot())
 	return dst
 }
 
@@ -229,6 +222,17 @@ func (r *Runtime) VerifyCommand() string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.verifyCommand
+}
+
+// ShellEnv returns the configured shell-environment mode. The default is
+// "login": capture the login shell environment once and reuse it.
+func (r *Runtime) ShellEnv() string {
+	if r == nil || r.legacy {
+		return runtimeShellEnv()
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.shellEnv
 }
 
 func (r *Runtime) APIKey() string {
@@ -348,6 +352,16 @@ func (r *Runtime) SetVerifyCommand(cmd string) {
 	}
 	r.mu.Lock()
 	r.verifyCommand = cmd
+	r.mu.Unlock()
+}
+
+func (r *Runtime) SetShellEnv(mode string) {
+	if r == nil || r.legacy {
+		setRuntimeShellEnv(mode)
+		return
+	}
+	r.mu.Lock()
+	r.shellEnv = mode
 	r.mu.Unlock()
 }
 

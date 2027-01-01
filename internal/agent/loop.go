@@ -175,7 +175,8 @@ func streamChatContextWithPolicySession(ctx context.Context, rt *Runtime, sessio
 		// printed yet (retrying after partial output would duplicate it),
 		// and the failure is classified as worth retrying — a fatal error
 		// (bad model, malformed request, HTTP 4xx) surfaces immediately
-		// instead of waiting out a pointless 1-second sleep first.
+		// instead of waiting out a pointless delay first. Transient failures
+		// honor a bounded Retry-After value when the server sends one.
 		if err != nil && !intr && !streamed {
 			if !retryable(err) {
 				// Let the caller report the terminal error once. Printing here
@@ -183,11 +184,14 @@ func streamChatContextWithPolicySession(ctx context.Context, rt *Runtime, sessio
 				break
 			}
 			if attempt < maxAttempts {
-				core.EmitStatus(fmt.Sprintf("  (request failed: %v — retrying once)", err))
+				delay := retryDelay(err)
+				core.EmitStatus(fmt.Sprintf("  (request failed: %v — retrying once in %s)", err, delay.Round(100*time.Millisecond)))
+				timer := time.NewTimer(delay)
 				select {
 				case <-ctx.Done():
+					timer.Stop()
 					return reply, finish, true, nil
-				case <-time.After(time.Second):
+				case <-timer.C:
 				}
 				continue
 			}
@@ -199,8 +203,9 @@ func streamChatContextWithPolicySession(ctx context.Context, rt *Runtime, sessio
 
 // runTurn is the agent loop: send the conversation, stream the reply,
 // execute any tool calls (read-only ones concurrently), append results, and
-// repeat until the model answers with plain text. No iteration cap by
-// design — the loop breaker and the user's Ctrl+C are the exits.
+// repeat until the model answers with plain text. A hard per-turn tool-call
+// budget stops runaway turns. The repeat-call loop breaker and the user's
+// Ctrl+C also stop the turn.
 //
 // RunTurn keeps the historical message-only signature for callers that
 // render the transcript themselves. The controller uses runTurnResult so a
@@ -355,8 +360,7 @@ func runTurnContextLoopSession(ctx context.Context, rt *Runtime, session *Sessio
 		if len(reply.ToolCalls) > 0 {
 			// Loop breaker (native path), two-stage. A model re-issuing the
 			// exact same single call after seeing it fail can't recover by
-			// repetition — and with no iteration cap, that's an infinite
-			// loop. Stage 1: refuse the call but keep the turn ALIVE with
+			// repetition. Stage 1: refuse the call but keep the turn ALIVE with
 			// corrective guidance — in practice the model usually has a
 			// viable plan B (rewrite the file) and cutting the turn there
 			// just forces the user to type "continue". Stage 2 (it repeats
@@ -582,37 +586,19 @@ var readOnlyTools = map[string]bool{
 	"glob":         true,
 }
 
+func init() {
+	for name := range readOnlyTools {
+		defaultToolRegistry.setReadOnly(name, true)
+	}
+}
+
 // ---------- Plan mode ----------
 
 // currentTools returns the tool schemas for the next request, honoring the
 // turn's policy. Used by chat() instead of the raw global. The schema slice
 // and all classification reads are protected against MCP reconnect updates.
 func currentTools(policy turnPolicy) []map[string]any {
-	return legacyCurrentTools(policy)
-}
-
-func legacyCurrentTools(policy turnPolicy) []map[string]any {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	if policy.noTools {
-		return nil
-	}
-	if !policy.plan {
-		out := make([]map[string]any, len(tools))
-		copy(out, tools)
-		return out
-	}
-	var ro []map[string]any
-	for _, t := range tools {
-		fn, _ := t["function"].(map[string]any)
-		if fn == nil {
-			continue
-		}
-		if name, _ := fn["name"].(string); readOnlyTools[name] {
-			ro = append(ro, t)
-		}
-	}
-	return ro
+	return DefaultRuntime().ToolRegistry().currentTools(policy)
 }
 
 // runPlanContextTurnResultSession explores read-only, produces a plan, and on approval

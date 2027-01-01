@@ -351,7 +351,7 @@ func TestSessionControllerPlanRunsThroughFrontendApproval(t *testing.T) {
 	default:
 		t.Fatal("plan approval did not use the active frontend")
 	}
-	if len(currentTools(turnPolicy{})) != len(tools) {
+	if len(currentTools(turnPolicy{})) != len(DefaultRuntime().ToolRegistry().snapshot()) {
 		t.Fatal("tool policy leaked after the turn")
 	}
 }

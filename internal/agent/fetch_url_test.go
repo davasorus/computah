@@ -112,6 +112,39 @@ func TestFetchClientBlocksRedirectToLoopback(t *testing.T) {
 	}
 }
 
+func TestHTMLToTextExtractsReadableText(t *testing.T) {
+	src := `<!DOCTYPE html>
+<html><head><title>Ignored title</title><style>body{color:red}</style></head>
+<body>
+<h1>Heading</h1>
+<p>Hello <strong>world</strong> &amp; friends.</p>
+<script>alert("no")</script>
+<div>Second<br>line</div>
+</body></html>`
+	got := htmlToText(src)
+	for _, want := range []string{"Heading", "Hello world & friends.", "Second", "line"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("htmlToText missing %q:\n%s", want, got)
+		}
+	}
+	for _, unwanted := range []string{"<h1>", "<strong>", "alert", "color:red", "Ignored title"} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("htmlToText retained markup %q:\n%s", unwanted, got)
+		}
+	}
+}
+
+func TestHTMLToTextHandlesCommentsAndTruncatedTags(t *testing.T) {
+	src := `<p>Before</p><!-- <script>alert(1)</script> --><p>After</p><div`
+	got := htmlToText(src)
+	if !strings.Contains(got, "Before") || !strings.Contains(got, "After") {
+		t.Fatalf("htmlToText dropped prose around a comment: %q", got)
+	}
+	if strings.Contains(got, "alert") {
+		t.Fatalf("htmlToText leaked comment content: %q", got)
+	}
+}
+
 func mustParseURL(t *testing.T, raw string) *url.URL {
 	t.Helper()
 	u, err := url.Parse(raw)

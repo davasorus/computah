@@ -1,11 +1,10 @@
-// A tool-calling coding agent in pure Go (stdlib only), speaking the
-// OpenAI-compatible chat completions API. Works with LM Studio, llama.cpp's
-// llama-server, vLLM, Ollama's /v1 endpoint, or any other OpenAI-compatible
-// server.
+// A tool-calling coding agent in Go, speaking the OpenAI-compatible chat
+// completions API. Works with LM Studio, llama.cpp's llama-server, vLLM,
+// Ollama's /v1 endpoint, or any other OpenAI-compatible server.
 //
 // v7 design philosophy — built for a capable model (Gemma 4 12B class):
-//   - Trust the model: minimal system prompt (identity, workdir, hard rules),
-//     no sampling overrides, no iteration cap, no call-pattern babysitting.
+//   - Trust the model: use a minimal system prompt with identity, workdir,
+//     and hard rules. Do not use sampling overrides or call-pattern babysitting.
 //   - Guards are tripwires, not walls: backups, empty-write rejection, the
 //     repeat-call loop breaker, and y/N gating on mutating commands protect
 //     against consequences without distorting what the model attempts.
@@ -21,7 +20,7 @@
 //     invalidate the server's KV-cache prefix (see session.go).
 //   - Streaming: tokens print as they generate — no dead air.
 //
-// Layout:
+// Layout (package-internal; cmd/ holds the CLI entry point):
 //
 //	main.go     flags, config, system prompt, REPL
 //	loop.go     the agent loop (runTurn), verify loop, spawn_task
@@ -29,7 +28,7 @@
 //	session.go  session persistence, /compact, context management
 //	api.go      OpenAI-compatible types, streaming chat, SSE parsing
 //	mcp.go      MCP client (stdio transport) — external tool servers
-//	eval.go     one-shot mode (-p) and the eval harness (-eval)
+//	eval.go     the eval harness
 //	term.go     stdin ownership, colors, spinner, input reading
 //
 // Usage:
@@ -99,6 +98,7 @@ var (
 	planModel     string // config plan_model: used for plan-mode turns; empty falls back to main model
 	fastModel     string // config fast_model: used for trivial follow-up turns; empty falls back to main model
 	verifyCommand string // config: runs after any turn that modified files
+	shellEnvMode  string // config: login (default) or inherit
 	assumeYes     bool   // -yes: auto-approve mutating commands (non-interactive modes)
 )
 
@@ -482,6 +482,7 @@ func Run(opts Options) int {
 	setRuntimeContextV2(cfg.ContextV2 == nil || *cfg.ContextV2)
 	DefaultRuntime().SetBudgetConfig(cfg.BudgetMinutes, cfg.BudgetKTokens)
 	setRuntimeVerifyCommand(cfg.VerifyCommand)
+	DefaultRuntime().SetShellEnv(cfg.ShellEnv)
 	assumeYes = *yesFlag
 	forceEval = *forceEvalFlag
 	if cfg.NotifySec != nil {

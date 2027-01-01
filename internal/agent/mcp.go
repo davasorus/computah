@@ -40,6 +40,7 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -260,23 +261,44 @@ func mcpToolPolicy(cfg MCPServerConfig, remoteName, localName string) (bool, boo
 // startMCPServersForRuntime binds MCP tools and approvals to one Runtime.
 func startMCPServersForRuntime(rt *Runtime, cfgs map[string]MCPServerConfig) func() {
 	servers := make([]*mcpServer, 0, len(cfgs))
-	connected := 0
-	for name, cfg := range cfgs {
-		srv := newMCPServerForRuntime(rt, name, cfg)
+	names := make([]string, 0, len(cfgs))
+	for name := range cfgs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	type connectResult struct {
+		server *mcpServer
+		count  int
+		err    error
+	}
+	results := make([]connectResult, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		srv := newMCPServerForRuntime(rt, name, cfgs[name])
 		servers = append(servers, srv)
-		count, err := srv.connect()
-		initialConnected := err == nil
-		if err != nil {
-			if isMCPOAuthActionRequired(err) {
-				emitLine(fmt.Sprintf("mcp: %s: %v", name, err))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			count, err := srv.connect()
+			results[i] = connectResult{server: srv, count: count, err: err}
+		}()
+	}
+	wg.Wait()
+	connected := 0
+	for i, name := range names {
+		res := results[i]
+		initialConnected := res.err == nil
+		if res.err != nil {
+			if isMCPOAuthActionRequired(res.err) {
+				emitLine(fmt.Sprintf("mcp: %s: %v", name, res.err))
 			} else {
-				emitLine(fmt.Sprintf("mcp: %s: %v (continuing; reconnect enabled)", name, err))
+				emitLine(fmt.Sprintf("mcp: %s: %v (continuing; reconnect enabled)", name, res.err))
 			}
 		} else {
 			connected++
-			srv.announceConnected(count)
+			res.server.announceConnected(res.count)
 		}
-		go srv.supervise(initialConnected)
+		go res.server.supervise(initialConnected)
 	}
 	if connected > 0 {
 		rt.ToolRegistry().buildSchemas()
@@ -657,7 +679,7 @@ func (s *mcpServer) mcpTransport(processCtx context.Context) (mcp.Transport, *ex
 		// Go rejects a Cancel function on a command created by exec.Command.
 		cmd := exec.CommandContext(processCtx, cfg.Command, cfg.Args...)
 		if len(cfg.Env) > 0 {
-			cmd.Env = commandEnvironment()
+			cmd.Env = commandEnvironmentFor(s.rt)
 			for k, v := range cfg.Env {
 				cmd.Env = append(cmd.Env, k+"="+v)
 			}
@@ -749,11 +771,14 @@ func (s *mcpServer) connect() (int, error) {
 	}
 	listCtx, listCancel := context.WithTimeout(attemptCtx, mcpInitTimeout)
 	defer listCancel()
-	res, err := session.ListTools(listCtx, nil)
-	if err != nil {
-		_ = session.Close()
-		terminateMCPCommand(cmd)
-		return 0, fmt.Errorf("tools/list: %w", err)
+	var tools []*mcp.Tool
+	for tool, err := range session.Tools(listCtx, nil) {
+		if err != nil {
+			_ = session.Close()
+			terminateMCPCommand(cmd)
+			return 0, fmt.Errorf("tools/list: %w", err)
+		}
+		tools = append(tools, tool)
 	}
 
 	done := make(chan struct{})
@@ -780,7 +805,7 @@ func (s *mcpServer) connect() (int, error) {
 	processTransferred = true
 	s.mu.Unlock()
 
-	s.publishTools(res.Tools)
+	s.publishTools(tools)
 	s.recordPreference()
 
 	if oldSession != nil {
@@ -795,7 +820,7 @@ func (s *mcpServer) connect() (int, error) {
 	if oldUntrack != nil {
 		oldUntrack()
 	}
-	return len(res.Tools), nil
+	return len(tools), nil
 }
 
 var errMCPStopped = errors.New("mcp server stopped during connect")

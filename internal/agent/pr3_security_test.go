@@ -182,7 +182,7 @@ func TestMCPToolApprovalCarriesArgumentsAndCapability(t *testing.T) {
 	startRuntimeForApprovalTest(t)
 
 	s.publishTools([]*mcp.Tool{{Name: "delete", Description: "delete a record"}})
-	tool, ok := toolByName["srv_delete"]
+	tool, ok := lookupRegisteredTool("srv_delete")
 	if !ok {
 		t.Fatal("MCP tool was not registered")
 	}

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/davasorus/computah/internal/agent"
 )
@@ -48,6 +49,52 @@ func TestFormatGitLogMalformed(t *testing.T) {
 	got := formatGitLog(raw)
 	if !strings.Contains(got, "h  d  a  s") {
 		t.Errorf("valid record after malformed one should still format: %s", got)
+	}
+}
+
+func TestFormatGitShowKeepsContextAndPatchStart(t *testing.T) {
+	context := "commit abc123\nAuthor: Test <test@example.com>\nDate:   Thu Jan 1 00:00:00 2026 +0000\n\n" +
+		"    fix: keep the important context\n\n file.txt | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n"
+	patch := "diff --git a/file.txt b/file.txt\nindex 1111111..2222222 100644\n--- a/file.txt\n+++ b/file.txt\n" +
+		"@@ -1 +1 @@\n-old line " + strings.Repeat("padding ", 200) + "\n+new line\n"
+	out := context + patch
+
+	got := formatGitShow(out, 1024)
+	if len(got) > 1024 {
+		t.Fatalf("formatted output is %d bytes, want at most 1024", len(got))
+	}
+	for _, want := range []string{
+		"fix: keep the important context",
+		"file.txt | 2 +-",
+		"diff --git a/file.txt b/file.txt",
+		"@@ -1 +1 @@",
+		"...[patch truncated]",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("formatted output lost %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "+new line") {
+		t.Fatalf("formatted output kept the patch tail:\n%s", got)
+	}
+}
+
+func TestFormatGitShowLeavesSmallOutputUnchanged(t *testing.T) {
+	out := "commit abc\n\n    subject\n\ndiff --git a/a b/a\n+change\n"
+	if got := formatGitShow(out, 1024); got != out {
+		t.Fatalf("small output changed:\n%q", got)
+	}
+}
+
+func TestCutUTF8DoesNotSplitRunes(t *testing.T) {
+	for limit := 1; limit < len("aé🙂b"); limit++ {
+		got := cutUTF8("aé🙂b", limit)
+		if len(got) > limit {
+			t.Fatalf("cutUTF8 limit %d returned %d bytes", limit, len(got))
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("cutUTF8 limit %d split a rune: %q", limit, got)
+		}
 	}
 }
 

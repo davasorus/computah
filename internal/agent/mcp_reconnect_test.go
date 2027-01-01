@@ -561,15 +561,10 @@ func TestMCPRegistryReplaceIsOwnerScoped(t *testing.T) {
 
 func preserveReadOnlyTools(t *testing.T) {
 	t.Helper()
-	registryMu.Lock()
-	old := readOnlyTools
-	readOnlyTools = map[string]bool{}
-	registryMu.Unlock()
-	t.Cleanup(func() {
-		registryMu.Lock()
-		readOnlyTools = old
-		registryMu.Unlock()
-	})
+	reg := DefaultRuntime().ToolRegistry()
+	old := reg.readOnlySnapshot()
+	reg.store.ReplaceAll(reg.entries(), nil)
+	t.Cleanup(func() { reg.store.ReplaceAll(reg.entries(), old) })
 }
 
 // TestMCPPublishToolsCollisionKeepsOwnerClassification proves a no_prefix
