@@ -732,8 +732,8 @@ func (s *Sandbox) backupDestination(path string) string {
 	if err != nil {
 		return "the session backup store"
 	}
-	if backup, ok := idx.pathFor(path); ok {
-		return idx.displayPath(backup)
+	if backup, ok := idx.PathFor(path); ok {
+		return idx.DisplayPath(backup)
 	}
 	return "the session backup store"
 }

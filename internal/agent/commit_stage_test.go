@@ -77,7 +77,7 @@ func TestBackupIndexIsWritten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(idx.dir, "index.json"))
+	data, err := os.ReadFile(filepath.Join(idx.Dir(), "index.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

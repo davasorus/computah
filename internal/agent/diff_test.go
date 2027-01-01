@@ -5,11 +5,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/davasorus/computah/internal/diff"
 )
 
 func TestDiffSingleTokenChange(t *testing.T) {
-	// The motivating case: the old preview showed twelve lines for this;
-	// a real diff shows the one changed pair plus context.
 	oldT := "type Config struct {\n\tHost     string\n\tPort     String\n\tUser     string\n\tPassword string\n\tDBName   string\n}\n"
 	newT := strings.Replace(oldT, "Port     String", "Port     string", 1)
 	hunks := diffLines(oldT, newT)
@@ -17,8 +17,8 @@ func TestDiffSingleTokenChange(t *testing.T) {
 		t.Fatalf("want 1 hunk, got %d", len(hunks))
 	}
 	minus, plus, ctx := 0, 0, 0
-	for _, l := range hunks[0].lines {
-		switch l.kind {
+	for _, line := range hunks[0].Lines {
+		switch line.Kind {
 		case '-':
 			minus++
 		case '+':
@@ -30,7 +30,7 @@ func TestDiffSingleTokenChange(t *testing.T) {
 	if minus != 1 || plus != 1 {
 		t.Fatalf("single-line change must be 1 -/+ pair, got -%d +%d", minus, plus)
 	}
-	if ctx == 0 || ctx > 2*diffContext {
+	if ctx == 0 || ctx > 2*diff.Context {
 		t.Fatalf("context out of bounds: %d", ctx)
 	}
 	plain := renderDiff(hunks, false, 40)
@@ -50,12 +50,12 @@ func TestDiffIdentical(t *testing.T) {
 
 func TestDiffMultipleHunks(t *testing.T) {
 	oldT := "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n"
-	newT := "a\nB\nc\nd\ne\nf\ng\nh\ni\nj\nK\nl\n" // two changes, far apart
+	newT := "a\nB\nc\nd\ne\nf\ng\nh\ni\nj\nK\nl\n"
 	hunks := diffLines(oldT, newT)
 	if len(hunks) != 2 {
 		t.Fatalf("distant changes must split into hunks, got %d:\n%s", len(hunks), renderDiff(hunks, false, 40))
 	}
-	if hunks[1].oldStart <= hunks[0].oldStart {
+	if hunks[1].OldStart <= hunks[0].OldStart {
 		t.Fatal("hunk starts must be ordered")
 	}
 }
@@ -69,7 +69,6 @@ func TestDiffPureAddition(t *testing.T) {
 }
 
 func TestDiffNewFile(t *testing.T) {
-	// /diff on a file created this session: old side empty.
 	hunks := diffLines("", "line1\nline2\n")
 	plain := renderDiff(hunks, false, 40)
 	if !strings.Contains(plain, "+ line1") || !strings.Contains(plain, "+ line2") {
@@ -87,7 +86,7 @@ func TestDiffCapOverflow(t *testing.T) {
 	if !strings.Contains(plain, "more changed lines") {
 		t.Fatalf("overflow note missing:\n%s", plain[:200])
 	}
-	if strings.Count(plain, "changed") > 25 { // 10 shown + note; generous bound
+	if strings.Count(plain, "changed") > 25 {
 		t.Fatal("cap not enforced")
 	}
 }
@@ -97,10 +96,35 @@ func TestHighlightSpan(t *testing.T) {
 	if !strings.Contains(got, "\033[7mS\033[27m") {
 		t.Fatalf("changed char must be reverse-video: %q", got)
 	}
-	// Oversized lines pass through unstyled.
 	long := strings.Repeat("x", 400)
 	if highlightSpan(long, long+"y") != long {
 		t.Fatal("oversized lines must not be styled")
+	}
+}
+
+func TestDiffPackageAdapter(t *testing.T) {
+	hunks := diff.Lines("old\n", "new\n")
+	if len(hunks) != 1 {
+		t.Fatalf("got %d hunks", len(hunks))
+	}
+	if got := diff.Render(hunks, 40, diff.Painter{}); !strings.Contains(got, "+ new") {
+		t.Fatalf("package render failed:\n%s", got)
+	}
+	if got := diff.Render(hunks, 10, diff.Painter{}); !strings.Contains(got, "+ new") {
+		t.Fatalf("package render failed:\n%s", got)
+	}
+	coreHunks := structuredHunks(hunks)
+	if len(coreHunks) != 1 {
+		t.Fatalf("structured hunks = %#v", coreHunks)
+	}
+	foundContext := false
+	for _, line := range coreHunks[0].Lines {
+		if line.Kind == " " {
+			foundContext = true
+		}
+	}
+	if !foundContext {
+		t.Fatalf("structured context missing: %#v", coreHunks)
 	}
 }
 

@@ -304,3 +304,30 @@ func TestApplyUnifiedDiffRejectsEscapedPath(t *testing.T) {
 		t.Fatal("expected an escaped diff path to be rejected")
 	}
 }
+
+func TestApplyUnifiedDiffAddsNewline(t *testing.T) {
+	dir := t.TempDir()
+	setTestHome(t, t.TempDir())
+	path := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patch := []byte(`--- a/a.go
++++ b/a.go
+@@ -1 +1 @@
+-old
+\ No newline at end of file
++new
+`)
+	sb := &Sandbox{Root: dir}
+	if _, err := sb.ApplyUnifiedDiff(patch); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "new\n" {
+		t.Fatalf("content = %q, want %q", got, "new\n")
+	}
+}

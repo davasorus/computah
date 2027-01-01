@@ -1,15 +1,15 @@
 package agent
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/davasorus/computah/internal/diff"
 )
 
 // SandboxMutation describes one complete file version in a mutation
@@ -253,7 +253,7 @@ func (s *Sandbox) backupCanonical(path string) (bool, error) {
 	if err != nil {
 		return true, err
 	}
-	if _, err := idx.store(abs, old, mode); err != nil {
+	if _, err := idx.Record(abs, old, mode); err != nil {
 		return true, fmt.Errorf("could not create backup: %w", err)
 	}
 	return true, nil
@@ -416,7 +416,7 @@ func (s *Sandbox) RestoreFromBackup(path string) error {
 	if err != nil {
 		return err
 	}
-	data, backupMode, existed, err := idx.lookup(abs)
+	data, backupMode, existed, err := idx.Lookup(abs)
 	if err != nil {
 		return err
 	}
@@ -448,7 +448,7 @@ func (s *Sandbox) BackupData(path string) ([]byte, os.FileMode, bool, error) {
 	if err != nil {
 		return nil, 0, false, err
 	}
-	return idx.lookup(abs)
+	return idx.Lookup(abs)
 }
 
 // ApplyUnifiedDiff applies the text/unified-diff subset emitted by
@@ -456,7 +456,7 @@ func (s *Sandbox) BackupData(path string) ([]byte, os.FileMode, bool, error) {
 // multiple files and hunks, preserves modes, and commits through the same
 // rollback transaction as edit_files. Paths are confined to the sandbox.
 func (s *Sandbox) ApplyUnifiedDiff(patch []byte) ([]string, error) {
-	files, err := parseUnifiedDiff(patch)
+	files, err := diff.ParsePatch(patch)
 	if err != nil {
 		return nil, err
 	}
@@ -467,23 +467,23 @@ func (s *Sandbox) ApplyUnifiedDiff(patch []byte) ([]string, error) {
 	mutations := make([]SandboxMutation, 0, len(files))
 	paths := make([]string, 0, len(files))
 	for _, f := range files {
-		if f.newPath == "" {
+		if f.NewPath == "" {
 			return nil, fmt.Errorf("gopls diff has no destination path")
 		}
-		if strings.HasPrefix(f.newPath, "/dev/null") {
-			return nil, fmt.Errorf("refusing to apply deletion diff for %s", f.oldPath)
+		if strings.HasPrefix(f.NewPath, "/dev/null") {
+			return nil, fmt.Errorf("refusing to apply deletion diff for %s", f.OldPath)
 		}
-		abs, mode, err := s.canonicalMutationTarget(f.newPath)
+		abs, mode, err := s.canonicalMutationTarget(f.NewPath)
 		if err != nil {
 			return nil, err
 		}
 		original, err := os.ReadFile(abs)
 		if err != nil {
-			return nil, fmt.Errorf("read %s before applying gopls diff: %w", f.newPath, err)
+			return nil, fmt.Errorf("read %s before applying gopls diff: %w", f.NewPath, err)
 		}
-		updated, err := applyFileHunks(string(original), f.hunks)
+		updated, err := diff.ApplyPatchHunks(string(original), f.Hunks)
 		if err != nil {
-			return nil, fmt.Errorf("apply gopls diff to %s: %w", f.newPath, err)
+			return nil, fmt.Errorf("apply gopls diff to %s: %w", f.NewPath, err)
 		}
 		mutations = append(mutations, SandboxMutation{Path: abs, Data: []byte(updated), Mode: mode, Existed: true})
 		paths = append(paths, abs)
@@ -494,210 +494,6 @@ func (s *Sandbox) ApplyUnifiedDiff(patch []byte) ([]string, error) {
 		return nil, err
 	}
 	return paths, nil
-}
-
-type diffFile struct {
-	oldPath string
-	newPath string
-	hunks   []diffHunk
-}
-
-type diffHunk struct {
-	oldStart int
-	oldCount int
-	newStart int
-	newCount int
-	lines    []string
-}
-
-// parseUnifiedDiff parses standard `---`, `+++`, and `@@` unified diff. It
-// rejects unsupported metadata, binary patches, and ambiguous paths. The
-// gopls output may omit timestamps; both tab- and space-separated headers
-// are accepted.
-func parseUnifiedDiff(patch []byte) ([]diffFile, error) {
-	scanner := bufio.NewScanner(strings.NewReader(string(patch)))
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	var files []diffFile
-	var current *diffFile
-	var hunk *diffHunk
-	flushHunk := func() {
-		if current != nil && hunk != nil {
-			current.hunks = append(current.hunks, *hunk)
-			hunk = nil
-		}
-	}
-	flushFile := func() {
-		flushHunk()
-		if current != nil {
-			files = append(files, *current)
-			current = nil
-		}
-	}
-	for scanner.Scan() {
-		line := scanner.Text()
-		switch {
-		case strings.HasPrefix(line, "diff ") || strings.HasPrefix(line, "index ") || line == "":
-			continue
-		case strings.HasPrefix(line, "--- "):
-			flushFile()
-			current = &diffFile{}
-			current.oldPath = parseDiffPath(strings.TrimSpace(strings.TrimPrefix(line, "--- ")))
-		case strings.HasPrefix(line, "+++ "):
-			if current == nil {
-				return nil, fmt.Errorf("malformed diff: +++ before ---")
-			}
-			current.newPath = parseDiffPath(strings.TrimSpace(strings.TrimPrefix(line, "+++ ")))
-		case strings.HasPrefix(line, "@@ "):
-			if current == nil {
-				return nil, fmt.Errorf("malformed diff: hunk before file header")
-			}
-			flushHunk()
-			h, err := parseHunkHeader(line)
-			if err != nil {
-				return nil, err
-			}
-			hunk = &h
-		default:
-			if hunk == nil {
-				if strings.HasPrefix(line, "Binary files ") {
-					return nil, fmt.Errorf("binary diffs are not supported")
-				}
-				return nil, fmt.Errorf("malformed diff metadata: %s", line)
-			}
-			hunk.lines = append(hunk.lines, line)
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("read diff: %w", err)
-	}
-	flushFile()
-	return files, nil
-}
-
-func parseDiffPath(p string) string {
-	// Unified diff paths may be followed by a timestamp. gopls commonly
-	// uses a tab separator, but accept whitespace-delimited timestamps too.
-	if i := strings.IndexByte(p, '\t'); i >= 0 {
-		p = p[:i]
-	}
-	if strings.HasPrefix(p, `"`) {
-		if unquoted, err := strconv.Unquote(p); err == nil {
-			p = unquoted
-		}
-	}
-	p = strings.TrimSpace(p)
-	if strings.HasPrefix(p, "a/") || strings.HasPrefix(p, "b/") {
-		p = p[2:]
-	}
-	return p
-}
-
-func parseHunkHeader(line string) (diffHunk, error) {
-	var h diffHunk
-	// The scanner's line excludes the newline, and Sscanf accepts the
-	// trailing function context after the second @@.
-	n, _ := fmt.Sscanf(line, "@@ -%d,%d +%d,%d @@", &h.oldStart, &h.oldCount, &h.newStart, &h.newCount)
-	if n != 4 {
-		n, _ = fmt.Sscanf(line, "@@ -%d +%d @@", &h.oldStart, &h.newStart)
-		if n != 2 {
-			return h, fmt.Errorf("malformed hunk header %q", line)
-		}
-		h.oldCount, h.newCount = 1, 1
-	}
-	if h.oldCount < 0 || h.newCount < 0 {
-		return h, fmt.Errorf("invalid hunk range in %q", line)
-	}
-	return h, nil
-}
-
-func applyFileHunks(content string, hunks []diffHunk) (string, error) {
-	// Keep the exact line endings used by the original where possible. A
-	// diff line's trailing newline is represented by its prefix character;
-	// the final line without newline is handled by the "\\ No newline" marker.
-	originalEndsWithNewline := strings.HasSuffix(content, "\n")
-	lines := strings.Split(content, "\n")
-	if originalEndsWithNewline {
-		lines = lines[:len(lines)-1]
-	}
-	var out []string
-	cursor := 0
-	for _, h := range hunks {
-		if h.oldStart < 1 && h.oldCount > 0 {
-			return "", fmt.Errorf("invalid old start %d", h.oldStart)
-		}
-		start := h.oldStart - 1
-		if h.oldCount == 0 {
-			// A zero-length old range is an insertion anchored after the
-			// specified line. Keep the cursor at that line, not one past it.
-			start = h.oldStart
-		}
-		if start < cursor || start > len(lines) {
-			return "", fmt.Errorf("hunk old range starts at %d, current offset is %d", h.oldStart, cursor)
-		}
-		out = append(out, lines[cursor:start]...)
-		pos := start
-		oldSeen, newSeen := 0, 0
-		for _, raw := range h.lines {
-			if raw == "" {
-				return "", fmt.Errorf("empty diff line")
-			}
-			switch raw[0] {
-			case ' ':
-				if pos >= len(lines) || oldSeen >= h.oldCount {
-					return "", fmt.Errorf("context line exceeds old hunk range")
-				}
-				if lines[pos] != raw[1:] {
-					return "", fmt.Errorf("context mismatch at line %d: %q != %q", pos+1, lines[pos], raw[1:])
-				}
-				out = append(out, lines[pos])
-				pos++
-				oldSeen++
-				newSeen++
-			case '-':
-				if pos >= len(lines) || oldSeen >= h.oldCount {
-					return "", fmt.Errorf("deleted line exceeds old hunk range")
-				}
-				if lines[pos] != raw[1:] {
-					return "", fmt.Errorf("delete mismatch at line %d: %q != %q", pos+1, lines[pos], raw[1:])
-				}
-				pos++
-				oldSeen++
-			case '+':
-				if newSeen >= h.newCount {
-					return "", fmt.Errorf("added line exceeds new hunk range")
-				}
-				out = append(out, raw[1:])
-				newSeen++
-			case '\\':
-				// "\ No newline at end of file" applies to the preceding
-				// line. Our line model encodes the final newline separately.
-				if strings.Contains(raw, "No newline at end of file") {
-					if len(out) > 0 {
-						// Trim the trailing empty element produced by the
-						// final-newline split above.
-						last := len(out) - 1
-						if out[last] == "" {
-							out = out[:last]
-						}
-					}
-				}
-			default:
-				return "", fmt.Errorf("unsupported diff line %q", raw)
-			}
-		}
-		if oldSeen != h.oldCount || newSeen != h.newCount {
-			return "", fmt.Errorf("hunk count mismatch: old %d/%d new %d/%d", oldSeen, h.oldCount, newSeen, h.newCount)
-		}
-		cursor = pos
-	}
-	if cursor < len(lines) {
-		out = append(out, lines[cursor:]...)
-	}
-	result := strings.Join(out, "\n")
-	if originalEndsWithNewline {
-		result += "\n"
-	}
-	return result, nil
 }
 
 // NewFileMutation builds a transaction entry with default file mode.
