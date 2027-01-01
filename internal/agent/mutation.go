@@ -253,7 +253,7 @@ func (s *Sandbox) backupCanonical(path string) (bool, error) {
 	if err != nil {
 		return true, err
 	}
-	if _, err := idx.store(abs, old, mode); err != nil {
+	if _, err := idx.Record(abs, old, mode); err != nil {
 		return true, fmt.Errorf("could not create backup: %w", err)
 	}
 	return true, nil
@@ -416,7 +416,7 @@ func (s *Sandbox) RestoreFromBackup(path string) error {
 	if err != nil {
 		return err
 	}
-	data, backupMode, existed, err := idx.lookup(abs)
+	data, backupMode, existed, err := idx.Lookup(abs)
 	if err != nil {
 		return err
 	}
@@ -448,7 +448,7 @@ func (s *Sandbox) BackupData(path string) ([]byte, os.FileMode, bool, error) {
 	if err != nil {
 		return nil, 0, false, err
 	}
-	return idx.lookup(abs)
+	return idx.Lookup(abs)
 }
 
 // ApplyUnifiedDiff applies the text/unified-diff subset emitted by

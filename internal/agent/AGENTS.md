@@ -16,4 +16,4 @@ Do not use `t.Parallel` in tests that change legacy globals or process-level fro
 
 # Extracted helpers
 
-`internal/tools`, `internal/tools/file`, `internal/tools/fetch`, `internal/tools/schema`, `internal/toolregistry`, `internal/diff`, and `internal/gitx` are helper packages. They have no state. They must not own runtime, session, turn, approval, mutation, checkpoint, or presentation state. Keep agent adapters for these functions. The diff package computes line hunks, renders them, and parses and applies unified patches. The agent keeps path limits, mutation transactions, backup state, and event output.
+`internal/tools`, `internal/tools/file`, `internal/tools/fetch`, `internal/tools/schema`, `internal/toolregistry`, `internal/diff`, `internal/gitx`, and `internal/backup` are helper packages. They have no runtime, session, turn, approval, mutation, checkpoint, or presentation state. Keep agent adapters for these functions. The backup package owns the external backup index and its file locks. The agent keeps backup session identity and mutation transactions.
