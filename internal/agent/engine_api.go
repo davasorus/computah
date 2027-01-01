@@ -284,13 +284,13 @@ type RegistrySnapshot struct {
 
 // SnapshotRegistry returns the current registry state.
 func SnapshotRegistry() RegistrySnapshot {
-	reg := DefaultRuntime().ToolRegistry()
-	return RegistrySnapshot{entries: reg.entries(), readOnly: reg.readOnlySnapshot()}
+	entries, readOnly := DefaultRuntime().ToolRegistry().snapshotState()
+	return RegistrySnapshot{entries: entries, readOnly: readOnly}
 }
 
 // RestoreRegistry restores a previously captured registry state.
 func RestoreRegistry(s RegistrySnapshot) {
-	DefaultRuntime().ToolRegistry().store.ReplaceAll(s.entries, s.readOnly)
+	DefaultRuntime().ToolRegistry().replaceAll(s.entries, s.readOnly)
 }
 
 // ResetRegistry clears the registry (tests set up a known state after).

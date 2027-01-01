@@ -14,6 +14,14 @@ type toolRegistry struct {
 	store *toolregistry.Registry[Tool]
 }
 
+func (r *toolRegistry) replaceAll(entries []toolregistry.Entry[Tool], readOnly map[string]bool) {
+	r.store.ReplaceAll(entries, readOnly)
+}
+
+func (r *toolRegistry) snapshotState() ([]toolregistry.Entry[Tool], map[string]bool) {
+	return r.store.SnapshotState()
+}
+
 func newToolRegistry() *toolRegistry {
 	return &toolRegistry{
 		store: toolregistry.New(
