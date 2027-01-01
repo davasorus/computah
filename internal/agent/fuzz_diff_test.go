@@ -1,9 +1,6 @@
 package agent
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 // FuzzParseUnifiedDiffDoesNotPanic exercises the production gopls-diff parser
 // and hunk applicator. Parsed patches are applied to fixed content so the
@@ -39,20 +36,4 @@ func FuzzParseUnifiedDiffDoesNotPanic(f *testing.F) {
 	})
 }
 
-// FuzzDiffLinesRender exercises the in-memory diff renderer used for tool
-// previews. The renderer must handle arbitrary text without a panic.
-func FuzzDiffLinesRender(f *testing.F) {
-	for _, seed := range [][2]string{
-		{"", ""},
-		{"a\nb\n", "a\nc\n"},
-		{"one\ntwo\nthree\n", "one\n2\nthree\n"},
-		{strings.Repeat("same\n", 20), strings.Repeat("changed\n", 20)},
-	} {
-		f.Add(seed[0], seed[1])
-	}
-	f.Fuzz(func(t *testing.T, oldText, newText string) {
-		hunks := diffLines(oldText, newText)
-		_ = renderDiff(hunks, false, 10)
-		_ = renderDiff(hunks, true, 10)
-	})
-}
+// FuzzDiffLinesRender moved to internal/diff with the renderer.

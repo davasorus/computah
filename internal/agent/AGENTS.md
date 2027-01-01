@@ -13,3 +13,7 @@ The legacy globals in `main.go`, `api.go`, `context.go`, and `runtime_state.go` 
 A controller copies its initial model when it starts. Use `SetModel` to change the active model for one session. This operation does not change another session or the runtime default.
 
 Do not use `t.Parallel` in tests that change legacy globals or process-level frontends.
+
+# Extracted helpers
+
+`internal/tools`, `internal/tools/file`, `internal/tools/fetch`, `internal/tools/schema`, `internal/toolregistry`, and `internal/diff` are helper packages. They have no state. They must not own runtime, session, turn, approval, mutation, checkpoint, or presentation state. Keep agent adapters for these functions. The diff package computes line hunks and renders them. The agent keeps unified-diff validation, path limits, mutation transactions, backup state, and event output.
