@@ -26,7 +26,6 @@ package toolsext
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -39,90 +38,6 @@ import (
 	"github.com/davasorus/computah/internal/agent"
 	"github.com/davasorus/computah/internal/core"
 )
-
-// ---------- Atomic multi-file edits ----------
-
-func toolEditFiles(s *agent.Sandbox, a agent.ToolArgs) string {
-	raw, err := json.Marshal(a["edits"])
-	if err != nil {
-		return "ERROR: bad edits payload"
-	}
-	var edits []struct {
-		Path   string `json:"path"`
-		OldStr string `json:"old_str"`
-		NewStr string `json:"new_str"`
-	}
-	if err := json.Unmarshal(raw, &edits); err != nil {
-		return "ERROR: edits must be an array of {path, old_str, new_str}"
-	}
-	if len(edits) == 0 {
-		return "ERROR: no edits provided"
-	}
-
-	// PASS 1 — validate everything against a working copy in memory. Group
-	// edits by file so multiple edits to one file compose in order, and so
-	// each file's final content is computed before anything touches disk.
-	working := map[string][]byte{} // resolved path -> current (edited) bytes
-	order := []string{}            // resolved paths, first-seen order
-	for i, e := range edits {
-		if e.Path == "" {
-			return fmt.Sprintf("ERROR: edit %d has no path — nothing applied", i+1)
-		}
-		if agent.IsProtected(e.Path) {
-			return fmt.Sprintf("ERROR: edit %d targets protected path %s — nothing applied", i+1, e.Path)
-		}
-		abs, err := s.Resolve(e.Path)
-		if err != nil {
-			return fmt.Sprintf("ERROR: edit %d: %v — nothing applied", i+1, err)
-		}
-		data, ok := working[abs]
-		if !ok {
-			d, err := os.ReadFile(abs)
-			if err != nil {
-				return fmt.Sprintf("ERROR: edit %d: cannot read %s: %v — nothing applied", i+1, e.Path, err)
-			}
-			data = d
-			working[abs] = d
-			order = append(order, abs)
-		}
-		if e.OldStr == "" {
-			return fmt.Sprintf("ERROR: edit %d (%s): old_str is empty — nothing applied", i+1, e.Path)
-		}
-		n := strings.Count(string(data), e.OldStr)
-		if n == 0 {
-			return fmt.Sprintf("ERROR: edit %d (%s): old_str not found. %s — nothing applied.",
-				i+1, e.Path, agent.ClosestLines(string(data), e.OldStr))
-		}
-		if n > 1 {
-			return fmt.Sprintf("ERROR: edit %d (%s): old_str appears %d times — make it unique. Nothing applied.", i+1, e.Path, n)
-		}
-		working[abs] = []byte(strings.Replace(string(data), e.OldStr, e.NewStr, 1))
-	}
-
-	// PASS 2 — everything validated; commit the complete set through one
-	// rollback-capable transaction. Hooks run only after every write succeeds.
-	mutations := make([]agent.SandboxMutation, 0, len(order))
-	for _, abs := range order {
-		mutations = append(mutations, agent.SandboxMutation{Path: abs, Data: working[abs]})
-	}
-	if err := s.ApplyMutations(mutations); err != nil {
-		return "ERROR: " + err.Error()
-	}
-	var b strings.Builder
-	for _, abs := range order {
-		rel, _ := filepath.Rel(s.Root, abs)
-		_, _ = fmt.Fprintln(agent.EngineWriter(), core.Tint(core.ColorYellow, "  ✏ EDITED "+core.LogSafe(rel)+" (atomic set)"))
-		if out, ok := agent.RunHookContext(a.Context(), "post_edit", map[string]string{"file": abs}); !ok {
-			fmt.Fprintf(&b, "post_edit hook failed for %s:\n%s\n", rel, agent.Tail(out, 512))
-		}
-	}
-	result := fmt.Sprintf("OK: applied %d edit(s) across %d file(s) atomically: %s",
-		len(edits), len(order), strings.Join(core.RelPaths(s.Root, order), ", "))
-	if b.Len() > 0 {
-		result += "\nWARNINGS:\n" + b.String()
-	}
-	return result
-}
 
 // ---------- gopls: rename_symbol and go_diagnostics ----------
 
