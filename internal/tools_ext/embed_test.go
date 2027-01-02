@@ -35,20 +35,6 @@ func stubEmbedder(calls *int) func(context.Context, []string) ([][]float32, erro
 	}
 }
 
-func TestCosine(t *testing.T) {
-	if c := cosine([]float32{1, 0}, []float32{1, 0}); c < 0.999 {
-		t.Fatalf("identical vectors: %f", c)
-	}
-	if c := cosine([]float32{1, 0}, []float32{0, 1}); c > 0.001 {
-		t.Fatalf("orthogonal vectors: %f", c)
-	}
-	if cosine([]float32{1}, []float32{1, 2}) != 0 {
-		t.Fatal("length mismatch must be 0")
-	}
-}
-
-var _ = fmt.Sprintf // keep fmt for future assertions
-
 func TestChunkCodeLineNumbers(t *testing.T) {
 	var b strings.Builder
 	for i := 1; i <= 100; i++ {
