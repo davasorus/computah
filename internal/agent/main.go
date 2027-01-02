@@ -83,6 +83,7 @@ import (
 
 	"github.com/davasorus/computah/internal/config"
 	"github.com/davasorus/computah/internal/core"
+	"github.com/davasorus/computah/internal/policy"
 )
 
 // ---------- Runtime state ----------
@@ -1085,11 +1086,11 @@ func handleUndo(sb *Sandbox, arg string) {
 func handleAllow(arg string) {
 	if arg == "" {
 		core.EmitStatus("auto-approved (built-in prefixes):")
-		for _, p := range autoApprovedPrefixes {
+		for _, p := range policy.AutoApprovedPrefixes {
 			core.EmitStatus("  " + core.LogSafe(p))
 		}
 		core.EmitStatus("auto-approved (built-in exact):")
-		for _, e := range autoApprovedExact {
+		for _, e := range policy.AutoApprovedExact {
 			core.EmitStatus("  " + e)
 		}
 		user := userAllowRules()
