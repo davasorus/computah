@@ -25,16 +25,10 @@
 package toolsext
 
 import (
-	"context"
-	"fmt"
-	"os"
 	"os/exec"
-	"strings"
 	"sync"
-	"time"
 
 	"github.com/davasorus/computah/internal/agent"
-	"github.com/davasorus/computah/internal/core"
 )
 
 // ---------- gopls: rename_symbol and go_diagnostics ----------
@@ -46,144 +40,7 @@ var goplsAvailable = sync.OnceValue(func() bool {
 	return err == nil
 })
 
-func toolRenameSymbol(s *agent.Sandbox, a agent.ToolArgs) string {
-	if !goplsAvailable() {
-		return "ERROR: gopls is not installed (go install golang.org/x/tools/gopls@latest). " +
-			"Fall back to edit_files: change the declaration and every caller in one atomic set."
-	}
-	file := strings.TrimSpace(a.Str("file"))
-	sym := strings.TrimSpace(a.Str("symbol"))
-	newName := strings.TrimSpace(a.Str("new_name"))
-	if file == "" || sym == "" || newName == "" {
-		return "ERROR: file, symbol, and new_name are all required"
-	}
-	abs, err := s.Resolve(file)
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	data, err := os.ReadFile(abs)
-	if err != nil {
-		return "ERROR: cannot read " + file + ": " + err.Error()
-	}
-	// gopls rename addresses the symbol by byte offset. Find the first
-	// standalone occurrence of the identifier.
-	off := findIdentOffset(string(data), sym)
-	if off < 0 {
-		return fmt.Sprintf("ERROR: identifier %q not found in %s — open the file and rename by edit_files instead", sym, file)
-	}
-	ctx, cancel := context.WithTimeout(a.Context(), 60*time.Second)
-	defer cancel()
-	// -d returns a unified diff and does not write the workspace. Every target
-	// is validated, backed up, written atomically, and recorded in sandbox
-	// accounting before the tool reports success.
-	cmd := exec.CommandContext(ctx, "gopls", "rename", "-d",
-		fmt.Sprintf("%s:#%d", abs, off), newName)
-	cmd.Dir = s.Root
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Sprintf("ERROR: gopls rename failed: %s\n%s\nFall back to edit_files if this symbol is tricky.",
-			err, agent.Tail(string(out), 1024))
-	}
-	if len(out) == 0 {
-		return "ERROR: gopls rename produced no diff — nothing applied"
-	}
-	paths, err := s.ApplyUnifiedDiff(out)
-	if err != nil {
-		return "ERROR: gopls rename was not applied: " + err.Error()
-	}
-	_, _ = fmt.Fprintln(agent.EngineWriter(), core.Tint(core.ColorYellow, fmt.Sprintf("  ✏ RENAMED %s → %s (gopls, %d file(s))", core.LogSafe(sym), core.LogSafe(newName), len(paths))))
-	return fmt.Sprintf("OK: renamed %s → %s across %d file(s): %s — run go_diagnostics or the verify command to confirm the build.",
-		sym, newName, len(paths), strings.Join(core.RelPaths(s.Root, paths), ", "))
-}
-
-// toolRunTests runs the Go test suite (optionally scoped to a package path)
-// and returns DISTILLED failures — the failing test names plus each
-// assertion's file:line and message — the same actionable summary the verify
-// loop feeds back after a file-modifying turn, but callable ON DEMAND so the
-// model can check its work proactively instead of waiting for verify. On a
-// clean run it says so; on failure it leads with the parsed failures and
-// appends a raw tail for context.
-func toolRunTests(s *agent.Sandbox, a agent.ToolArgs) string {
-	pattern, err := testPatternArg(a.Str("path"))
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	display := "go test " + pattern
-	ctx := a.Context()
-	if refusal := s.AuthorizeCommandContext(ctx, display); refusal != "" {
-		return refusal
-	}
-	out, code, err := agent.ExecArgvContext(ctx, s.Root, "go", "test", pattern)
-	if err != nil {
-		return "ERROR running tests: " + err.Error() + "\n" + agent.Tail(out, 2048)
-	}
-	if code == 0 {
-		return "OK: `" + display + "` passed — no test failures."
-	}
-	// Non-zero exit: distill the failures for the model.
-	feedback := fmt.Sprintf("`%s` failed (exit %d).", display, code)
-	if parsed := core.ParseTestFailures(out); parsed != "" {
-		feedback += "\n" + parsed + "\nFull output tail:\n" + agent.Tail(out, 2048)
-	} else {
-		feedback += " Output tail:\n" + agent.Tail(out, 4096)
-	}
-	return feedback
-}
-
-// testPatternArg validates a model-supplied package path and returns one argv
-// element for `go test`. It rejects whitespace and option-like values so the
-// path cannot smuggle extra flags (e.g. "-run=...", "-exec=...") or arguments.
-func testPatternArg(p string) (string, error) {
-	trimmed := strings.TrimSpace(p)
-	if strings.HasPrefix(trimmed, "-") {
-		return "", fmt.Errorf("invalid test path %q: must not start with '-'", p)
-	}
-	if strings.ContainsAny(trimmed, " \t\r\n\x00") {
-		return "", fmt.Errorf("invalid test path %q: whitespace is not allowed", p)
-	}
-	pattern := testPattern(trimmed)
-	if strings.HasPrefix(pattern, "-") {
-		return "", fmt.Errorf("invalid test path %q: must not start with '-'", p)
-	}
-	return pattern, nil
-}
-
-// testPattern normalizes a user/model-supplied path into a `go test` package
-// pattern: empty → the whole module (./...), a bare relative dir → rooted at
-// the workdir (./dir), an already-qualified pattern passes through.
-func testPattern(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return "./..."
-	}
-	if strings.HasPrefix(p, "./") || strings.HasPrefix(p, "/") {
-		return p
-	}
-	return "./" + p
-}
-
-// findIdentOffset returns the byte offset of the first occurrence of ident
-// that stands alone (not a substring of a longer identifier).
-func findIdentOffset(src, ident string) int {
-	isWord := func(b byte) bool {
-		return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-	}
-	from := 0
-	for {
-		i := strings.Index(src[from:], ident)
-		if i < 0 {
-			return -1
-		}
-		pos := from + i
-		leftOK := pos == 0 || !isWord(src[pos-1])
-		rightPos := pos + len(ident)
-		rightOK := rightPos >= len(src) || !isWord(src[rightPos])
-		if leftOK && rightOK {
-			return pos
-		}
-		from = pos + len(ident)
-	}
-}
+// TestPatternArg validates a model-supplied package path in toolhandler.
 
 // ---------- Test-failure parsing ----------
 
