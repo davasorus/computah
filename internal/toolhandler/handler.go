@@ -11,6 +11,7 @@ import "context"
 type Args interface {
 	Str(key string) string
 	Num(key string) int
+	Bool(key string) bool
 	Context() context.Context
 }
 
