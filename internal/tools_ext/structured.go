@@ -25,13 +25,10 @@
 package toolsext
 
 import (
-	"context"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/davasorus/computah/internal/agent"
 	"github.com/davasorus/computah/internal/core"
@@ -45,56 +42,6 @@ var goplsAvailable = sync.OnceValue(func() bool {
 	_, err := exec.LookPath("gopls")
 	return err == nil
 })
-
-func toolRenameSymbol(s *agent.Sandbox, a agent.ToolArgs) string {
-	if !goplsAvailable() {
-		return "ERROR: gopls is not installed (go install golang.org/x/tools/gopls@latest). " +
-			"Fall back to edit_files: change the declaration and every caller in one atomic set."
-	}
-	file := strings.TrimSpace(a.Str("file"))
-	sym := strings.TrimSpace(a.Str("symbol"))
-	newName := strings.TrimSpace(a.Str("new_name"))
-	if file == "" || sym == "" || newName == "" {
-		return "ERROR: file, symbol, and new_name are all required"
-	}
-	abs, err := s.Resolve(file)
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	data, err := os.ReadFile(abs)
-	if err != nil {
-		return "ERROR: cannot read " + file + ": " + err.Error()
-	}
-	// gopls rename addresses the symbol by byte offset. Find the first
-	// standalone occurrence of the identifier.
-	off := findIdentOffset(string(data), sym)
-	if off < 0 {
-		return fmt.Sprintf("ERROR: identifier %q not found in %s — open the file and rename by edit_files instead", sym, file)
-	}
-	ctx, cancel := context.WithTimeout(a.Context(), 60*time.Second)
-	defer cancel()
-	// -d returns a unified diff and does not write the workspace. Every target
-	// is validated, backed up, written atomically, and recorded in sandbox
-	// accounting before the tool reports success.
-	cmd := exec.CommandContext(ctx, "gopls", "rename", "-d",
-		fmt.Sprintf("%s:#%d", abs, off), newName)
-	cmd.Dir = s.Root
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Sprintf("ERROR: gopls rename failed: %s\n%s\nFall back to edit_files if this symbol is tricky.",
-			err, agent.Tail(string(out), 1024))
-	}
-	if len(out) == 0 {
-		return "ERROR: gopls rename produced no diff — nothing applied"
-	}
-	paths, err := s.ApplyUnifiedDiff(out)
-	if err != nil {
-		return "ERROR: gopls rename was not applied: " + err.Error()
-	}
-	_, _ = fmt.Fprintln(agent.EngineWriter(), core.Tint(core.ColorYellow, fmt.Sprintf("  ✏ RENAMED %s → %s (gopls, %d file(s))", core.LogSafe(sym), core.LogSafe(newName), len(paths))))
-	return fmt.Sprintf("OK: renamed %s → %s across %d file(s): %s — run go_diagnostics or the verify command to confirm the build.",
-		sym, newName, len(paths), strings.Join(core.RelPaths(s.Root, paths), ", "))
-}
 
 // toolRunTests runs the Go test suite (optionally scoped to a package path)
 // and returns DISTILLED failures — the failing test names plus each
@@ -160,29 +107,6 @@ func testPattern(p string) string {
 		return p
 	}
 	return "./" + p
-}
-
-// findIdentOffset returns the byte offset of the first occurrence of ident
-// that stands alone (not a substring of a longer identifier).
-func findIdentOffset(src, ident string) int {
-	isWord := func(b byte) bool {
-		return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-	}
-	from := 0
-	for {
-		i := strings.Index(src[from:], ident)
-		if i < 0 {
-			return -1
-		}
-		pos := from + i
-		leftOK := pos == 0 || !isWord(src[pos-1])
-		rightPos := pos + len(ident)
-		rightOK := rightPos >= len(src) || !isWord(src[rightPos])
-		if leftOK && rightOK {
-			return pos
-		}
-		from = pos + len(ident)
-	}
 }
 
 // ---------- Test-failure parsing ----------
