@@ -18,7 +18,6 @@ import (
 	"github.com/davasorus/computah/internal/core"
 	"github.com/davasorus/computah/internal/policy"
 	toolutil "github.com/davasorus/computah/internal/tools"
-	filetool "github.com/davasorus/computah/internal/tools/file"
 	"github.com/davasorus/computah/internal/tools/schema"
 )
 
@@ -802,7 +801,7 @@ func emitToolResultSummary(name, result string) {
 }
 
 func (s *Sandbox) toolReadFile(a toolArgs) string {
-	return filetool.Root{Path: s.Root}.Read(a.str("path"), a.num("offset"), a.num("limit"))
+	return s.fileToolHandler().ReadFile(a)
 }
 
 func (s *Sandbox) toolWriteFile(a toolArgs) string {
@@ -1045,52 +1044,19 @@ func fuzzyFind(content, want string) (string, bool) {
 }
 
 func (s *Sandbox) toolListDir(a toolArgs) string {
-	return filetool.Root{Path: s.Root}.ListDir(a.str("path"))
+	return s.fileToolHandler().ListDir(a)
 }
 
 func (s *Sandbox) toolGlob(a toolArgs) string {
-	return filetool.Root{Path: s.Root}.Glob(a.str("pattern"), a.str("path"))
-}
-
-// gitSearchablePaths returns the set of absolute paths that Git considers
-// part of the work tree: tracked files plus untracked files that are not
-// ignored. It returns nil outside a repository or when Git fails, so the
-// caller can fall back to a full filesystem walk. Generated artifacts such
-// as .bak files and build output are omitted when they are ignored.
-func gitSearchablePaths(ctx context.Context, root string) map[string]bool {
-	out, code, err := ExecGitReadContext(ctx, root, "ls-files", "-co", "--exclude-standard")
-	if err != nil || code != 0 {
-		return nil
-	}
-	paths := make(map[string]bool)
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		paths[filepath.Join(root, filepath.FromSlash(line))] = true
-	}
-	if len(paths) == 0 {
-		return nil
-	}
-	return paths
+	return s.fileToolHandler().Glob(a)
 }
 
 func (s *Sandbox) toolSearchFiles(a toolArgs) string {
-	root, err := s.resolve(a.str("path"))
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	searchable := gitSearchablePaths(a.context(), root)
-	var include func(string) bool
-	if searchable != nil {
-		include = func(path string) bool { return searchable[path] }
-	}
-	return filetool.Root{Path: root}.Search(a.str("pattern"), ".", include)
+	return s.fileToolHandler().SearchFiles(a)
 }
 
 func (s *Sandbox) toolTree(a toolArgs) string {
-	return filetool.Root{Path: s.Root}.Tree(a.str("path"), a.num("depth"))
+	return s.fileToolHandler().Tree(a)
 }
 
 func (s *Sandbox) toolFetchURL(a toolArgs) string {
