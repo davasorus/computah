@@ -24,14 +24,13 @@ import (
 	"encoding/gob"
 	"encoding/hex"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/davasorus/computah/internal/agent"
 	"github.com/davasorus/computah/internal/core"
+	"github.com/davasorus/computah/internal/toolhandler"
 )
 
 // embedFn is swappable for tests.
@@ -42,22 +41,6 @@ var embedFn = embedTexts
 // aborts indexing and query requests.
 func embedTexts(ctx context.Context, texts []string) ([][]float32, error) {
 	return agent.EmbedTexts(ctx, agent.CurBaseURL(), core.EmbedModel, texts)
-}
-
-func cosine(a, b []float32) float64 {
-	if len(a) != len(b) || len(a) == 0 {
-		return 0
-	}
-	var dot, na, nb float64
-	for i := range a {
-		dot += float64(a[i]) * float64(b[i])
-		na += float64(a[i]) * float64(a[i])
-		nb += float64(b[i]) * float64(b[i])
-	}
-	if na == 0 || nb == 0 {
-		return 0
-	}
-	return dot / (math.Sqrt(na) * math.Sqrt(nb))
 }
 
 // ---------- Codebase semantic search ----------
@@ -232,45 +215,44 @@ func ensureCodeIndex(ctx context.Context, root string) (*codeIndex, error) {
 }
 
 func toolCodeSearch(s *agent.Sandbox, a agent.ToolArgs) string {
-	query := strings.TrimSpace(a.Str("query"))
-	if query == "" {
-		return "ERROR: query must not be empty"
-	}
-	ctx := a.Context()
-	idx, err := ensureCodeIndex(ctx, s.Root)
+	ops := sandboxCodeSearchOperations{sandbox: s}
+	h := toolhandler.NewCodeSearchHandler(ops)
+	return h.CodeSearch(a)
+}
+
+// sandboxCodeSearchOperations keeps the incremental index, embeddings client,
+// and filesystem cache in the host. The handler owns query validation, ranking,
+// and output formatting.
+type sandboxCodeSearchOperations struct {
+	sandbox *agent.Sandbox
+}
+
+func (o sandboxCodeSearchOperations) LoadIndex(ctx context.Context) (toolhandler.CodeSearchIndex, error) {
+	idx, err := ensureCodeIndex(ctx, o.sandbox.Root)
 	if err != nil {
-		return "ERROR: semantic index unavailable: " + err.Error() + " — fall back to search_files."
+		return toolhandler.CodeSearchIndex{}, err
 	}
-	if len(idx.Chunks) == 0 {
-		return "(no indexable source files in this workdir)"
-	}
-	qv, err := embedFn(ctx, []string{query})
-	if err != nil {
-		return "ERROR: " + err.Error() + " — fall back to search_files."
-	}
-	type hit struct {
-		c codeChunk
-		s float64
-	}
-	hits := make([]hit, 0, len(idx.Chunks))
-	for _, c := range idx.Chunks {
-		if len(c.Vec) > 0 {
-			hits = append(hits, hit{c, cosine(qv[0], c.Vec)})
+	chunks := make([]toolhandler.CodeSearchChunk, len(idx.Chunks))
+	for i, chunk := range idx.Chunks {
+		chunks[i] = toolhandler.CodeSearchChunk{
+			Path:      chunk.Path,
+			StartLine: chunk.StartLine,
+			Text:      chunk.Text,
+			Vector:    chunk.Vec,
 		}
 	}
-	sort.Slice(hits, func(i, j int) bool { return hits[i].s > hits[j].s })
-	if len(hits) > 6 {
-		hits = hits[:6]
+	return toolhandler.CodeSearchIndex{Chunks: chunks}, nil
+}
+
+func (o sandboxCodeSearchOperations) EmbedQuery(ctx context.Context, query string) ([]float32, error) {
+	vectors, err := embedFn(ctx, []string{query})
+	if err != nil {
+		return nil, err
 	}
-	var b strings.Builder
-	for _, h := range hits {
-		snippet := h.c.Text
-		if len(snippet) > 300 {
-			snippet = snippet[:300] + "…"
-		}
-		fmt.Fprintf(&b, "%s:%d (%.2f)\n%s\n\n", h.c.Path, h.c.StartLine, h.s, snippet)
+	if len(vectors) == 0 {
+		return nil, fmt.Errorf("embedding service returned no query vector")
 	}
-	return b.String()
+	return vectors[0], nil
 }
 
 // RegisterEmbedTools adds code_search when an embedding model is configured.

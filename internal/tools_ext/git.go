@@ -16,10 +16,8 @@ package toolsext
 
 import (
 	"context"
-	"strings"
 
 	"github.com/davasorus/computah/internal/agent"
-	"github.com/davasorus/computah/internal/core"
 	"github.com/davasorus/computah/internal/gitx"
 )
 
@@ -41,47 +39,6 @@ const (
 func formatGitLog(raw string) string              { return gitx.FormatLog(raw) }
 func formatGitShow(out string, budget int) string { return gitx.FormatShow(out, budget) }
 func cutUTF8(s string, limit int) string          { return gitx.CutUTF8(s, limit) }
-
-func toolGitLog(s *agent.Sandbox, a agent.ToolArgs) string {
-	path := ""
-	if p := strings.TrimSpace(a.Str("path")); p != "" {
-		abs, err := core.ConfinePath(s.Root, p)
-		if err != nil {
-			return "ERROR: " + err.Error()
-		}
-		path = abs
-	}
-	out, code, err := gitReader.Log(a.Context(), s.Root, path, a.Num("count"))
-	return gitx.LogResult(out, code, err)
-}
-
-func toolGitBlame(s *agent.Sandbox, a agent.ToolArgs) string {
-	file := strings.TrimSpace(a.Str("file"))
-	if file == "" {
-		return "ERROR: file is required"
-	}
-	abs, err := core.ConfinePath(s.Root, file)
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	out, code, err := gitReader.Blame(a.Context(), s.Root, abs, a.Num("start_line"), a.Num("end_line"))
-	return gitx.BlameResult(file, out, code, err)
-}
-
-func toolGitShow(s *agent.Sandbox, a agent.ToolArgs) string {
-	ref := strings.TrimSpace(a.Str("ref"))
-	if ref == "" {
-		ref = "HEAD"
-	}
-	// Guard against a ref that's actually flags/options (defense against the
-	// model passing something that starts with '-'); a legitimate ref never
-	// begins with a dash.
-	if strings.HasPrefix(ref, "-") {
-		return "ERROR: invalid ref (must not start with '-')"
-	}
-	out, code, err := gitReader.Show(a.Context(), s.Root, ref)
-	return gitx.ShowResult(ref, out, code, err)
-}
 
 // RegisterGitTools adds the read-only semantic git tools to the engine.
 func RegisterGitTools() {
