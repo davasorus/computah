@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -204,7 +203,11 @@ func init() {
 				"url": map[string]any{"type": "string", "description": "The http(s) URL to fetch"},
 			},
 			Required: []string{"url"},
-			Handler:  (*Sandbox).toolFetchURL,
+			// fetch_url uses a Sandbox-independent adapter: destination policy,
+			// approval, and HTTP effects are host operations, not sandbox state.
+			Handler: func(_ *Sandbox, a toolArgs) string {
+				return toolFetchURL(a)
+			},
 		},
 		Tool{
 			Name: "glob",
@@ -918,53 +921,6 @@ func (s *Sandbox) toolSearchFiles(a toolArgs) string {
 
 func (s *Sandbox) toolTree(a toolArgs) string {
 	return s.fileToolHandler().Tree(a)
-}
-
-func (s *Sandbox) toolFetchURL(a toolArgs) string {
-	raw := strings.TrimSpace(a.str("url"))
-	u, err := validateFetchURL(raw)
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	raw = u.String()
-	// Human in the loop: fetching hits the network, so always confirm
-	// (except in non-interactive -yes mode, where there's no one to ask).
-	if assumeYes {
-		emitLineC(cDim, "  🌐 "+core.LogSafe(raw)+" (auto-approved: -yes)")
-	} else {
-		emitLineC(cCyan, "  🌐 "+core.LogSafe(raw))
-		notifyApproval("fetch " + raw)
-		if a.runtime().Approvals().requestWithoutAlways(raw, "fetch") == approveDeny {
-			emitLine("    (declined)")
-			return "User declined to fetch this URL."
-		}
-	}
-	ctx, cancel := operationContextFrom(a.context(), 30*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	req.Header.Set("User-Agent", "agent-cli/1.0")
-	resp, err := fetchClient().Do(req)
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	defer func() { _ = resp.Body.Close() }()
-	const limit = 100 * 1024
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	text := string(body)
-	truncated := ""
-	if len(text) > limit {
-		text = text[:limit]
-		truncated = "\n...[truncated at 100KB]"
-	}
-	emitLineC(cDim, fmt.Sprintf("    (fetched %d bytes, HTTP %d)", len(body), resp.StatusCode))
-	contentType := resp.Header.Get("Content-Type")
-	if strings.Contains(strings.ToLower(contentType), "text/html") {
-		text = htmlToText(text)
-	}
-	return fmt.Sprintf("HTTP %d, %s\n\n%s%s", resp.StatusCode, contentType, text, truncated)
 }
 
 // execShell runs a command via bash in dir with the shared timeout, killing
