@@ -29,8 +29,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -96,105 +94,6 @@ func toolRenameSymbol(s *agent.Sandbox, a agent.ToolArgs) string {
 	_, _ = fmt.Fprintln(agent.EngineWriter(), core.Tint(core.ColorYellow, fmt.Sprintf("  ✏ RENAMED %s → %s (gopls, %d file(s))", core.LogSafe(sym), core.LogSafe(newName), len(paths))))
 	return fmt.Sprintf("OK: renamed %s → %s across %d file(s): %s — run go_diagnostics or the verify command to confirm the build.",
 		sym, newName, len(paths), strings.Join(core.RelPaths(s.Root, paths), ", "))
-}
-
-func toolGoDiagnostics(s *agent.Sandbox, a agent.ToolArgs) string {
-	target := strings.TrimSpace(a.Str("path"))
-	abs := s.Root
-	if target != "" {
-		if r, err := s.Resolve(target); err == nil {
-			abs = r
-		}
-	}
-	// Preferred path: gopls check — type errors and vet findings WITHOUT a
-	// build, so it's fast and catches type errors a plain build would too.
-	if goplsAvailable() {
-		ctx, cancel := context.WithTimeout(a.Context(), 60*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "gopls", "check", abs)
-		cmd.Dir = s.Root
-		out, _ := cmd.CombinedOutput() // nonzero exit is normal when diagnostics exist
-		res := strings.TrimSpace(string(out))
-		if res == "" {
-			return "OK: gopls reports no diagnostics."
-		}
-		return "Diagnostics from gopls (type errors and vet findings, no build run):\n" + agent.Tail(res, 4096)
-	}
-	// Fallback: no gopls, so use the toolchain directly. `go vet` surfaces
-	// both compile errors and vet findings; parse its output into clean
-	// file:line diagnostics the model can act on without re-reading raw text.
-	return goVetDiagnostics(a.Context(), s, abs)
-}
-
-// goVetDiagnostics runs `go vet` (which compiles first, so it reports build
-// errors too) on the target and returns structured diagnostics. This is the
-// gopls-free fallback so go_diagnostics works on any machine with the Go
-// toolchain, not only where gopls is installed.
-func goVetDiagnostics(ctx context.Context, s *agent.Sandbox, abs string) string {
-	// Resolve the target to a package pattern relative to the module root so
-	// `go vet` scopes correctly: a directory becomes "./rel/...", the root
-	// becomes "./...".
-	pattern := "./..."
-	if rel, err := filepath.Rel(s.Root, abs); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-		pattern = "./" + filepath.ToSlash(rel) + "/..."
-	}
-	cmdCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, "go", "vet", pattern)
-	cmd.Dir = s.Root
-	out, err := cmd.CombinedOutput() // nonzero exit is normal when problems exist
-	res := strings.TrimSpace(string(out))
-	if cmdCtx.Err() == context.DeadlineExceeded {
-		return "ERROR: go vet timed out after 120s — the package may be very large; narrow with a path argument."
-	}
-	if cmdCtx.Err() != nil {
-		return "ERROR: go vet was canceled — " + agent.Tail(res, 2048)
-	}
-	if res == "" && err == nil {
-		return "OK: go vet reports no build errors or vet findings. (gopls not installed; install it for type-level diagnostics without a build.)"
-	}
-	diags := parseGoVet(res, s.Root)
-	if len(diags) == 0 {
-		// Output that didn't parse as file:line diagnostics (e.g. a module
-		// resolution error) is still worth returning verbatim.
-		return "go vet output (gopls not installed):\n" + agent.Tail(res, 4096)
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "Diagnostics from `go vet` (%d; gopls not installed — these include build errors):\n", len(diags))
-	for _, d := range diags {
-		b.WriteString("  " + d + "\n")
-	}
-	return agent.Tail(b.String(), 4096)
-}
-
-// parseGoVet extracts "file:line[:col]: message" diagnostics from go vet /
-// compiler output, normalizing absolute paths back to workspace-relative so
-// the model sees the same paths it uses for edits. Non-diagnostic noise
-// (the leading "# pkg" headers, "go: ..." lines) is dropped.
-func parseGoVet(out, root string) []string {
-	// file:line: msg  or  file:line:col: msg
-	re := regexp.MustCompile(`^(.+?\.go):(\d+)(?::(\d+))?:\s*(.*)$`)
-	var diags []string
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "go:") {
-			continue
-		}
-		m := re.FindStringSubmatch(line)
-		if m == nil {
-			continue
-		}
-		file := m[1]
-		if rel, err := filepath.Rel(root, file); err == nil && !strings.HasPrefix(rel, "..") {
-			file = filepath.ToSlash(rel)
-		}
-		loc := file + ":" + m[2]
-		if m[3] != "" {
-			loc += ":" + m[3]
-		}
-		diags = append(diags, loc+": "+m[4])
-	}
-	return diags
 }
 
 // toolRunTests runs the Go test suite (optionally scoped to a package path)
