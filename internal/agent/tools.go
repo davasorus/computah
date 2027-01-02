@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -245,7 +244,11 @@ func init() {
 				},
 			},
 			Required: []string{"todos"},
-			Handler:  (*Sandbox).toolUpdateTodos,
+			// update_todos uses a Sandbox-independent adapter because its state
+			// is session-scoped, not sandbox-scoped.
+			Handler: func(_ *Sandbox, a toolArgs) string {
+				return toolUpdateTodos(a)
+			},
 		},
 		Tool{
 			Name: "run_command",
@@ -614,34 +617,6 @@ func currentTodos() []todoItem {
 	out := make([]todoItem, len(todosState.items))
 	copy(out, todosState.items)
 	return out
-}
-
-func (s *Sandbox) toolUpdateTodos(a toolArgs) string {
-	raw, err := json.Marshal(a["todos"])
-	if err != nil {
-		return "ERROR: bad todos payload"
-	}
-	var items []todoItem
-	if err := json.Unmarshal(raw, &items); err != nil {
-		return "ERROR: todos must be an array of {text, done}"
-	}
-	session := a.session()
-	if len(items) == 0 {
-		setTodosForSession(session, nil)
-		return "OK: todo list cleared"
-	}
-	if len(items) > 20 {
-		return "ERROR: keep the checklist to 20 items or fewer — group steps"
-	}
-	setTodosForSession(session, items)
-	renderTodosForSession(session)
-	done := 0
-	for _, t := range items {
-		if t.Done {
-			done++
-		}
-	}
-	return fmt.Sprintf("OK: checklist updated — %d/%d done", done, len(items))
 }
 
 func renderTodosForSession(s *Session) {
