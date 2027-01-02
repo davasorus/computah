@@ -25,13 +25,10 @@
 package toolsext
 
 import (
-	"fmt"
 	"os/exec"
-	"strings"
 	"sync"
 
 	"github.com/davasorus/computah/internal/agent"
-	"github.com/davasorus/computah/internal/core"
 )
 
 // ---------- gopls: rename_symbol and go_diagnostics ----------
@@ -43,71 +40,7 @@ var goplsAvailable = sync.OnceValue(func() bool {
 	return err == nil
 })
 
-// toolRunTests runs the Go test suite (optionally scoped to a package path)
-// and returns DISTILLED failures — the failing test names plus each
-// assertion's file:line and message — the same actionable summary the verify
-// loop feeds back after a file-modifying turn, but callable ON DEMAND so the
-// model can check its work proactively instead of waiting for verify. On a
-// clean run it says so; on failure it leads with the parsed failures and
-// appends a raw tail for context.
-func toolRunTests(s *agent.Sandbox, a agent.ToolArgs) string {
-	pattern, err := testPatternArg(a.Str("path"))
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	display := "go test " + pattern
-	ctx := a.Context()
-	if refusal := s.AuthorizeCommandContext(ctx, display); refusal != "" {
-		return refusal
-	}
-	out, code, err := agent.ExecArgvContext(ctx, s.Root, "go", "test", pattern)
-	if err != nil {
-		return "ERROR running tests: " + err.Error() + "\n" + agent.Tail(out, 2048)
-	}
-	if code == 0 {
-		return "OK: `" + display + "` passed — no test failures."
-	}
-	// Non-zero exit: distill the failures for the model.
-	feedback := fmt.Sprintf("`%s` failed (exit %d).", display, code)
-	if parsed := core.ParseTestFailures(out); parsed != "" {
-		feedback += "\n" + parsed + "\nFull output tail:\n" + agent.Tail(out, 2048)
-	} else {
-		feedback += " Output tail:\n" + agent.Tail(out, 4096)
-	}
-	return feedback
-}
-
-// testPatternArg validates a model-supplied package path and returns one argv
-// element for `go test`. It rejects whitespace and option-like values so the
-// path cannot smuggle extra flags (e.g. "-run=...", "-exec=...") or arguments.
-func testPatternArg(p string) (string, error) {
-	trimmed := strings.TrimSpace(p)
-	if strings.HasPrefix(trimmed, "-") {
-		return "", fmt.Errorf("invalid test path %q: must not start with '-'", p)
-	}
-	if strings.ContainsAny(trimmed, " \t\r\n\x00") {
-		return "", fmt.Errorf("invalid test path %q: whitespace is not allowed", p)
-	}
-	pattern := testPattern(trimmed)
-	if strings.HasPrefix(pattern, "-") {
-		return "", fmt.Errorf("invalid test path %q: must not start with '-'", p)
-	}
-	return pattern, nil
-}
-
-// testPattern normalizes a user/model-supplied path into a `go test` package
-// pattern: empty → the whole module (./...), a bare relative dir → rooted at
-// the workdir (./dir), an already-qualified pattern passes through.
-func testPattern(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return "./..."
-	}
-	if strings.HasPrefix(p, "./") || strings.HasPrefix(p, "/") {
-		return p
-	}
-	return "./" + p
-}
+// TestPatternArg validates a model-supplied package path in toolhandler.
 
 // ---------- Test-failure parsing ----------
 
