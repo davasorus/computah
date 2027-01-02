@@ -87,6 +87,11 @@ func (a toolArgs) public() map[string]any {
 	return out
 }
 
+func (a toolArgs) Bool(key string) bool {
+	value, _ := a[key].(bool)
+	return value
+}
+
 func (a toolArgs) str(key string) string {
 	v, _ := a[key].(string)
 	return v
@@ -805,130 +810,11 @@ func (s *Sandbox) toolReadFile(a toolArgs) string {
 }
 
 func (s *Sandbox) toolWriteFile(a toolArgs) string {
-	rel := a.str("path")
-	if isProtected(rel) {
-		emitLineC(cRed, "  ✗ REJECTED write to "+core.LogSafe(rel)+" (protected path)")
-		return "ERROR: " + core.LogSafe(rel) + " matches a protected pattern (key material / user-configured). The agent may not write it; ask the user to change it themselves if needed."
-	}
-	// Models sometimes try to "create a directory" by writing a bare
-	// directory path; that creates a file that then blocks the real
-	// writes, so reject it with a corrective message.
-	if strings.HasSuffix(rel, "/") || strings.HasSuffix(rel, "\\") {
-		emitLineC(cRed, fmt.Sprintf("  ✗ REJECTED write to %s (directory path)", core.LogSafe(rel)))
-		return "ERROR: path is a directory. Directories are created automatically when you write a file inside them; write a file instead."
-	}
-	// Empty or placeholder content is a hallucination tripwire.
-	content := a.str("content")
-	trimmed := strings.TrimSpace(content)
-	if trimmed == "" || (strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">") && !strings.Contains(trimmed, "\n")) {
-		emitLineC(cRed, fmt.Sprintf("  ✗ REJECTED write to %s (empty/placeholder content)", core.LogSafe(rel)))
-		return "ERROR: empty or placeholder content rejected. Write the file's FULL, final content."
-	}
-	path, err := s.resolve(rel)
-	if err != nil {
-		emitLineC(cRed, fmt.Sprintf("  ✗ REJECTED write to %s (%v)", core.LogSafe(rel), err))
-		return "ERROR: " + err.Error()
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return "ERROR: " + err.Error()
-	}
-	prevData, _ := os.ReadFile(path) // pre-WRITE content for the diff (.bak holds pre-SESSION, which may be older)
-	overwrote, err := s.backup(path)
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	overwriteDiff := ""
-	if err := s.ApplyMutations([]SandboxMutation{{Path: path, Data: []byte(content)}}); err != nil {
-		return "ERROR: " + err.Error()
-	}
-	if overwrote {
-		emitLineC(cYellow, fmt.Sprintf("  ✏ OVERWROTE %s (%d bytes, backup at %s)", path, len(content), s.backupDestination(path)))
-		hunks := diffLines(string(prevData), content)
-		emitDiffPair(hunks, useColor, 24)
-		if d := renderDiff(hunks, false, 40); d != "" {
-			overwriteDiff = "\nDiff vs the previous content:\n" + tail(d, 2048)
-		}
-	} else {
-		emitLineC(cGreen, fmt.Sprintf("  ✏ created %s (%d bytes)", path, len(content)))
-	}
-	result := fmt.Sprintf("OK: wrote %d bytes to %s%s", len(content), rel, overwriteDiff)
-	if out, ok := runHookContextForRuntime(a.context(), a.runtime(), "post_edit", map[string]string{"file": path}); !ok {
-		result += "\nWARNING — post_edit hook failed:\n" + tail(out, 2048)
-	}
-	return result
+	return s.editToolHandler().WriteFile(a)
 }
 
 func (s *Sandbox) toolEditFile(a toolArgs) string {
-	rel := a.str("path")
-	if isProtected(rel) {
-		emitLineC(cRed, "  ✗ REJECTED edit of "+core.LogSafe(rel)+" (protected path)")
-		return "ERROR: " + core.LogSafe(rel) + " matches a protected pattern (key material / user-configured). The agent may not modify it; ask the user to change it themselves if needed."
-	}
-	oldStr, newStr := a.str("old_str"), a.str("new_str")
-	replaceAll, _ := a["replace_all"].(bool)
-	if oldStr == "" {
-		return "ERROR: old_str must not be empty. To create a new file, use write_file."
-	}
-	path, err := s.resolve(rel)
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "ERROR: " + err.Error()
-	}
-	content := string(data)
-	n := strings.Count(content, oldStr)
-	// Whitespace-forgiveness fallback: models frequently get indentation
-	// subtly wrong. If the exact string isn't found, try matching with each
-	// line's leading/trailing whitespace normalized. Only accept if the
-	// relaxed match is unique — an ambiguous relaxed match is too risky to
-	// apply blind.
-	usedFuzzy := false
-	if n == 0 {
-		if fuzzyOld, ok := fuzzyFind(content, oldStr); ok {
-			oldStr = fuzzyOld
-			n = strings.Count(content, oldStr)
-			usedFuzzy = true
-		}
-	}
-	switch {
-	case n == 0:
-		emitLineC(cRed, fmt.Sprintf("  ✗ REJECTED edit of %s (old_str not found)", rel))
-		return "ERROR: old_str not found in file. " + closestLines(string(data), oldStr) +
-			"\nMatch the file's exact bytes (copy from the lines above), or rewrite the whole file with write_file."
-	case n > 1 && !replaceAll:
-		emitLineC(cRed, fmt.Sprintf("  ✗ REJECTED edit of %s (old_str appears %d times)", rel, n))
-		return fmt.Sprintf("ERROR: old_str appears %d times; it must be unique. Include more surrounding context to disambiguate, or set replace_all=true to replace all %d occurrences.", n, n)
-	}
-	if _, err := s.backup(path); err != nil {
-		return "ERROR: " + err.Error()
-	}
-	count := 1
-	if replaceAll {
-		count = n
-	}
-	updated := strings.Replace(content, oldStr, newStr, count)
-	if err := s.ApplyMutations([]SandboxMutation{{Path: path, Data: []byte(updated)}}); err != nil {
-		return "ERROR: " + err.Error()
-	}
-	fuzzyNote := ""
-	if usedFuzzy {
-		fuzzyNote = " [whitespace-normalized match]"
-	}
-	emitLineC(cYellow, fmt.Sprintf("  ✏ EDITED %s (%d replacement(s), backup at %s)%s", path, count, s.backupDestination(path), fuzzyNote))
-	hunks := diffLines(content, updated)
-	emitDiffPair(hunks, useColor, 24)
-	result := fmt.Sprintf("OK: replaced %d occurrence(s) in %s%s", count, rel, fuzzyNote)
-	// The model gets the diff too: "OK" tells it nothing about whether the
-	// edit landed where it thought — the hunks do.
-	if d := renderDiff(hunks, false, 40); d != "" {
-		result += "\nDiff of the change:\n" + tail(d, 2048)
-	}
-	if out, ok := runHookContextForRuntime(a.context(), a.runtime(), "post_edit", map[string]string{"file": path}); !ok {
-		result += "\nWARNING — post_edit hook failed:\n" + tail(out, 2048)
-	}
-	return result
+	return s.editToolHandler().EditFile(a)
 }
 
 // closestLines is the difference between a model that fixes its match and a

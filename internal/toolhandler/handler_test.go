@@ -18,6 +18,11 @@ func (a fakeArgs) Num(key string) int {
 	return int(value)
 }
 
+func (a fakeArgs) Bool(key string) bool {
+	value, _ := a[key].(bool)
+	return value
+}
+
 func (fakeArgs) Context() context.Context { return context.Background() }
 
 type recordedCall struct {
@@ -118,4 +123,5 @@ type contextArgs struct {
 
 func (a contextArgs) Str(key string) string    { return a.values.Str(key) }
 func (a contextArgs) Num(key string) int       { return a.values.Num(key) }
+func (a contextArgs) Bool(key string) bool     { return a.values.Bool(key) }
 func (a contextArgs) Context() context.Context { return a.ctx }
