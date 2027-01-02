@@ -10,10 +10,16 @@
 // v2 REBUILDS the wire context at each turn boundary from what matters now:
 //
 //	[system prompt]
-//	[session state: modified files, checklist, elision note]
+//	[post-compact summary, if present]
 //	[the session's original goal, if it scrolled out of the window]
 //	[recent dialogue: user messages + final assistant replies only]
+//	[session state: modified files, checklist, elision note]
 //	[the new user instruction]
+//	[trailing harness instruction, if present]
+//
+// Session state changes whenever a file changes. Keep it in the volatile
+// suffix, after stable dialogue, so those changes do not invalidate the
+// KV-cache prefix for earlier conversation.
 //
 // Old tool outputs are deliberately absent — the model re-reads what it
 // needs, and reads are cheap. The trade is a full prompt reprocess once per
@@ -109,6 +115,60 @@ func distill(messages []Message, sb *Sandbox) []Message {
 	return distillForSession(messages, sb, compatSession)
 }
 
+// nextUserAtOrAfter returns the first user-message index at or after start.
+// It keeps trimming on user/reply boundaries even when a transcript contains
+// consecutive assistant messages.
+func nextUserAtOrAfter(dialogue []Message, start int) int {
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < len(dialogue); i++ {
+		if dialogue[i].Role == "user" {
+			return i
+		}
+	}
+	return -1
+}
+
+// trimDialogueWindow applies count and token limits at stable exchange
+// boundaries. The old implementation removed one message per excess, which
+// moved the prefix on every turn. This implementation quantizes both limits
+// to the same block boundaries, so the start moves only when a complete block
+// crosses a limit.
+// The newest message always remains, even if it alone exceeds the budget.
+func trimDialogueWindow(dialogue []Message) []Message {
+	if len(dialogue) == 0 {
+		return dialogue
+	}
+	block := contextV2Window / 2
+	if block < 2 {
+		block = 2
+	}
+
+	// Quantized index candidates preserve the KV-cache prefix as new
+	// dialogue arrives. A token-budget trim and a count trim agree on the
+	// same candidates instead of moving to a different boundary on each turn.
+	var start int
+	for start = 0; start < len(dialogue)-1; start += block {
+		boundary := nextUserAtOrAfter(dialogue, start)
+		if boundary < 0 {
+			break
+		}
+		remaining := len(dialogue) - boundary
+		if remaining <= contextV2Window && estimateTokens(dialogue[boundary:]) <= distillBudget {
+			start = boundary
+			break
+		}
+	}
+	if start >= len(dialogue) {
+		start = len(dialogue) - 1
+	}
+	if boundary := nextUserAtOrAfter(dialogue, start); boundary >= 0 {
+		start = boundary
+	}
+	return dialogue[start:]
+}
+
 // distillForSession builds the wire context with state from the active
 // session. The compatibility wrapper keeps legacy tests and callers on the
 // historical global checklist.
@@ -118,38 +178,59 @@ func distillForSession(messages []Message, sb *Sandbox, session *Session) []Mess
 	}
 	wire := []Message{messages[0]}
 
-	// Session state block: the ground truth that must never scroll away.
-	wire = append(wire, harnessUserMessage(promptSessionState(sb.ModifiedFiles(), currentTodosForSession(session))))
-	if summary, ok := compactCarryOver(messages[1:]); ok {
+	body := messages[1:]
+	trail := trailingHarnessMessages(body)
+	body = body[:len(body)-len(trail)]
+	if summary, ok := compactCarryOver(body); ok {
 		wire = append(wire, summary)
 	}
 
-	// Dialogue window: real user messages and FINAL assistant replies only.
-	// No tool results, no tool-calling assistant messages, no synthetic
-	// harness prompts — by construction the wire cannot contain half of a
-	// call/result pair or mistake harness feedback for user intent.
-	body := messages[1:]
-	trail := trailingHarnessMessages(body)
-	dialogue := dialogueMessages(body[:len(body)-len(trail)])
-	if len(dialogue) == 0 && len(trail) == 0 {
+	// Keep the latest real instruction and its trailing assistant replies in
+	// the volatile suffix. The suffix follows the state block, so verify
+	// feedback can still be the final wire instruction.
+	dialogue := dialogueMessages(body)
+	var live []Message
+	lastUser := -1
+	for i := len(dialogue) - 1; i >= 0; i-- {
+		if dialogue[i].Role == "user" {
+			lastUser = i
+			break
+		}
+	}
+	if lastUser >= 0 {
+		live = append(live, dialogue[lastUser:]...)
+		dialogue = dialogue[:lastUser]
+	}
+	live = append(live, trail...)
+
+	if len(live) == 0 {
 		// Degenerate (shouldn't happen: the new user msg qualifies) — fall
 		// back to v1 semantics rather than send a task-free context.
 		return messages
 	}
-	// The session's original goal survives even when the window slides past
-	// it — small models drift without it (same reasoning as the turn anchor).
+
+	goal := Message{}
 	if len(dialogue) > 0 {
-		goal := dialogue[0]
-		window := dialogue
-		for len(window) > contextV2Window || (len(window) > 1 && estimateTokens(window) > distillBudget) {
-			window = window[1:]
-		}
-		if window[0].Content != goal.Content {
-			wire = append(wire, harnessUserMessage(promptSessionGoalPrefix+clip(goal.Content, 400)))
-		}
-		wire = append(wire, window...)
+		goal = dialogue[0]
 	}
-	// A trailing harness message is the live control instruction for this
-	// request (verify feedback, plan approval). It must remain last.
-	return append(wire, trail...)
+	window := trimDialogueWindow(dialogue)
+	// The origin goal belongs to the retained dialogue only when it is the
+	// first message in that window. If the window starts later, inject one
+	// explicit goal line before the stable dialogue.
+	if goal.Role == "user" && (len(window) == 0 || window[0].Content != goal.Content) {
+		wire = append(wire, harnessUserMessage(promptSessionGoalPrefix+clip(goal.Content, 400)))
+	}
+	wire = append(wire, window...)
+
+	// Session state belongs in the volatile suffix. It changes whenever a
+	// modified file or checklist entry changes; placing it here preserves the
+	// stable system/summary/dialogue prefix. On a first turn with no state,
+	// omit it entirely: the elision note adds tokens without adding context.
+	modified := sb.ModifiedFiles()
+	todos := currentTodosForSession(session)
+	if len(messages) > 2 || len(modified) > 0 || len(todos) > 0 {
+		wire = append(wire, harnessUserMessage(promptSessionState(modified, todos)))
+	}
+	wire = append(wire, live...)
+	return wire
 }
